@@ -27,5 +27,6 @@ The import is a one-time copy. Upstream fixes are ported by hand when needed.
 - A lock file keeps a second instance out of the same data directory.
 - `TransferManager` and `SyncStateStore` coalesce routine state writes via linearized 500 ms background debouncers with synchronous safety checkpoints and ordered `Core::shutdown` draining; multipart uploads use a 32 MiB threshold, adaptive 8/16/32 MiB part sizing, 4-way concurrent part uploads with shared pacing, and retain-until-confirmed `ListParts` resume.
 - `S3ClientManager` uses interior mutability with separated locks, per-profile generation checks, and single-flight client construction; same-bucket version restores execute server-side `CopyObject`/`UploadPartCopy` with strict `NotImplemented`-only fallback; download commits and local no-clobber renames enforce strict atomic `hard_link` fallback and `O_NOFOLLOW`+`fstat` resume checks.
+- Scheduled sync jobs support atomic in-place updates (`update_saved_job`) with destination approval bound to the reviewed profile identity, emit `saved-job-changed` events after store mutations, and enqueue transfers through `try_add_jobs`; object search supports cooperative cancellation across listing pages (`search_objects_cancellable`).
 
 To see every change to the imported files, compare `crates/supas3-core/src` with `src-tauri/src` at the baseline commit.

@@ -8,6 +8,7 @@
 
 use crate::local_copy;
 use crate::transfer_plan::{is_safe_local_name, LocalItem, Plan, RemoteItem, RemoteTarget};
+use rust_i18n::t;
 use std::path::{Path, PathBuf};
 use supas3_core::fsutil::FileIdentity;
 
@@ -394,7 +395,7 @@ fn upload_item(
                     report,
                     &name,
                     reason::COPY_FAILED,
-                    "The transfer was paused.",
+                    t!("move.transfer_paused").into_owned(),
                 );
                 progress.step();
                 continue;
@@ -480,7 +481,7 @@ fn objects_of(
         backend
             .head(profile, &item.bucket, &item.key)?
             .map(|found| vec![found])
-            .ok_or_else(|| format!("{} no longer exists", item.key))
+            .ok_or_else(|| t!("move.object_missing", key = item.key).into_owned())
     }
 }
 
@@ -570,7 +571,7 @@ fn download_item(
                         report,
                         &object.key,
                         reason::COPY_FAILED,
-                        "The transfer was paused.",
+                        t!("move.transfer_paused").into_owned(),
                     );
                     progress.step();
                     continue;
@@ -694,7 +695,7 @@ fn across_item(
                         report,
                         &object.key,
                         reason::COPY_FAILED,
-                        "The transfer was paused.",
+                        t!("move.transfer_paused").into_owned(),
                     );
                     progress.step();
                     continue;

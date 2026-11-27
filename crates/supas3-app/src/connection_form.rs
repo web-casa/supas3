@@ -7,7 +7,7 @@ use crate::connection::{Draft, Problem, Service};
 use crate::error_details::ErrorDetails;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::form::{Field, Form};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, IndexPath};
@@ -29,7 +29,6 @@ pub enum ConnectionFormEvent {
 /// "connected" never vouches for settings that were edited afterwards.
 enum Check {
     NotRun,
-    Running,
     Passed(Draft),
     Failed(Draft, String),
 }
@@ -55,9 +54,15 @@ pub struct ConnectionForm {
     aws_profile: Option<String>,
     /// Shown once the user has tried to save or test.
     problems: Vec<Problem>,
+    /// Whether a connection test request is currently in flight (tracked
+    /// independently of `check` so input edits never unlock an active test).
+    testing: bool,
+    /// Monotonic counter so a stale test response never overwrites newer state.
+    check_generation: u64,
     check: Check,
     saving: bool,
     save_error: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ConnectionFormEvent> for ConnectionForm {}
@@ -124,7 +129,28 @@ impl ConnectionForm {
                 cx,
             )
         });
-        cx.subscribe_in(
+        let mut subscriptions = Vec::new();
+        for field in [
+            &name,
+            &region,
+            &endpoint,
+            &bucket,
+            &access_key,
+            &secret_key,
+            &session_token,
+        ] {
+            subscriptions.push(cx.subscribe(
+                field,
+                |form: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        form.problems.clear();
+                        form.save_error = None;
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
             &credential_select,
             window,
             move |form, select, _: &SelectEvent<Vec<SharedString>>, window, cx| {
@@ -133,6 +159,7 @@ impl ConnectionForm {
                     .and_then(|row| row.checked_sub(1))
                     .and_then(|index| usable.get(index).cloned());
                 form.problems.clear();
+                form.save_error = None;
                 // Fill what the profile tells, without replacing anything typed.
                 if let Some(name) = form.aws_profile.clone() {
                     let region = form
@@ -153,20 +180,19 @@ impl ConnectionForm {
                 }
                 cx.notify();
             },
-        )
-        .detach();
-        cx.subscribe(
+        ));
+        subscriptions.push(cx.subscribe(
             &service_select,
             |form, select, _: &SelectEvent<Vec<SharedString>>, cx| {
                 let row = select.read(cx).selected_index(cx).map(|index| index.row);
                 if let Some(service) = row.and_then(|row| Service::ALL.get(row)) {
                     form.service = *service;
                     form.problems.clear();
+                    form.save_error = None;
                     cx.notify();
                 }
             },
-        )
-        .detach();
+        ));
 
         Self {
             service: draft.service,
@@ -183,9 +209,12 @@ impl ConnectionForm {
             aws_profile: draft.aws_profile.clone(),
             existing,
             problems: Vec::new(),
+            testing: false,
+            check_generation: 0,
             check: Check::NotRun,
             saving: false,
             save_error: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -268,8 +297,8 @@ impl ConnectionForm {
     }
 
     /// Whether a test or a save is in flight; both are refused meanwhile.
-    fn is_busy(&self) -> bool {
-        self.saving || matches!(self.check, Check::Running)
+    pub fn is_busy(&self) -> bool {
+        self.saving || self.testing
     }
 
     fn test(&mut self, cx: &mut Context<Self>) {
@@ -284,15 +313,22 @@ impl ConnectionForm {
             self.check = Check::Failed(tested, t!("error.backend_stopped").into_owned());
             return;
         };
-        self.check = Check::Running;
+        self.check_generation += 1;
+        let generation = self.check_generation;
+        self.testing = true;
+        self.check = Check::NotRun;
+        cx.notify();
         cx.spawn(async move |form, cx| {
             let result = requests.check_profile(profile).await;
             let _ = form.update(cx, |form, cx| {
-                form.check = match result {
-                    Ok(()) => Check::Passed(tested),
-                    Err(message) => Check::Failed(tested, message),
-                };
-                cx.notify();
+                if form.check_generation == generation {
+                    form.testing = false;
+                    form.check = match result {
+                        Ok(()) => Check::Passed(tested),
+                        Err(message) => Check::Failed(tested, message),
+                    };
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -346,7 +382,7 @@ impl ConnectionForm {
         let danger = cx.theme().danger;
         let field = Field::new()
             .label(t!(label).into_owned())
-            .child(Input::new(input));
+            .child(Input::new(input).disabled(self.is_busy()));
         match (problem, help) {
             (Some(problem), _) => {
                 field.description_fn(move |_, _| div().text_color(danger).child(problem.clone()))
@@ -374,16 +410,19 @@ impl Render for ConnectionForm {
         let busy = self.is_busy();
 
         // A finished result is shown only for the values it was run against.
-        let (check_text, check_error) = match &self.check {
-            Check::Running => (Some(t!("form.testing").into_owned()), None),
-            Check::Passed(tested) if *tested == draft => {
-                (Some(t!("form.test_passed").into_owned()), None)
+        let (check_text, check_error) = if self.testing {
+            (Some(t!("form.testing").into_owned()), None)
+        } else {
+            match &self.check {
+                Check::Passed(tested) if *tested == draft => {
+                    (Some(t!("form.test_passed").into_owned()), None)
+                }
+                Check::Failed(tested, message) if *tested == draft => (
+                    Some(t!("form.test_failed_title").into_owned()),
+                    Some(message.clone()),
+                ),
+                _ => (None, None),
             }
-            Check::Failed(tested, message) if *tested == draft => (
-                Some(t!("form.test_failed_title").into_owned()),
-                Some(message.clone()),
-            ),
-            _ => (None, None),
         };
         let check_failed = check_error.is_some();
         // The fields take what the window leaves after the dialog's title,
@@ -413,7 +452,7 @@ impl Render for ConnectionForm {
                                 Field::new().label(t!("form.service").into_owned()).child(
                                     v_flex()
                                         .gap_2()
-                                        .child(Select::new(&self.service_select))
+                                        .child(Select::new(&self.service_select).disabled(busy))
                                         .when(!self.service.is_verified(), |this| {
                                             this.child(
                                                 div()
@@ -459,7 +498,7 @@ impl Render for ConnectionForm {
                             .child(
                                 Field::new()
                                     .label(t!("form.credentials").into_owned())
-                                    .child(Select::new(&self.credential_select))
+                                    .child(Select::new(&self.credential_select).disabled(busy))
                                     .description(self.credentials_help())
                                     .visible(is_aws),
                             )
@@ -542,6 +581,7 @@ impl Render for ConnectionForm {
                     .child(
                         Button::new("test-connection")
                             .label(t!("form.test").into_owned())
+                            .loading(self.testing)
                             .disabled(busy)
                             .on_click(cx.listener(|form, _, _, cx| form.test(cx))),
                     )
@@ -550,6 +590,7 @@ impl Render for ConnectionForm {
                         Button::new("cancel-connection")
                             .outline()
                             .label(t!("action.cancel").into_owned())
+                            .disabled(busy)
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(ConnectionFormEvent::Cancelled);
                             })),
@@ -571,5 +612,99 @@ impl Render for ConnectionForm {
                             .on_click(cx.listener(|form, _, _, cx| form.save(cx))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionForm;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        div, px, size, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _,
+        Point, Render, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions,
+    };
+
+    struct Host {
+        form: Entity<ConnectionForm>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().p_4().child(self.form.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn editing_a_field_clears_validation_problems_without_unlocking_active_test(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (window, host) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(640.), px(720.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    let form = cx.new(|cx| ConnectionForm::new(None, window, cx));
+                    Host { form }
+                })
+            })
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("save-connection", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let form = host.read(cx).form.read(cx);
+            assert!(
+                !form.problems.is_empty(),
+                "saving an empty form must report validation problems"
+            );
+            assert!(!form.is_busy());
+        });
+
+        // Typing into a field clears validation problems immediately.
+        cx.update_window(window, |_, window, cx| {
+            let form = host.read(cx).form.clone();
+            let name = form.read(cx).name.clone();
+            name.update(cx, |input, cx| input.focus(window, cx));
+            window.input("Production", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let form = host.read(cx).form.read(cx);
+            assert!(
+                form.problems.is_empty(),
+                "editing an input must clear stale validation problems"
+            );
+        });
+
+        // An active connection test locks the form even if an input event arrives.
+        cx.update_window(window, |_, window, cx| {
+            let form = host.read(cx).form.clone();
+            form.update(cx, |form, cx| {
+                form.testing = true;
+                cx.notify();
+            });
+            let name = form.read(cx).name.clone();
+            name.update(cx, |input, cx| input.focus(window, cx));
+            window.input("Edited", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let form = host.read(cx).form.read(cx);
+            assert!(form.is_busy(), "testing flag must stay locked across edits");
+        });
     }
 }

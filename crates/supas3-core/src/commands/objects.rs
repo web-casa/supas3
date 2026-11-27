@@ -21,17 +21,17 @@ fn normalized_text_preview_limit(max_bytes: Option<u64>) -> u64 {
 }
 
 fn text_preview_size_error(actual_bytes: Option<u64>, max_bytes: u64) -> crate::error::AppError {
-    let limit_mb = max_bytes as f64 / 1024.0 / 1024.0;
+    let limit_mib = max_bytes as f64 / 1024.0 / 1024.0;
     let message = if let Some(actual_bytes) = actual_bytes {
         format!(
-            "Object is too large to preview as text ({:.2} MB; configured limit {:.0} MB). Increase the text preview limit in Settings or download it.",
+            "Object is too large to preview as text ({:.2} MiB; configured limit {:.0} MiB). Increase the text preview limit in Settings or download it.",
             actual_bytes as f64 / 1024.0 / 1024.0,
-            limit_mb
+            limit_mib
         )
     } else {
         format!(
-            "Object exceeds the configured text preview limit of {:.0} MB. Increase the limit in Settings or download it.",
-            limit_mb
+            "Object exceeds the configured text preview limit of {:.0} MiB. Increase the limit in Settings or download it.",
+            limit_mib
         )
     };
 
@@ -628,6 +628,35 @@ pub async fn search_objects(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
 ) -> Result<SearchObjectsResult> {
+    search_objects_cancellable(
+        bucket_name,
+        bucket_region,
+        prefix,
+        query,
+        expected_profile_id,
+        profile_state,
+        s3_state,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn search_objects_cancellable(
+    bucket_name: String,
+    bucket_region: Option<String>,
+    prefix: Option<String>,
+    query: String,
+    expected_profile_id: String,
+    profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<SearchObjectsResult> {
+    use std::sync::atomic::Ordering;
+
+    if cancel.load(Ordering::Acquire) {
+        return Err(crate::error::AppError::IoError("Search cancelled.".into()));
+    }
     let profile_manager = profile_state.read().await;
     let active_profile = profile_manager
         .get_active_profile()
@@ -665,6 +694,9 @@ pub async fn search_objects(
     let mut is_truncated = false;
 
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(crate::error::AppError::IoError("Search cancelled.".into()));
+        }
         let mut req = client
             .list_objects_v2()
             .bucket(&bucket_name)
@@ -676,6 +708,9 @@ pub async fn search_objects(
         }
 
         let result = crate::s3::listing::send(&client, req).await;
+        if cancel.load(Ordering::Acquire) {
+            return Err(crate::error::AppError::IoError("Search cancelled.".into()));
+        }
 
         // implement region detection and retry on error
         let output = match result {
@@ -1190,5 +1225,52 @@ mod pagination_tests {
         let empty = paginate_folder_content(&content(0), String::new(), None, None, None).unwrap();
         assert!(empty.objects.is_empty());
         assert!(!empty.is_truncated);
+    }
+
+    #[tokio::test]
+    async fn search_objects_cancellable_stops_immediately_when_cancelled() {
+        use crate::credentials::{CredentialType, Profile, ProfileManager};
+        use crate::s3::S3ClientManager;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use tokio::sync::RwLock;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut profiles = ProfileManager::new(root.path().join("profiles"), true).unwrap();
+        let profile = profiles
+            .add_profile(Profile::new(
+                "Test".into(),
+                CredentialType::CustomEndpoint {
+                    endpoint_url: "http://127.0.0.1:1".into(),
+                    access_key_id: "AK".into(),
+                    secret_access_key: "SK".into(),
+                },
+                Some("us-east-1".into()),
+            ))
+            .await
+            .unwrap();
+        let profiles = Arc::new(RwLock::new(profiles));
+        let s3 = Arc::new(RwLock::new(S3ClientManager::new()));
+        let cancel = Arc::new(AtomicBool::new(true));
+        assert!(cancel.load(Ordering::Acquire));
+
+        let err = crate::credentials::with_profile(
+            profile.id.clone(),
+            search_objects_cancellable(
+                "bucket".into(),
+                None,
+                None,
+                "report".into(),
+                profile.id.clone(),
+                State::new(&profiles),
+                State::new(&s3),
+                cancel,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
     }
 }

@@ -54,6 +54,11 @@ pub enum PaneEvent {
     SyncRequested(Location),
     /// Import web addresses into this location of a bucket.
     ImportRequested(Location),
+    /// Open a native file/folder picker to upload directly into this bucket location.
+    UploadRequested {
+        location: Location,
+        directories: bool,
+    },
     /// Make a bucket in this connection.
     NewBucketRequested(String),
     /// The tabs or what they show changed; the layout is worth saving.
@@ -294,6 +299,22 @@ impl Pane {
         self.front_editor = None;
         self.editing_path = false;
         self.load(id, false, cx);
+    }
+
+    /// Closes the front editor tab (asking before discarding unsaved edits),
+    /// or the active location tab when more than one location tab is open.
+    /// Returns `false` when only a single location tab remains.
+    pub fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(editor_id) = self.front_editor {
+            self.close_editor(editor_id, window, cx);
+            return true;
+        }
+        if self.tabs.len() > 1 {
+            let id = self.tabs[self.active].id;
+            self.close_tab(id, cx);
+            return true;
+        }
+        false
     }
 
     /// Closes a tab. The last tab stays: a pane always shows something.
@@ -994,7 +1015,11 @@ impl Pane {
                     }
                 };
             }
-            dialog.title(name.clone()).w(width).child(list)
+            dialog
+                .title(name.clone())
+                .w(width)
+                .on_ok(|_, _, _| false)
+                .child(list)
         });
     }
 
@@ -1021,6 +1046,18 @@ impl Pane {
                 }
             }
             "backspace" if plain => self.go_up(cx),
+            "backspace"
+                if cfg!(target_os = "macos")
+                    && keystroke.modifiers.platform
+                    && !keystroke.modifiers.shift
+                    && !keystroke.modifiers.alt
+                    && !keystroke.modifiers.control =>
+            {
+                let rows = self.selection(cx);
+                if !rows.entries.is_empty() {
+                    cx.emit(PaneEvent::DeleteRequested(rows));
+                }
+            }
             // The row menu, from the keyboard.
             "f10" if keystroke.modifiers.shift && !keystroke.modifiers.secondary() => {
                 self.show_row_menu(window, cx)
@@ -1044,9 +1081,39 @@ impl Pane {
                 }
             }
             "left" if keystroke.modifiers.alt => self.go_back(cx),
+            "[" if cfg!(target_os = "macos")
+                && keystroke.modifiers.platform
+                && !keystroke.modifiers.shift
+                && !keystroke.modifiers.alt
+                && !keystroke.modifiers.control =>
+            {
+                self.go_back(cx)
+            }
             "right" if keystroke.modifiers.alt => self.go_forward(cx),
+            "]" if cfg!(target_os = "macos")
+                && keystroke.modifiers.platform
+                && !keystroke.modifiers.shift
+                && !keystroke.modifiers.alt
+                && !keystroke.modifiers.control =>
+            {
+                self.go_forward(cx)
+            }
             "up" if keystroke.modifiers.alt => self.go_up(cx),
+            "up" if cfg!(target_os = "macos")
+                && keystroke.modifiers.platform
+                && !keystroke.modifiers.shift
+                && !keystroke.modifiers.alt
+                && !keystroke.modifiers.control =>
+            {
+                self.go_up(cx)
+            }
             "f5" => self.refresh(cx),
+            "r" if keystroke.modifiers.secondary()
+                && !keystroke.modifiers.shift
+                && !keystroke.modifiers.alt =>
+            {
+                self.refresh(cx)
+            }
             "f" if keystroke.modifiers.secondary() && !keystroke.modifiers.shift => {
                 self.open_filter(window, cx);
             }
@@ -1575,13 +1642,34 @@ impl Pane {
                 .child(Icon::new(IconName::Inbox).large())
                 .child(t!("list.empty").into_owned())
                 .when(can_hold_folders(tab.history.current()), |this| {
+                    let in_bucket = matches!(tab.history.current(), Location::Objects { .. });
+                    let loc = tab.history.current().clone();
                     this.child(
-                        Button::new(self.id("empty-new-folder"))
-                            .small()
-                            .outline()
-                            .icon(Icon::default().path("icons/folder-plus.svg"))
-                            .label(t!("action.new_folder_ellipsis").into_owned())
-                            .on_click(cx.listener(|pane, _, _, cx| pane.new_folder(cx))),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(self.id("empty-new-folder"))
+                                    .small()
+                                    .outline()
+                                    .icon(Icon::default().path("icons/folder-plus.svg"))
+                                    .label(t!("action.new_folder_ellipsis").into_owned())
+                                    .on_click(cx.listener(|pane, _, _, cx| pane.new_folder(cx))),
+                            )
+                            .when(in_bucket, |row| {
+                                row.child(
+                                    Button::new(self.id("empty-upload"))
+                                        .small()
+                                        .outline()
+                                        .icon(IconName::ArrowUp)
+                                        .label(t!("upload.files").into_owned())
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(PaneEvent::UploadRequested {
+                                                location: loc.clone(),
+                                                directories: false,
+                                            });
+                                        })),
+                                )
+                            }),
                     )
                 })
                 .into_any_element(),
@@ -1643,14 +1731,23 @@ impl Pane {
         let has_selection = !self.selection(cx).entries.is_empty();
         let (shown, loaded) = tab.table.read(cx).delegate().shown_count();
         let filtered = !tab.table.read(cx).delegate().filter().is_empty();
-        let text = if marked > 0 {
-            t!("status.marked", marked = marked, count = count).into_owned()
+        let (text, show_failed) = if marked > 0 {
+            (
+                t!("status.marked", marked = marked, count = count).into_owned(),
+                false,
+            )
         } else if filtered && tab.listing.has_more() {
-            t!("filter.partial", shown = shown, loaded = loaded).into_owned()
+            (
+                t!("filter.partial", shown = shown, loaded = loaded).into_owned(),
+                false,
+            )
         } else if filtered {
-            t!("filter.complete", shown = shown, loaded = loaded).into_owned()
+            (
+                t!("filter.complete", shown = shown, loaded = loaded).into_owned(),
+                false,
+            )
         } else {
-            text
+            (text, failed)
         };
         let is_local = matches!(tab.history.current(), Location::Local(_));
         let narrow = self.status_narrow.get();
@@ -1689,7 +1786,7 @@ impl Pane {
             .border_t_1()
             .border_color(cx.theme().border)
             .text_xs()
-            .text_color(if failed {
+            .text_color(if show_failed {
                 cx.theme().danger
             } else {
                 cx.theme().muted_foreground
@@ -1707,6 +1804,7 @@ impl Pane {
                             window.open_dialog(cx, move |dialog, _, _| {
                                 dialog
                                     .title(t!("status.more_failed_title").into_owned())
+                                    .on_ok(|_, _, _| false)
                                     .child(ErrorDetails::new("more-failed", error.clone()))
                             });
                         }),
@@ -1750,7 +1848,36 @@ impl Pane {
                 },
             )
             .when(in_bucket && !narrow, |this| {
+                let pane = cx.weak_entity();
                 this.child(
+                    Button::new(self.id("upload"))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ArrowUp)
+                        .label(t!("upload.button").into_owned())
+                        .dropdown_menu(move |menu, _, _| {
+                            let emit = |directories: bool| {
+                                let pane = pane.clone();
+                                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                    let _ = pane.update(cx, |pane, cx| {
+                                        cx.emit(PaneEvent::UploadRequested {
+                                            location: pane.location().clone(),
+                                            directories,
+                                        });
+                                    });
+                                }
+                            };
+                            menu.item(
+                                PopupMenuItem::new(t!("upload.files").into_owned())
+                                    .on_click(emit(false)),
+                            )
+                            .item(
+                                PopupMenuItem::new(t!("upload.folder").into_owned())
+                                    .on_click(emit(true)),
+                            )
+                        }),
+                )
+                .child(
                     Button::new(self.id("import"))
                         .ghost()
                         .xsmall()
@@ -1845,6 +1972,26 @@ impl Pane {
                             })
                             .when(in_bucket, |menu| {
                                 menu.item(
+                                    PopupMenuItem::new(t!("upload.files").into_owned()).on_click(
+                                        emit(|pane, _| {
+                                            Some(PaneEvent::UploadRequested {
+                                                location: pane.location().clone(),
+                                                directories: false,
+                                            })
+                                        }),
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(t!("upload.folder").into_owned()).on_click(
+                                        emit(|pane, _| {
+                                            Some(PaneEvent::UploadRequested {
+                                                location: pane.location().clone(),
+                                                directories: true,
+                                            })
+                                        }),
+                                    ),
+                                )
+                                .item(
                                     PopupMenuItem::new(t!("import.button").into_owned()).on_click(
                                         emit(|pane, _| {
                                             Some(PaneEvent::ImportRequested(

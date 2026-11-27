@@ -17,6 +17,7 @@ use crate::file_ops::{
 use crate::folder_access::FOLDER_ACCESS_LIMIT;
 use crate::i18n;
 use crate::import_view::{ImportDialog, ImportEvent};
+use crate::jobs_view::{JobForm, JobFormEvent, JobFormSeed, JobsView, JobsViewEvent};
 use crate::listing::Entry;
 use crate::listing::EntryKind;
 use crate::local_copy;
@@ -33,7 +34,7 @@ use crate::places::{full_name, short_name, Layout, PaneLayout, Places};
 use crate::search_view::{SearchView, SearchViewEvent};
 use crate::settings::{Appearance, Language, Settings};
 use crate::share_view::ShareView;
-use crate::sync_view::SyncView;
+use crate::sync_view::{SyncView, SyncViewEvent};
 use crate::task_center::{TaskCenter, TaskCenterEvent};
 use crate::tasks::EventQueue;
 use crate::tasks::{TaskKind, TaskState};
@@ -88,6 +89,8 @@ pub struct Workspace {
     settings: Settings,
     /// Kept alive while its dialog is open.
     form: Option<Entity<ConnectionForm>>,
+    /// Scheduled sync jobs dialog currently open, if any, for live reloads.
+    jobs_view: Option<WeakEntity<JobsView>>,
     /// A problem that is not tied to one pane, shown above the panes.
     notice: Option<String>,
     /// Places could not be saved; said once, not on every navigation.
@@ -96,7 +99,11 @@ pub struct Workspace {
     places_dirty: bool,
     /// Debounced background writer for `places.json`.
     places_save_task: Option<Task<()>>,
-    /// Background writer for `settings.json`.
+    /// Settings changed since the last write completed (e.g., debounced resize).
+    settings_dirty: bool,
+    /// Debounced trigger for saving window bounds changes.
+    window_bounds_save_task: Option<Task<()>>,
+    /// Background writer for `interface.json`.
     settings_save_task: Option<Task<()>>,
     /// Folder renames running as jobs, by job id: where from and where to.
     pending_renames: std::collections::HashMap<String, (Location, Location)>,
@@ -375,9 +382,10 @@ impl Workspace {
                 workspace.on_pane_event(Side::Right, event, window, cx);
             }),
             // A finished transfer may have changed what a pane shows.
-            cx.subscribe(
+            cx.subscribe_in(
                 &task_center,
-                |workspace, _, event: &TaskCenterEvent, cx| match event {
+                window,
+                |workspace, _, event: &TaskCenterEvent, window, cx| match event {
                     TaskCenterEvent::TransfersFinished { locations, settled } => {
                         for pane in [workspace.left.clone(), workspace.right.clone()] {
                             pane.update(cx, |pane, cx| {
@@ -387,6 +395,51 @@ impl Workspace {
                     }
                     TaskCenterEvent::StorageFailed(errors) => {
                         workspace.storage_failed(errors, cx);
+                    }
+                    TaskCenterEvent::JobsUpdated { finished } => {
+                        if let Some(view) =
+                            workspace.jobs_view.as_ref().and_then(WeakEntity::upgrade)
+                        {
+                            view.update(cx, |view, cx| view.reload(cx));
+                        }
+                        for job in finished {
+                            let status = job
+                                .last_run
+                                .as_ref()
+                                .map(|run| run.status.as_str())
+                                .unwrap_or("Completed");
+                            let detail = job
+                                .last_run
+                                .as_ref()
+                                .map(|run| brief_error(&run.message))
+                                .unwrap_or_default();
+                            let (kind, message) = match status {
+                                "Completed" => (
+                                    NotificationType::Success,
+                                    t!(
+                                        "jobs.finished_ok",
+                                        name = job.config.name.as_str(),
+                                        detail = detail.as_str()
+                                    )
+                                    .into_owned(),
+                                ),
+                                "Cancelled" => (
+                                    NotificationType::Warning,
+                                    t!("jobs.finished_cancelled", name = job.config.name.as_str())
+                                        .into_owned(),
+                                ),
+                                _ => (
+                                    NotificationType::Error,
+                                    t!(
+                                        "jobs.finished_failed",
+                                        name = job.config.name.as_str(),
+                                        detail = detail.as_str()
+                                    )
+                                    .into_owned(),
+                                ),
+                            };
+                            Self::notify(kind, message, window, cx);
+                        }
                     }
                     TaskCenterEvent::Ended(ended) => {
                         for (id, state) in ended {
@@ -447,6 +500,9 @@ impl Workspace {
                     Theme::sync_system_appearance(Some(window), cx);
                 }
             }),
+            cx.observe_window_bounds(window, |workspace, window, cx| {
+                workspace.on_window_bounds_changed(window, cx);
+            }),
         ];
         let mut workspace = Self {
             connections,
@@ -465,12 +521,15 @@ impl Workspace {
             },
             settings,
             form: None,
+            jobs_view: None,
             notice: AppBackend::start_error(cx)
                 .map(|error| t!("error.backend_failed", error = error).into_owned()),
             reload_generation: 0,
             places_unsaved: false,
             places_dirty: false,
             places_save_task: None,
+            settings_dirty: false,
+            window_bounds_save_task: None,
             settings_save_task: None,
             pending_renames: Default::default(),
             pending_moves: Default::default(),
@@ -485,7 +544,9 @@ impl Workspace {
         };
         workspace.apply_appearance(window, cx);
         workspace.reload_connections(true, cx);
-        // Closing the window from its title bar asks about unsaved edits too.
+        // Closing the window from its title bar asks about unsaved edits too,
+        // and stashes any pending places/window-bounds snapshot before the
+        // window tears down so shutdown flushes it reliably.
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             let unsaved = this
@@ -500,6 +561,18 @@ impl Workspace {
                         workspace.leave(Leave::CloseWindow, window, cx);
                     });
                 });
+            } else {
+                let pending = this
+                    .update(cx, |workspace, cx| {
+                        (
+                            workspace.take_pending_places(cx),
+                            workspace.take_pending_settings(Some(window)),
+                        )
+                    })
+                    .ok();
+                if let Some((places, settings)) = pending {
+                    crate::stash_pending_flush(cx, places, settings);
+                }
             }
             !unsaved
         });
@@ -588,7 +661,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| SearchView::new(location, query.clone(), cx));
+        let view = cx.new(|cx| SearchView::new(location, query, window, cx));
         cx.subscribe_in(&view, window, move |workspace, _, event, window, cx| {
             window.close_dialog(cx);
             match event {
@@ -605,12 +678,14 @@ impl Workspace {
             }
         })
         .detach();
-        let title: SharedString = t!("search.title", query = query.as_str())
-            .into_owned()
-            .into();
+        let title: SharedString = t!("search.dialog_title").into_owned().into();
         let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title(title.clone()).width(width).child(view.clone())
+            dialog
+                .title(title.clone())
+                .width(width)
+                .on_ok(|_, _, _| false)
+                .child(view.clone())
         });
     }
 
@@ -1168,19 +1243,92 @@ impl Workspace {
         Some(self.places.read(cx).clone())
     }
 
-    /// Saves `settings.json` on a background thread and notifies if writing
-    /// fails.
+    /// Captures the latest window dimensions and maximized state. Normal size
+    /// is updated only while not maximized so restoring from a maximized
+    /// session keeps the last unmaximized size.
+    fn capture_window_placement(&mut self, window: &Window) -> bool {
+        let maximized = window.is_maximized();
+        let mut next = self.settings.window;
+        next.maximized = maximized;
+        if !maximized {
+            let viewport = window.viewport_size();
+            let width = f32::from(viewport.width).round();
+            let height = f32::from(viewport.height).round();
+            if width.is_finite()
+                && height.is_finite()
+                && (200.0..=16384.0).contains(&width)
+                && (200.0..=16384.0).contains(&height)
+            {
+                next.width = width as u32;
+                next.height = height as u32;
+            }
+        }
+        if next == self.settings.window {
+            false
+        } else {
+            self.settings.window = next;
+            true
+        }
+    }
+
+    fn on_window_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.capture_window_placement(window) {
+            return;
+        }
+        self.settings_dirty = true;
+        self.window_bounds_save_task = Some(cx.spawn_in(window, async move |workspace, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let _ = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.window_bounds_save_task = None;
+                if workspace.settings_dirty {
+                    workspace.save_settings_in_background(window, cx);
+                }
+            });
+        }));
+    }
+
+    /// Takes any unsaved settings snapshot (including latest window bounds) so
+    /// close/quit can flush it in sequence order before exiting.
+    pub fn take_pending_settings(&mut self, window: Option<&Window>) -> Option<(Settings, u64)> {
+        self.window_bounds_save_task = None;
+        if let Some(window) = window {
+            if self.capture_window_placement(window) {
+                self.settings_dirty = true;
+            }
+        }
+        if !self.settings_dirty && self.settings_save_task.is_none() {
+            return None;
+        }
+        self.settings_dirty = false;
+        Some((self.settings, Settings::next_save_seq()))
+    }
+
+    /// Saves `interface.json` on a background thread using monotonic sequence
+    /// ordering so an older debounced resize never overwrites newer preferences.
     fn save_settings_in_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_bounds_save_task = None;
+        self.settings_dirty = false;
         let settings = self.settings;
-        self.settings_save_task = Some(cx.spawn_in(window, async move |_, cx| {
+        let seq = Settings::next_save_seq();
+        self.settings_save_task = Some(cx.spawn_in(window, async move |workspace, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     default_config_dir()
                         .map_err(|error| error.to_string())
-                        .and_then(|dir| settings.save(&dir).map_err(|error| error.to_string()))
+                        .and_then(|dir| {
+                            settings
+                                .save_ordered(&dir, seq)
+                                .map(|_| ())
+                                .map_err(|error| error.to_string())
+                        })
                 })
                 .await;
+            let _ = workspace.update(cx, |workspace, _| {
+                workspace.settings_save_task = None;
+            });
             if let Err(error) = result {
                 log::warn!("could not save interface preferences: {error}");
                 let _ = cx.update(|window, cx| {
@@ -1344,6 +1492,10 @@ impl Workspace {
             }
             PaneEvent::SyncRequested(source) => self.show_sync(side, source, None, window, cx),
             PaneEvent::ImportRequested(location) => self.show_import(location.clone(), window, cx),
+            PaneEvent::UploadRequested {
+                location,
+                directories,
+            } => self.prompt_upload(location.clone(), *directories, window, cx),
             PaneEvent::NewBucketRequested(profile_id) => {
                 self.show_create_bucket(side, profile_id.clone(), window, cx)
             }
@@ -1746,11 +1898,27 @@ impl Workspace {
             .collect()
     }
 
+    /// Handles Cmd/Ctrl+W: closes the active pane's front editor (with unsaved
+    /// confirmation) or active location tab when multiple tabs exist; if only
+    /// a single location tab remains, routes through [`Self::leave`] so
+    /// unsaved editors in the other pane keep full Save All / Discard / Cancel
+    /// protection.
+    pub fn close_active_tab_or_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_pane = self.pane(self.active).clone();
+        let closed_tab = active_pane.update(cx, |pane, cx| pane.close_active_tab(window, cx));
+        if !closed_tab {
+            self.leave(Leave::CloseWindow, window, cx);
+        }
+    }
+
     /// Quits or closes the window, asking first what to do with unsaved
     /// edits: save them all, discard them, or stay.
     pub fn leave(&mut self, how: Leave, window: &mut Window, cx: &mut Context<Self>) {
         let unsaved = self.unsaved_editors(cx);
         if unsaved.is_empty() {
+            let places = self.take_pending_places(cx);
+            let settings = self.take_pending_settings(Some(window));
+            crate::stash_pending_flush(cx, places, settings);
             Self::leave_now(how, window, cx);
             return;
         }
@@ -1767,12 +1935,12 @@ impl Workspace {
         });
         let title: SharedString = t!("leave.title", count = unsaved.len()).into_owned().into();
         let workspace = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_alert_dialog(cx, move |alert, _, cx| {
             let muted = cx.theme().muted_foreground;
             let (save_workspace, discard_workspace) = (workspace.clone(), workspace.clone());
             let views: Vec<Entity<ObjectView>> =
                 unsaved.iter().map(|(_, view)| view.clone()).collect();
-            dialog
+            alert
                 .title(title.clone())
                 .on_ok(|_, _, _| false)
                 .child(
@@ -1797,7 +1965,11 @@ impl Workspace {
                                 .label(t!("view.discard").into_owned())
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let _ = discard_workspace.update(cx, |_, cx| {
+                                    let _ = discard_workspace.update(cx, |workspace, cx| {
+                                        let places = workspace.take_pending_places(cx);
+                                        let settings =
+                                            workspace.take_pending_settings(Some(window));
+                                        crate::stash_pending_flush(cx, places, settings);
                                         Self::leave_now(how, window, cx);
                                     });
                                 }),
@@ -2091,12 +2263,12 @@ impl Workspace {
             .into();
         let workspace = cx.weak_entity();
         let changed = location.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |alert, _, _| {
             let (workspace, deletion) = (workspace.clone(), deletion.clone());
             let changed = changed.clone();
-            dialog
+            alert
                 .title(title.clone())
-                .child(body.clone())
+                .description(body.clone())
                 // Deleting cannot be undone: Enter alone must not do it. The
                 // dialog stays open until Delete or Cancel is chosen.
                 .on_ok(|_, _, _| false)
@@ -2144,12 +2316,12 @@ impl Workspace {
         };
         let body: SharedString = t!("delete.local_body").into_owned().into();
         let workspace = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |alert, _, _| {
             let (workspace, deletion, location) =
                 (workspace.clone(), deletion.clone(), location.clone());
-            dialog
+            alert
                 .title(title.clone())
-                .child(body.clone())
+                .description(body.clone())
                 .on_ok(|_, _, _| false)
                 .footer(
                     h_flex()
@@ -2405,6 +2577,16 @@ impl Workspace {
             }
         };
         let view = cx.new(|cx| SyncView::new(pair, window, cx));
+        cx.subscribe_in(&view, window, |workspace, _, event, window, cx| {
+            let SyncViewEvent::SaveAsJob(pair, filters) = event;
+            window.close_dialog(cx);
+            workspace.show_job_form(
+                JobFormSeed::from_sync(pair.clone(), filters.clone()),
+                window,
+                cx,
+            );
+        })
+        .detach();
         let title: SharedString = t!("sync.title").into_owned().into();
         let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -2830,12 +3012,12 @@ impl Workspace {
                     ),
                 };
                 let this = cx.weak_entity();
-                window.open_dialog(cx, move |dialog, _, cx| {
+                window.open_alert_dialog(cx, move |alert, _, cx| {
                     let muted = cx.theme().muted_foreground;
                     let (this, keys, identity) = (this.clone(), keys.clone(), identity.clone());
                     let (profile_id, bucket, prefix) =
                         (profile_id.clone(), bucket.clone(), prefix.clone());
-                    dialog
+                    alert
                         .title(title.clone())
                         // Enter does not change who may read data.
                         .on_ok(|_, _, _| false)
@@ -3333,6 +3515,57 @@ impl Workspace {
         .detach();
     }
 
+    /// Opens a native file or folder picker and routes selected paths through
+    /// the standard conflict-checked upload pipeline into `target`.
+    fn prompt_upload(
+        &mut self,
+        target: Location,
+        directories: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(target, Location::Objects { .. }) {
+            return;
+        }
+        let prompt: SharedString = if directories {
+            t!("upload.choose_folder")
+        } else {
+            t!("upload.choose_files")
+        }
+        .into_owned()
+        .into();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: true,
+            prompt: Some(prompt),
+        });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let classified = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let is_dir = path.is_dir();
+                            (path, is_dir)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.start_copy(plan_drop(classified, &target), window, cx);
+            });
+        })
+        .detach();
+    }
+
     /// Asks for web addresses and queues their import into `location`.
     fn show_import(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
         let Location::Objects {
@@ -3511,10 +3744,10 @@ impl Workspace {
         let (title, confirm): (SharedString, SharedString) =
             (title.into_owned().into(), confirm.into_owned().into());
         let address = object.display();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_alert_dialog(cx, move |alert, _, cx| {
             let (workspace, object, etag) = (workspace.clone(), object.clone(), etag.clone());
             let muted = cx.theme().muted_foreground;
-            dialog
+            alert
                 .title(title.clone())
                 // Enter does not change who may read data.
                 .on_ok(|_, _, _| false)
@@ -3686,6 +3919,189 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens the scheduled sync jobs manager dialog.
+    fn show_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| JobsView::new(self.connections.clone(), cx));
+        self.jobs_view = Some(view.downgrade());
+        cx.subscribe_in(
+            &view,
+            window,
+            |workspace, _, event, window, cx| match event {
+                JobsViewEvent::CreateNew => {
+                    let first = workspace.connections.read(cx).profiles().first().cloned();
+                    let seed = JobFormSeed::blank(
+                        first.as_ref().map(|p| p.id.clone()),
+                        first.and_then(|p| p.compat.default_bucket),
+                    );
+                    workspace.show_job_form(seed, window, cx);
+                }
+                JobsViewEvent::Edit(job) => {
+                    workspace.show_job_form(JobFormSeed::from_saved(job), window, cx);
+                }
+                JobsViewEvent::ConfirmDelete(job) => {
+                    workspace.confirm_delete_job((**job).clone(), window, cx);
+                }
+            },
+        )
+        .detach();
+        let title: SharedString = t!("jobs.title").into_owned().into();
+        let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+        let workspace = cx.weak_entity();
+        let closing_id = view.entity_id();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let workspace = workspace.clone();
+            dialog
+                .title(title.clone())
+                .width(width)
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, _, cx| {
+                    let _ = workspace.update(cx, |workspace, _| {
+                        if workspace
+                            .jobs_view
+                            .as_ref()
+                            .is_some_and(|weak| weak.entity_id() == closing_id)
+                        {
+                            workspace.jobs_view = None;
+                        }
+                    });
+                })
+                .child(view.clone())
+        });
+    }
+
+    /// Opens the create/edit form for a scheduled sync job.
+    fn show_job_form(&mut self, seed: JobFormSeed, window: &mut Window, cx: &mut Context<Self>) {
+        let editing = seed.editing_id.is_some();
+        let profiles = self.connections.read(cx).profiles().to_vec();
+        if profiles.is_empty() && !editing {
+            Self::notify(
+                NotificationType::Info,
+                t!("jobs.need_connection").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        }
+        let title: SharedString = if editing {
+            t!("jobs.edit_title", name = seed.name.as_str())
+                .into_owned()
+                .into()
+        } else {
+            t!("jobs.new_title").into_owned().into()
+        };
+        let form = cx.new(|cx| JobForm::new(seed, profiles, window, cx));
+        cx.subscribe_in(&form, window, move |workspace, _, event, window, cx| {
+            window.close_dialog(cx);
+            if let JobFormEvent::Saved(saved) = event {
+                let message = if editing {
+                    t!("jobs.updated", name = saved.config.name.as_str()).into_owned()
+                } else {
+                    t!("jobs.created", name = saved.config.name.as_str()).into_owned()
+                };
+                Self::notify(NotificationType::Success, message, window, cx);
+                if let Some(view) = workspace.jobs_view.as_ref().and_then(WeakEntity::upgrade) {
+                    view.update(cx, |view, cx| view.reload(cx));
+                }
+            }
+        })
+        .detach();
+        let width = rems(FORM_WIDTH + 4.).to_pixels(window.rem_size());
+        window.open_dialog(cx, move |modal, _, cx| {
+            let busy = form.read(cx).is_busy();
+            modal
+                .title(title.clone())
+                .width(width)
+                .keyboard(!busy)
+                .overlay_closable(!busy)
+                .close_button(!busy)
+                .on_ok(|_, _, _| false)
+                .child(form.clone())
+        });
+    }
+
+    /// Confirms deletion of a saved sync job using an AlertDialog.
+    fn confirm_delete_job(
+        &mut self,
+        job: supas3_core::commands::jobs::SavedJob,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.weak_entity();
+        let title: SharedString = t!("jobs.delete_title", name = job.config.name.as_str())
+            .into_owned()
+            .into();
+        let body: SharedString = t!("jobs.delete_body").into_owned().into();
+        let job_id = job.id.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (workspace, job_id) = (workspace.clone(), job_id.clone());
+            alert
+                .title(title.clone())
+                .description(body.clone())
+                .on_ok(|_, _, _| false)
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel-delete-job")
+                                .outline()
+                                .label(t!("action.cancel").into_owned())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("confirm-delete-job")
+                                .danger()
+                                .label(t!("action.delete").into_owned())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let job_id = job_id.clone();
+                                    let _ = workspace.update(cx, |_, cx| {
+                                        let Some(requests) = AppBackend::requests(cx) else {
+                                            return;
+                                        };
+                                        cx.spawn_in(window, async move |workspace, cx| {
+                                            let result = requests.delete_saved_job(job_id).await;
+                                            let _ =
+                                                workspace.update_in(cx, |workspace, window, cx| {
+                                                    match result {
+                                                        Ok(()) => {
+                                                            Self::notify(
+                                                                NotificationType::Success,
+                                                                t!("jobs.deleted").into_owned(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                            if let Some(view) = workspace
+                                                                .jobs_view
+                                                                .as_ref()
+                                                                .and_then(WeakEntity::upgrade)
+                                                            {
+                                                                view.update(cx, |view, cx| {
+                                                                    view.reload(cx)
+                                                                });
+                                                            }
+                                                        }
+                                                        Err(error) => Self::notify(
+                                                            NotificationType::Error,
+                                                            t!(
+                                                                "jobs.delete_failed",
+                                                                detail = brief_error(&error)
+                                                            )
+                                                            .into_owned(),
+                                                            window,
+                                                            cx,
+                                                        ),
+                                                    }
+                                                });
+                                        })
+                                        .detach();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// Asks for the transfer limits, applies them and saves them.
     fn show_transfer_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.settings.transfers;
@@ -3736,6 +4152,7 @@ impl Workspace {
             dialog
                 .title(t!("about.title").into_owned())
                 .width(width)
+                .on_ok(|_, _, _| false)
                 .child(
                     v_flex()
                         .gap_3()
@@ -3837,12 +4254,16 @@ impl Workspace {
         self.form = Some(form.clone());
         let workspace = cx.weak_entity();
         let width = rems(FORM_WIDTH).to_pixels(window.rem_size());
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let submit = form.clone();
             let (closed_form, closed_workspace) = (form.clone(), workspace.clone());
+            let busy = form.read(cx).is_busy();
             dialog
                 .title(title.clone())
                 .width(width)
+                .keyboard(!busy)
+                .overlay_closable(!busy)
+                .close_button(!busy)
                 .child(form.clone())
                 // Enter saves through the form, which closes the dialog only
                 // after the connection has been stored.
@@ -3881,12 +4302,14 @@ impl Workspace {
         let title: SharedString = t!("connection.delete_title", name = profile.name)
             .into_owned()
             .into();
-        window.open_dialog(cx, move |dialog, _, _| {
+        let body: SharedString = t!("connection.delete_body").into_owned().into();
+        window.open_alert_dialog(cx, move |alert, _, _| {
             let workspace = workspace.clone();
             let profile_id = profile.id.clone();
-            dialog
+            alert
                 .title(title.clone())
-                .child(t!("connection.delete_body").into_owned())
+                .description(body.clone())
+                .on_ok(|_, _, _| false)
                 .footer(
                     h_flex()
                         .gap_2()
@@ -4506,6 +4929,21 @@ impl Workspace {
                             })
                             .on_click(cx.listener(|workspace, _, window, cx| {
                                 workspace.show_form(None, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("scheduled-jobs")
+                            .w_full()
+                            .ghost()
+                            .icon(IconName::Calendar)
+                            .when(!collapsed, |this| {
+                                this.label(t!("sidebar.scheduled_jobs").into_owned())
+                            })
+                            .when(collapsed, |this| {
+                                this.tooltip(t!("sidebar.scheduled_jobs").into_owned())
+                            })
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.show_jobs(window, cx);
                             })),
                     )
                     .child(self.preferences_button(workspace, settings, collapsed)),

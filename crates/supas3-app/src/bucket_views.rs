@@ -389,6 +389,7 @@ impl Render for PolicyDialog {
             .gap_3()
             .child(
                 Textarea::new(&self.text)
+                    .font_family(cx.theme().mono_font_family.clone())
                     .h(height)
                     .disabled(self.progress.busy),
             )

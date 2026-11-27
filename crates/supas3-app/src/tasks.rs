@@ -6,6 +6,7 @@ use rust_i18n::t;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use supas3_core::commands::jobs::SavedJob;
 use supas3_core::host::{Event, EventSink};
 use supas3_core::transfer::{TransferEvent, TransferJob, TransferStatus, TransferType};
 
@@ -245,6 +246,7 @@ pub enum TaskFilter {
 pub struct TaskCounts {
     pub active: usize,
     pub failed: usize,
+    pub retryable_failed: usize,
     pub finished: usize,
 }
 
@@ -510,6 +512,15 @@ impl Tasks {
             .collect()
     }
 
+    /// The ids of every failed backend transfer that can be retried, newest first.
+    pub fn retryable_failed_ids(&self) -> Vec<String> {
+        self.list(TaskFilter::Failed)
+            .into_iter()
+            .filter(|task| task.origin == TaskOrigin::Transfer && task.retryable)
+            .map(|task| task.id.clone())
+            .collect()
+    }
+
     pub fn get(&self, id: &str) -> Option<&Task> {
         self.by_id.get(id)
     }
@@ -518,7 +529,12 @@ impl Tasks {
         let mut counts = TaskCounts::default();
         for task in self.by_id.values() {
             match task.state {
-                TaskState::Failed(_) => counts.failed += 1,
+                TaskState::Failed(_) => {
+                    counts.failed += 1;
+                    if task.origin == TaskOrigin::Transfer && task.retryable {
+                        counts.retryable_failed += 1;
+                    }
+                }
                 TaskState::Completed | TaskState::Cancelled => counts.finished += 1,
                 _ => counts.active += 1,
             }
@@ -560,7 +576,12 @@ impl Tasks {
         let mut matching: Vec<&Task> = Vec::new();
         for task in self.by_id.values() {
             match task.state {
-                TaskState::Failed(_) => counts.failed += 1,
+                TaskState::Failed(_) => {
+                    counts.failed += 1;
+                    if task.origin == TaskOrigin::Transfer && task.retryable {
+                        counts.retryable_failed += 1;
+                    }
+                }
                 TaskState::Completed | TaskState::Cancelled => counts.finished += 1,
                 _ => {
                     counts.active += 1;
@@ -633,6 +654,9 @@ fn supersedes(new: &TransferEvent, held: &TransferEvent) -> bool {
 /// backend's list instead.
 const ADDED_LIMIT: usize = 5000;
 
+/// The most finished scheduled-job notifications buffered between polls.
+const FINISHED_JOBS_LIMIT: usize = 32;
+
 /// Backend events waiting to be shown.
 ///
 /// The backend calls the sink from transfer tasks, sometimes while holding its
@@ -651,6 +675,8 @@ struct Pending {
     updates: HashMap<String, TransferEvent>,
     overflowed: bool,
     storage_errors: Vec<StorageError>,
+    jobs_changed: bool,
+    finished_jobs: Vec<SavedJob>,
 }
 
 /// Something the backend could not write to disk while it worked.
@@ -671,6 +697,10 @@ pub struct Collected {
     /// Announcements were dropped: read the backend's list to catch up.
     pub overflowed: bool,
     pub storage_errors: Vec<StorageError>,
+    /// At least one saved sync job changed state on disk.
+    pub jobs_changed: bool,
+    /// Saved sync jobs that finished a run since the last poll.
+    pub finished_jobs: Vec<SavedJob>,
 }
 
 impl Collected {
@@ -679,6 +709,8 @@ impl Collected {
             && self.updates.is_empty()
             && !self.overflowed
             && self.storage_errors.is_empty()
+            && !self.jobs_changed
+            && self.finished_jobs.is_empty()
     }
 }
 
@@ -721,21 +753,45 @@ impl EventQueue {
                     pending.updates.insert(update.job_id.clone(), update);
                 }
             }
+            "saved-job-changed" => {
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.jobs_changed = true;
+            }
+            "saved-job-finished" => {
+                let parsed = serde_json::from_value::<SavedJob>(event.payload).ok();
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.jobs_changed = true;
+                if let Some(job) = parsed {
+                    if pending.finished_jobs.len() < FINISHED_JOBS_LIMIT {
+                        pending.finished_jobs.push(job);
+                    }
+                }
+            }
             "transfer-journal-error" | "saved-job-storage-error" => {
                 let detail = event
                     .payload
                     .as_str()
                     .map(str::to_string)
                     .unwrap_or_else(|| event.payload.to_string());
-                let error = if event.name == "transfer-journal-error" {
-                    StorageError::Journal(detail)
-                } else {
+                let is_saved_job = event.name == "saved-job-storage-error";
+                let error = if is_saved_job {
                     StorageError::SavedJob(detail)
+                } else {
+                    StorageError::Journal(detail)
                 };
                 let mut pending = self
                     .pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if is_saved_job {
+                    pending.jobs_changed = true;
+                }
                 // One of each kind is enough to say what happened.
                 if !pending.storage_errors.contains(&error) && pending.storage_errors.len() < 8 {
                     pending.storage_errors.push(error);
@@ -756,11 +812,13 @@ impl EventQueue {
             updates: pending.updates.drain().map(|(_, update)| update).collect(),
             overflowed: std::mem::take(&mut pending.overflowed),
             storage_errors: std::mem::take(&mut pending.storage_errors),
+            jobs_changed: std::mem::take(&mut pending.jobs_changed),
+            finished_jobs: std::mem::take(&mut pending.finished_jobs),
         }
     }
 }
 
-/// A speed as people read it, such as `1.2 MB/s`.
+/// A speed as people read it, such as `1.2 MiB/s`.
 pub fn format_speed(bytes_per_second: f64) -> String {
     format!(
         "{}/s",
@@ -1213,7 +1271,7 @@ mod tests {
     #[test]
     fn speeds_are_shown_per_second() {
         assert_eq!(format_speed(0.0), "0 B/s");
-        assert_eq!(format_speed(1536.0), "1.5 KB/s");
+        assert_eq!(format_speed(1536.0), "1.5 KiB/s");
         assert_eq!(format_speed(-5.0), "0 B/s");
     }
 
@@ -1292,5 +1350,48 @@ mod tests {
             created_at: 2,
         });
         assert_eq!(tasks.active_progress(), (40, 100, 10.0));
+    }
+
+    #[test]
+    fn saved_job_events_are_collected_and_bounded() {
+        let queue = Arc::new(EventQueue::default());
+        let sink = queue.sink();
+        sink(Event {
+            name: "saved-job-changed".into(),
+            payload: serde_json::json!(null),
+        });
+        let collected = queue.collect();
+        assert!(collected.jobs_changed);
+        assert!(collected.finished_jobs.is_empty());
+        assert!(queue.collect().is_empty());
+
+        let finished = supas3_core::commands::jobs::SavedJob {
+            id: "job-1".into(),
+            profile_identity: "id".into(),
+            enabled: true,
+            next_run: Some(1200),
+            last_run: None,
+            config: supas3_core::commands::jobs::JobConfig {
+                name: "Backup".into(),
+                local_path: "/tmp".into(),
+                profile_id: "p1".into(),
+                bucket: "b1".into(),
+                region: None,
+                prefix: String::new(),
+                options: Default::default(),
+                bandwidth: 0,
+                interval_minutes: Some(60),
+                allow_replacement: false,
+            },
+        };
+        for _ in 0..40 {
+            sink(Event {
+                name: "saved-job-finished".into(),
+                payload: serde_json::to_value(&finished).unwrap(),
+            });
+        }
+        let collected = queue.collect();
+        assert!(collected.jobs_changed);
+        assert_eq!(collected.finished_jobs.len(), super::FINISHED_JOBS_LIMIT);
     }
 }

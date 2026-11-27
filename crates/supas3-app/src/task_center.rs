@@ -3,6 +3,7 @@
 
 use crate::app_jobs::AppJobs;
 use crate::app_state::AppBackend;
+use crate::error_details::ErrorDetails;
 use crate::listing::format_size;
 use crate::location::Location;
 use crate::tasks::{
@@ -39,6 +40,10 @@ pub enum TaskCenterEvent {
     Ended(Vec<(String, TaskState)>),
     /// The backend could not write something to disk.
     StorageFailed(Vec<crate::tasks::StorageError>),
+    /// Saved sync jobs changed state, with any runs that just finished.
+    JobsUpdated {
+        finished: Vec<supas3_core::commands::jobs::SavedJob>,
+    },
 }
 
 struct TaskCache {
@@ -98,6 +103,11 @@ impl TaskCenter {
                     cx.emit(TaskCenterEvent::StorageFailed(
                         collected.storage_errors.clone(),
                     ));
+                }
+                if collected.jobs_changed || !collected.finished_jobs.is_empty() {
+                    cx.emit(TaskCenterEvent::JobsUpdated {
+                        finished: collected.finished_jobs.clone(),
+                    });
                 }
                 for job in &collected.added {
                     center.tasks.add(job);
@@ -184,6 +194,80 @@ impl TaskCenter {
         cx.emit(TaskCenterEvent::Ended(ended));
     }
 
+    /// Runs the full per-row retry lifecycle for one failed/cancelled backend
+    /// transfer (`claim`, `kept` requeue, same-ID vs new-ID cleanup, `restore`
+    /// on failure, and selective `release`). Shared by single-row Retry and
+    /// Retry All Failed.
+    fn retry_one(&mut self, id: String, report_claimed: bool, cx: &mut Context<Self>) -> bool {
+        let Some(task) = self.tasks.get(&id) else {
+            return false;
+        };
+        if task.origin != TaskOrigin::Transfer || !task.state.has_stopped_short() || !task.retryable
+        {
+            return false;
+        }
+        let Some(requests) = AppBackend::requests(cx) else {
+            return false;
+        };
+        if !crate::auto_retry::claim(&id) {
+            if report_claimed {
+                self.error = Some(t!("retry.in_progress").into_owned());
+                cx.notify();
+            }
+            return false;
+        }
+        let ended_as = if task.kept {
+            self.tasks.requeue(&id)
+        } else {
+            None
+        };
+        cx.notify();
+        cx.spawn(async move |center, cx| {
+            let mut same = false;
+            let result = match requests.retry_transfer(id.clone()).await {
+                Ok(Some(new_id)) if new_id == id => {
+                    same = true;
+                    Ok(true)
+                }
+                Ok(Some(_)) => {
+                    let gone = matches!(requests.transfer_job(id.clone()).await, Ok(None));
+                    Ok(!gone)
+                }
+                Ok(None) => Err(t!("tasks.cannot_retry").into_owned()),
+                Err(error) => Err(error),
+            };
+            if result.is_err() || same {
+                crate::auto_retry::release(&id);
+            }
+            let _ = center.update(cx, |center, cx| {
+                if let Some(state) = ended_as.clone().filter(|_| !same) {
+                    center.tasks.restore(&id, state);
+                }
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => center.tasks.remove(&id),
+                    Err(error) => center.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Retries every failed retryable backend transfer using the shared
+    /// per-row retry lifecycle.
+    fn retry_all_failed(&mut self, cx: &mut Context<Self>) {
+        let ids = self.tasks.retryable_failed_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.error = None;
+        for id in ids {
+            self.retry_one(id, false, cx);
+        }
+    }
+
     /// Runs a request for one task and removes it from the list when asked.
     fn act(&mut self, id: String, action: TaskAction, cx: &mut Context<Self>) {
         // Work the application runs itself is handled here.
@@ -204,59 +288,25 @@ impl TaskCenter {
             cx.notify();
             return;
         }
+        if action == TaskAction::Retry {
+            self.error = None;
+            self.retry_one(id, true, cx);
+            return;
+        }
         let Some(requests) = AppBackend::requests(cx) else {
             return;
         };
-        // A retry the app has under way for this transfer comes first.
-        if action == TaskAction::Retry && !crate::auto_retry::claim(&id) {
-            self.error = Some(t!("retry.in_progress").into_owned());
-            cx.notify();
-            return;
-        }
         self.error = None;
-        // One that kept what it sent goes on under its own id: it is
-        // followed again from now, so its updates apply.
-        let ended_as =
-            if action == TaskAction::Retry && self.tasks.get(&id).is_some_and(|task| task.kept) {
-                self.tasks.requeue(&id)
-            } else {
-                None
-            };
         cx.notify();
         cx.spawn(async move |center, cx| {
-            // For a retry: whether it goes on under its own id.
-            let mut same = false;
             let result = match action {
                 TaskAction::Cancel => requests.cancel_transfer(id.clone()).await.map(|_| true),
-                // `None`: the backend has nothing to retry it with.
-                TaskAction::Retry => match requests.retry_transfer(id.clone()).await {
-                    Ok(Some(new_id)) if new_id == id => {
-                        same = true;
-                        Ok(true)
-                    }
-                    // Queued anew. A download from an earlier run drops its
-                    // old record; its row goes too.
-                    Ok(Some(_)) => {
-                        let gone = matches!(requests.transfer_job(id.clone()).await, Ok(None));
-                        Ok(!gone)
-                    }
-                    Ok(None) => Err(t!("tasks.cannot_retry").into_owned()),
-                    Err(error) => Err(error),
-                },
                 TaskAction::Remove => requests.remove_transfer(id.clone()).await.map(|_| true),
                 TaskAction::Pause => requests.pause_transfer(id.clone()).await,
                 TaskAction::Continue => requests.continue_transfer(id.clone()).await,
+                TaskAction::Retry => unreachable!("handled above"),
             };
-            // Retried anew: the old transfer stays taken, so the app does
-            // not retry it again. One that goes on under its own id may
-            // need retrying again later.
-            if action == TaskAction::Retry && (result.is_err() || same) {
-                crate::auto_retry::release(&id);
-            }
             let _ = center.update(cx, |center, cx| {
-                if let Some(state) = ended_as.clone().filter(|_| !same) {
-                    center.tasks.restore(&id, state);
-                }
                 match result {
                     Ok(_) if action == TaskAction::Remove => center.tasks.remove(&id),
                     Ok(true) => {}
@@ -266,8 +316,6 @@ impl TaskCenter {
                     Ok(false) if action == TaskAction::Continue => {
                         center.error = Some(t!("tasks.cannot_continue").into_owned())
                     }
-                    // Retried as a new transfer, whose own row follows.
-                    Ok(false) if action == TaskAction::Retry => center.tasks.remove(&id),
                     Ok(false) => center.error = Some(t!("tasks.cannot_retry").into_owned()),
                     Err(error) => center.error = Some(error),
                 }
@@ -480,6 +528,14 @@ impl TaskCenter {
                         .child(Tab::new().label(t!("tasks.filter_finished").into_owned())),
                 )
                 .child(
+                    Button::new("retry-all-failed")
+                        .ghost()
+                        .small()
+                        .label(t!("tasks.retry_all_failed").into_owned())
+                        .disabled(counts.retryable_failed == 0)
+                        .on_click(cx.listener(|center, _, _, cx| center.retry_all_failed(cx))),
+                )
+                .child(
                     Button::new("cancel-all")
                         .ghost()
                         .small()
@@ -510,38 +566,35 @@ impl TaskCenter {
             TaskKind::Rename => (IconName::Replace, t!("tasks.rename")),
             TaskKind::Access => (IconName::Settings, t!("tasks.access")),
         };
-        let (state_text, danger) = match &task.state {
-            TaskState::Queued => (t!("tasks.state_queued").into_owned(), false),
-            TaskState::Running => (
-                match (task.fraction(), task.origin) {
-                    // Work the application runs itself reports no speed.
-                    (Some(fraction), TaskOrigin::App) => format!("{:.0}%", fraction * 100.0),
-                    (None, TaskOrigin::App) => t!("tasks.state_running").into_owned(),
-                    (Some(fraction), _) => format!(
-                        "{:.0}% · {}",
-                        fraction * 100.0,
-                        format_speed(task.bytes_per_second)
-                    ),
-                    (None, _) => format_speed(task.bytes_per_second),
-                },
-                false,
-            ),
-            TaskState::Paused => (
-                match task.fraction() {
-                    Some(fraction) => t!(
-                        "tasks.state_paused_at",
-                        percent = format!("{:.0}", fraction * 100.0)
-                    )
-                    .into_owned(),
-                    None => t!("tasks.state_paused").into_owned(),
-                },
-                false,
-            ),
-            TaskState::Completed => (t!("tasks.state_completed").into_owned(), false),
-            TaskState::Cancelled => (t!("tasks.state_cancelled").into_owned(), false),
-            TaskState::Failed(message) => {
-                (t!("tasks.state_failed", error = message).into_owned(), true)
-            }
+        let failed_message = match &task.state {
+            TaskState::Failed(message) => Some(message.clone()),
+            _ => None,
+        };
+        let danger = failed_message.is_some();
+        let state_text = match &task.state {
+            TaskState::Queued => t!("tasks.state_queued").into_owned(),
+            TaskState::Running => match (task.fraction(), task.origin) {
+                // Work the application runs itself reports no speed.
+                (Some(fraction), TaskOrigin::App) => format!("{:.0}%", fraction * 100.0),
+                (None, TaskOrigin::App) => t!("tasks.state_running").into_owned(),
+                (Some(fraction), _) => format!(
+                    "{:.0}% · {}",
+                    fraction * 100.0,
+                    format_speed(task.bytes_per_second)
+                ),
+                (None, _) => format_speed(task.bytes_per_second),
+            },
+            TaskState::Paused => match task.fraction() {
+                Some(fraction) => t!(
+                    "tasks.state_paused_at",
+                    percent = format!("{:.0}", fraction * 100.0)
+                )
+                .into_owned(),
+                None => t!("tasks.state_paused").into_owned(),
+            },
+            TaskState::Completed => t!("tasks.state_completed").into_owned(),
+            TaskState::Cancelled => t!("tasks.state_cancelled").into_owned(),
+            TaskState::Failed(_) => String::new(),
         };
         let action = |name: &str, label: String, action: TaskAction, cx: &mut Context<Self>| {
             let id = id.clone();
@@ -589,12 +642,13 @@ impl TaskCenter {
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("{} → {}", task.source, task.target)),
                     )
-                    .when(danger, |this| {
+                    .when_some(failed_message, |this, message| {
                         this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().danger)
-                                .child(state_text.clone()),
+                            ErrorDetails::new(
+                                SharedString::from(format!("task-error-{}", task.id)),
+                                message,
+                            )
+                            .danger(),
                         )
                     }),
             )

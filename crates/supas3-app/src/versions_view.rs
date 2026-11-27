@@ -300,6 +300,7 @@ impl VersionsView {
             .as_deref()
             .map(format_modified)
             .unwrap_or_default();
+        let mono = cx.theme().mono_font_family.clone();
         v_flex()
             .w_full()
             .px_2()
@@ -312,12 +313,19 @@ impl VersionsView {
                     .w_full()
                     .gap_3()
                     .text_sm()
-                    .child(div().w(rems(11.)).flex_shrink_0().child(modified))
                     .child(
                         div()
-                            .w(rems(5.))
+                            .w(rems(11.))
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .child(modified),
+                    )
+                    .child(
+                        div()
+                            .w(rems(5.5))
                             .flex_shrink_0()
                             .text_right()
+                            .font_family(mono.clone())
                             .text_color(muted)
                             .child(version.size.map(format_size).unwrap_or_default()),
                     )
@@ -327,6 +335,7 @@ impl VersionsView {
                             .min_w_0()
                             .truncate()
                             .text_xs()
+                            .font_family(mono)
                             .text_color(muted)
                             .child(short_version_id(&id)),
                     )
@@ -493,6 +502,7 @@ impl Render for VersionsView {
                 div()
                     .flex_shrink_0()
                     .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
                     .text_color(muted)
                     .truncate()
                     .child(self.object.display()),

@@ -320,3 +320,29 @@ async fn on_this_computer_filter_new_folder_and_move_work(cx: &mut TestAppContex
     cx.update(AppBackend::shutdown);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[gpui_kit::test]
+async fn close_window_action_closes_extra_tab_before_closing_window(cx: &mut TestAppContext) {
+    let (window, workspace) = open(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let active = workspace.read(cx).active;
+        let pane = workspace.read(cx).pane(active).clone();
+        assert_eq!(pane.read(cx).layout().tabs.len(), 1);
+        pane.update(cx, |pane, cx| {
+            pane.add_tab(
+                crate::location::Location::Local(std::env::temp_dir()),
+                window,
+                cx,
+            )
+        });
+        assert_eq!(pane.read(cx).layout().tabs.len(), 2);
+        workspace.update(cx, |ws, cx| ws.close_active_tab_or_window(window, cx));
+        assert_eq!(
+            pane.read(cx).layout().tabs.len(),
+            1,
+            "Cmd/Ctrl+W must close the active tab first when multiple tabs are open"
+        );
+    })
+    .unwrap();
+}

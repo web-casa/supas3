@@ -608,6 +608,7 @@ impl Render for ObjectView {
             ),
             Body::Image { image, size } => self.render_image(image, *size, height, cx),
             Body::Text { input, .. } => Textarea::new(input)
+                .font_family(cx.theme().mono_font_family.clone())
                 .when(self.in_tab, |this| this.flex_1().min_h_0())
                 .when(!self.in_tab, |this| this.h(height))
                 .readonly(!editable || self.saving)
@@ -632,6 +633,7 @@ impl Render for ObjectView {
                 div()
                     .flex_shrink_0()
                     .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
                     .text_color(cx.theme().muted_foreground)
                     .truncate()
                     .child(self.file.display()),

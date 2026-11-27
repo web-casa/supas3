@@ -7,33 +7,51 @@ pub fn infer_content_type(key: &str) -> String {
         .to_string()
 }
 
-pub fn validate_content_type(value: &str) -> Result<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentTypeError {
+    Empty,
+    TooLong,
+    Invalid,
+    Wildcard,
+}
+
+pub fn check_content_type(value: &str) -> std::result::Result<String, ContentTypeError> {
     let value = value.trim();
     if value.is_empty() {
-        return Err(AppError::ConfigError(
-            "Content-Type cannot be empty".to_string(),
-        ));
+        return Err(ContentTypeError::Empty);
     }
     if value.len() > 255 {
-        return Err(AppError::ConfigError(
-            "Content-Type cannot exceed 255 characters".to_string(),
-        ));
+        return Err(ContentTypeError::TooLong);
     }
 
-    let parsed = value.parse::<mime::Mime>().map_err(|_| {
-        AppError::ConfigError(format!(
-            "Invalid Content-Type '{}'. Use a media type such as text/html or application/json.",
-            value
-        ))
-    })?;
+    let parsed = value
+        .parse::<mime::Mime>()
+        .map_err(|_| ContentTypeError::Invalid)?;
 
     if parsed.type_() == mime::STAR || parsed.subtype() == mime::STAR {
-        return Err(AppError::ConfigError(
-            "Content-Type cannot contain a wildcard".to_string(),
-        ));
+        return Err(ContentTypeError::Wildcard);
     }
 
     Ok(parsed.to_string())
+}
+
+pub fn validate_content_type(value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    check_content_type(trimmed).map_err(|err| match err {
+        ContentTypeError::Empty => {
+            AppError::ConfigError("Content-Type cannot be empty".to_string())
+        }
+        ContentTypeError::TooLong => {
+            AppError::ConfigError("Content-Type cannot exceed 255 characters".to_string())
+        }
+        ContentTypeError::Invalid => AppError::ConfigError(format!(
+            "Invalid Content-Type '{}'. Use a media type such as text/html or application/json.",
+            trimmed
+        )),
+        ContentTypeError::Wildcard => {
+            AppError::ConfigError("Content-Type cannot contain a wildcard".to_string())
+        }
+    })
 }
 
 #[cfg(test)]

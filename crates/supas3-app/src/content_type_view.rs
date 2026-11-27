@@ -11,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
-use supas3_core::s3::{infer_content_type, validate_content_type};
+use supas3_core::s3::{check_content_type, infer_content_type, ContentTypeError};
 
 pub enum ContentTypeEvent {
     /// The user confirmed a valid type, different from the current one.
@@ -75,7 +75,7 @@ impl ContentTypeDialog {
             return;
         }
         let typed = self.input.read(cx).value().to_string();
-        match validate_content_type(&typed) {
+        match check_content_type(&typed) {
             Ok(value) if self.is_current(&value) => {
                 self.problem = Some(t!("content_type.unchanged").into_owned());
             }
@@ -84,7 +84,18 @@ impl ContentTypeDialog {
                 self.error = None;
                 cx.emit(ContentTypeEvent::Submitted(value));
             }
-            Err(error) => self.problem = Some(error.to_string()),
+            Err(ContentTypeError::Empty) => {
+                self.problem = Some(t!("content_type.empty").into_owned());
+            }
+            Err(ContentTypeError::TooLong) => {
+                self.problem = Some(t!("content_type.too_long").into_owned());
+            }
+            Err(ContentTypeError::Invalid) => {
+                self.problem = Some(t!("content_type.invalid", value = typed.trim()).into_owned());
+            }
+            Err(ContentTypeError::Wildcard) => {
+                self.problem = Some(t!("content_type.wildcard").into_owned());
+            }
         }
         cx.notify();
     }
@@ -93,7 +104,7 @@ impl ContentTypeDialog {
     /// may spell in other case, as in "text/plain; charset=UTF-8".
     fn is_current(&self, value: &str) -> bool {
         self.current.as_deref().is_some_and(|current| {
-            validate_content_type(current)
+            check_content_type(current)
                 .map_or_else(|_| current == value, |current| current == value)
         })
     }
@@ -120,7 +131,7 @@ impl Render for ContentTypeDialog {
         }
         let muted = cx.theme().muted_foreground;
         // Nothing to change while the type typed is the one it has.
-        let unchanged = validate_content_type(&self.input.read(cx).value())
+        let unchanged = check_content_type(&self.input.read(cx).value())
             .is_ok_and(|value| self.is_current(&value));
         v_flex()
             .w_full()
@@ -272,5 +283,64 @@ mod tests {
         })
         .await;
         cx.update(|cx| assert_eq!(host.read(cx).submitted, ["text/markdown"]));
+    }
+
+    #[gpui_kit::test]
+    async fn invalid_content_type_uses_localized_error_keys(cx: &mut TestAppContext) {
+        use rust_i18n::t;
+
+        cx.update(gpui_kit::init);
+        let (window, host) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(600.), px(500.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    let dialog = cx.new(|cx| {
+                        ContentTypeDialog::new("notes.md", Some("text/plain".into()), window, cx)
+                    });
+                    let events = cx.subscribe(&dialog, |host: &mut Host, _, event, _| {
+                        let ContentTypeEvent::Submitted(value) = event;
+                        host.submitted.push(value.clone());
+                    });
+                    Host {
+                        dialog,
+                        submitted: Vec::new(),
+                        _events: events,
+                    }
+                })
+            })
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            let dialog = host.read(cx).dialog.clone();
+            let input = dialog.read(cx).input.clone();
+            input.update(cx, |i, cx| i.set_value("text/*", window, cx));
+            dialog.update(cx, |d, cx| d.submit(cx));
+            assert_eq!(
+                dialog.read(cx).problem.as_deref(),
+                Some(t!("content_type.wildcard").as_ref())
+            );
+            input.update(cx, |i, cx| i.set_value("   ", window, cx));
+            dialog.update(cx, |d, cx| d.submit(cx));
+            assert_eq!(
+                dialog.read(cx).problem.as_deref(),
+                Some(t!("content_type.empty").as_ref())
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            t!("content_type.wildcard", locale = "zh-CN").as_ref(),
+            "内容类型不能包含通配符（*）。"
+        );
+        assert_eq!(
+            t!("content_type.empty", locale = "zh-CN").as_ref(),
+            "内容类型不能为空。"
+        );
     }
 }

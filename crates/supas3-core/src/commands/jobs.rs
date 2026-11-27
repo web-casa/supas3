@@ -20,6 +20,17 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// Formats a Unix epoch timestamp (seconds) in local time as `YYYY-MM-DD HH:MM`.
+pub fn format_local_timestamp(epoch_secs: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch_secs, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| epoch_secs.to_string())
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobConfig {
@@ -123,7 +134,7 @@ impl SavedJob {
         run.status = "Running".into();
         Ok(())
     }
-    fn active(&self) -> bool {
+    pub fn active(&self) -> bool {
         self.last_run
             .as_ref()
             .is_some_and(|r| r.finished_at.is_none())
@@ -179,6 +190,7 @@ pub struct JobStore {
     error: Option<String>,
     notify: Arc<tokio::sync::Notify>,
     launches: Vec<tokio::task::AbortHandle>,
+    app: Option<AppHandle>,
 }
 pub type JobState = Arc<Mutex<JobStore>>;
 
@@ -194,7 +206,14 @@ impl JobStore {
             error: Some(error),
             notify: Arc::new(tokio::sync::Notify::new()),
             launches: Vec::new(),
+            app: None,
         }
+    }
+    pub fn set_app_handle(&mut self, app: AppHandle) {
+        self.app = Some(app);
+    }
+    pub fn clear_app_handle(&mut self) {
+        self.app = None;
     }
     pub fn open(path: PathBuf, time: i64) -> Result<Self> {
         let parent = path
@@ -247,6 +266,7 @@ impl JobStore {
             error: None,
             notify: Arc::new(tokio::sync::Notify::new()),
             launches: Vec::new(),
+            app: None,
         };
         if needs_recovery_write {
             store.change(|data| {
@@ -280,6 +300,9 @@ impl JobStore {
         crate::credentials::write_private_file(&self.path, &bytes)?;
         self.data = candidate;
         self.notify.notify_waiters();
+        if let Some(app) = &self.app {
+            let _ = app.emit("saved-job-changed", ());
+        }
         Ok(result)
     }
 }
@@ -288,6 +311,16 @@ fn find<'a>(data: &'a mut Journal, id: &str) -> Result<&'a mut SavedJob> {
         .iter_mut()
         .find(|j| j.id == id)
         .ok_or_else(|| invalid("Saved job not found."))
+}
+
+async fn verify_local_folder(local_path: String) -> Result<()> {
+    let metadata = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&local_path))
+        .await
+        .map_err(|e| invalid(&e.to_string()))??;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(invalid("Choose a real local folder, not a symlink."));
+    }
+    Ok(())
 }
 
 pub async fn list_saved_jobs(state: State<'_, JobState>) -> Result<Vec<SavedJob>> {
@@ -300,6 +333,7 @@ pub async fn list_saved_jobs(state: State<'_, JobState>) -> Result<Vec<SavedJob>
 pub async fn save_sync_job(
     config: JobConfig,
     approved: bool,
+    expected_profile_identity: Option<String>,
     state: State<'_, JobState>,
     profiles: State<'_, ProfileState>,
 ) -> Result<SavedJob> {
@@ -314,13 +348,18 @@ pub async fn save_sync_job(
         .await?
         .ok_or_else(|| invalid("Select a profile."))?;
     super::operations::validate_operation_profile(Some(&config.profile_id), &profile.id)?;
-    let metadata = std::fs::symlink_metadata(&config.local_path)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(invalid("Choose a real local folder, not a symlink."));
+    let profile_identity = profile.cache_identity();
+    if let Some(expected) = expected_profile_identity {
+        if profile_identity != expected {
+            return Err(invalid(
+                "Profile settings changed while editing. Reopen the form and review the destination again.",
+            ));
+        }
     }
+    verify_local_folder(config.local_path.clone()).await?;
     let mut job = SavedJob {
         id: uuid::Uuid::new_v4().to_string(),
-        profile_identity: profile.cache_identity(),
+        profile_identity,
         enabled: config.interval_minutes.is_some(),
         config,
         next_run: None,
@@ -333,6 +372,71 @@ pub async fn save_sync_job(
         }
         data.jobs.push(job.clone());
         Ok(job)
+    })
+}
+pub async fn update_saved_job(
+    id: String,
+    config: JobConfig,
+    expected_profile_identity: String,
+    approved_profile_identity: Option<String>,
+    state: State<'_, JobState>,
+    profiles: State<'_, ProfileState>,
+) -> Result<SavedJob> {
+    config.validate()?;
+    let profile = profiles
+        .read()
+        .await
+        .get_profile(&config.profile_id)
+        .await?;
+    let new_identity = profile.cache_identity();
+    if let Some(approved_identity) = approved_profile_identity.as_deref() {
+        if approved_identity != new_identity {
+            return Err(invalid(
+                "Profile settings changed while editing. Reopen the form and review the destination again.",
+            ));
+        }
+    }
+    verify_local_folder(config.local_path.clone()).await?;
+    state.lock().await.change(|data| {
+        let job = find(data, &id)?;
+        if job.active() {
+            return Err(invalid(
+                "Wait for this run to finish, or cancel it, before editing the job.",
+            ));
+        }
+        if job.profile_identity != expected_profile_identity {
+            return Err(invalid(
+                "This saved job changed while you were editing it. Reopen and review the destination before saving.",
+            ));
+        }
+        let destination_or_policy_changed = job.profile_identity != new_identity
+            || job.config.profile_id != config.profile_id
+            || job.config.bucket != config.bucket
+            || job.config.region != config.region
+            || job.config.prefix != config.prefix
+            || job.config.local_path != config.local_path
+            || (!job.config.allow_replacement && config.allow_replacement);
+        if destination_or_policy_changed && approved_profile_identity.is_none() {
+            return Err(invalid(
+                "Re-approve the destination and replacement settings before saving these changes.",
+            ));
+        }
+        let was_enabled = job.enabled;
+        job.config = config;
+        job.profile_identity = new_identity;
+        if job.config.interval_minutes.is_none() {
+            job.enabled = false;
+            job.next_run = None;
+        } else if was_enabled {
+            job.enabled = true;
+            job.schedule_from(now());
+        } else {
+            // Preserve paused, failed, interrupted, missed, or previously manual jobs
+            // in the paused state until the user explicitly enables the schedule.
+            job.enabled = false;
+            job.next_run = None;
+        }
+        Ok(job.clone())
     })
 }
 pub async fn set_saved_job_enabled(
@@ -447,11 +551,21 @@ async fn launch(app: AppHandle, state: JobState, job: SavedJob) {
                     Err(error) => Err(error),
                     Ok(()) => {
                         queued = ids;
-                        transfers.set_app_handle(app.clone()).await;
-                        transfers.add_jobs(jobs).await;
-                        drop(store);
-                        transfers.clone().process_queue(s3, profiles).await;
-                        Ok(())
+                        if jobs.is_empty() {
+                            drop(store);
+                            Ok(())
+                        } else {
+                            transfers.set_app_handle(app.clone()).await;
+                            let added = transfers.try_add_jobs(jobs).await;
+                            drop(store);
+                            match added {
+                                Ok(()) => {
+                                    transfers.clone().process_queue(s3, profiles).await;
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
                     }
                 }
             }
@@ -506,7 +620,9 @@ async fn prepare(
         .get_profile(&job.config.profile_id)
         .await?;
     if profile.cache_identity() != job.profile_identity {
-        return Err(invalid("Profile settings changed. Delete and recreate this job to approve the new destination."));
+        return Err(invalid(
+            "Profile settings changed. Edit or recreate this job to approve the new destination.",
+        ));
     }
     let config = job.config.clone();
     let local = tokio::task::spawn_blocking(move || {
@@ -1074,5 +1190,243 @@ mod tests {
         assert!(prepare(&job, &profiles, &s3, &Default::default())
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn update_saved_job_enforces_reapproval_active_lock_and_preserves_paused_state() {
+        let root = tempfile::tempdir().unwrap();
+        let local_a = root.path().join("folder_a");
+        let local_b = root.path().join("folder_b");
+        std::fs::create_dir(&local_a).unwrap();
+        std::fs::create_dir(&local_b).unwrap();
+        let (profiles, _s3, profile) = setup(root.path(), "http://127.0.0.1:9000".into()).await;
+        let original_identity = profile.cache_identity();
+
+        let emitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let emitted_sink = emitted.clone();
+        let app = AppHandle::new(Arc::new(move |event| {
+            emitted_sink.lock().unwrap().push(event.name);
+        }));
+
+        let mut job_store = JobStore::open(root.path().join("jobs.json"), 0).unwrap();
+        job_store.set_app_handle(app);
+        let state: JobState = Arc::new(Mutex::new(job_store));
+
+        let mut cfg = job(&local_a).config;
+        cfg.profile_id = profile.id.clone();
+        cfg.interval_minutes = Some(30);
+        cfg.options.skip_existing = true;
+        cfg.allow_replacement = false;
+
+        // A stale reviewed profile identity must be rejected on create even when approved.
+        assert!(crate::credentials::with_profile(
+            profile.id.clone(),
+            save_sync_job(
+                cfg.clone(),
+                true,
+                Some("stale-identity".into()),
+                State::new(&state),
+                State::new(&profiles),
+            ),
+        )
+        .await
+        .is_err());
+
+        let saved = crate::credentials::with_profile(
+            profile.id.clone(),
+            save_sync_job(
+                cfg.clone(),
+                true,
+                Some(original_identity.clone()),
+                State::new(&state),
+                State::new(&profiles),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(saved.enabled);
+        assert!(saved.next_run.is_some());
+        assert!(emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "saved-job-changed"));
+
+        // Non-destination edit (name + interval) succeeds without reapproval and keeps enabled.
+        let mut metadata_edit = cfg.clone();
+        metadata_edit.name = "Renamed Backup".into();
+        metadata_edit.interval_minutes = Some(60);
+        let updated = update_saved_job(
+            saved.id.clone(),
+            metadata_edit.clone(),
+            original_identity.clone(),
+            None,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.config.name, "Renamed Backup");
+        assert!(updated.enabled);
+        assert!(updated.next_run.is_some());
+
+        // Destination change without reapproval is rejected.
+        let mut dest_edit = metadata_edit.clone();
+        dest_edit.local_path = local_b.to_string_lossy().into();
+        assert!(update_saved_job(
+            saved.id.clone(),
+            dest_edit.clone(),
+            original_identity.clone(),
+            None,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .is_err());
+
+        // Turning on allow_replacement without reapproval is rejected.
+        let mut replace_edit = metadata_edit.clone();
+        replace_edit.options.skip_existing = false;
+        replace_edit.allow_replacement = true;
+        assert!(update_saved_job(
+            saved.id.clone(),
+            replace_edit.clone(),
+            original_identity.clone(),
+            None,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .is_err());
+
+        // Pause the job; subsequent edits must NOT silently re-enable it.
+        set_saved_job_enabled(saved.id.clone(), false, State::new(&state))
+            .await
+            .unwrap();
+        let after_dest = update_saved_job(
+            saved.id.clone(),
+            dest_edit.clone(),
+            original_identity.clone(),
+            Some(original_identity.clone()),
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .unwrap();
+        assert!(!after_dest.enabled);
+        assert_eq!(after_dest.next_run, None);
+        assert_eq!(after_dest.config.local_path, dest_edit.local_path);
+
+        // Switching to manual clears enabled and next_run even when previously enabled.
+        set_saved_job_enabled(saved.id.clone(), true, State::new(&state))
+            .await
+            .unwrap();
+        let mut manual_edit = dest_edit.clone();
+        manual_edit.interval_minutes = None;
+        let manual = update_saved_job(
+            saved.id.clone(),
+            manual_edit,
+            original_identity.clone(),
+            None,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .unwrap();
+        assert!(!manual.enabled);
+        assert_eq!(manual.next_run, None);
+
+        // Switching manual -> scheduled keeps it paused until explicitly enabled.
+        let mut back_to_sched = manual.config.clone();
+        back_to_sched.interval_minutes = Some(15);
+        let still_paused = update_saved_job(
+            saved.id.clone(),
+            back_to_sched.clone(),
+            original_identity.clone(),
+            None,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .unwrap();
+        assert!(!still_paused.enabled);
+        assert_eq!(still_paused.next_run, None);
+
+        // If the profile's identity changed (e.g., endpoint updated), editing requires reapproval.
+        let mut updated_profile = profile.clone();
+        updated_profile.credential_type = CredentialType::CustomEndpoint {
+            endpoint_url: "http://127.0.0.1:9001".into(),
+            access_key_id: "TEST".into(),
+            secret_access_key: "test-secret".into(),
+        };
+        let updated_profile = profiles
+            .write()
+            .await
+            .update_profile(&profile.id, updated_profile)
+            .await
+            .unwrap();
+        let new_identity = updated_profile.cache_identity();
+        assert_ne!(new_identity, original_identity);
+
+        assert!(update_saved_job(
+            saved.id.clone(),
+            back_to_sched.clone(),
+            original_identity.clone(),
+            None,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .is_err());
+
+        // Reapproval bound to the OLD profile identity must be rejected.
+        assert!(update_saved_job(
+            saved.id.clone(),
+            back_to_sched.clone(),
+            original_identity.clone(),
+            Some(original_identity.clone()),
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .is_err());
+
+        // Stale expected_profile_identity is rejected (optimistic concurrency).
+        assert!(update_saved_job(
+            saved.id.clone(),
+            back_to_sched.clone(),
+            "wrong-identity".into(),
+            Some(new_identity.clone()),
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .is_err());
+
+        // With reapproval bound to the reviewed new profile identity, update succeeds.
+        let reapproved = update_saved_job(
+            saved.id.clone(),
+            back_to_sched.clone(),
+            original_identity,
+            Some(new_identity.clone()),
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reapproved.profile_identity, new_identity);
+
+        // Active jobs cannot be edited.
+        reserve(&state, &saved.id, None).await.unwrap();
+        assert!(update_saved_job(
+            saved.id.clone(),
+            back_to_sched,
+            new_identity.clone(),
+            Some(new_identity),
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .is_err());
     }
 }

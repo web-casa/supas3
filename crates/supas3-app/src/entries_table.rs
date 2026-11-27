@@ -408,13 +408,13 @@ impl TableDelegate for EntriesDelegate {
                 .resizable(false)
                 .movable(false),
             NAME => Column::new("name", t!("column.name").into_owned())
-                .width(self.rem_size * 15.)
+                .width(self.rem_size * 13.5)
                 .sort(self.column_sort(SortField::Name)),
             SIZE => Column::new("size", t!("column.size").into_owned())
-                .width(self.rem_size * 6.)
+                .width(self.rem_size * 5.75)
                 .sort(self.column_sort(SortField::Size)),
             _ => Column::new("modified", t!("column.modified").into_owned())
-                .width(self.rem_size * 10.)
+                .width(self.rem_size * 9.75)
                 .sort(self.column_sort(SortField::Modified)),
         }
     }
@@ -579,10 +579,14 @@ impl TableDelegate for EntriesDelegate {
             SIZE => h_flex()
                 .w_full()
                 .justify_end()
+                .text_xs()
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_color(cx.theme().muted_foreground)
                 .child(entry.size.map(format_size).unwrap_or_default())
                 .into_any_element(),
             _ => div()
+                .text_xs()
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_color(cx.theme().muted_foreground)
                 .child(
                     entry

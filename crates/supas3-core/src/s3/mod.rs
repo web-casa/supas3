@@ -10,7 +10,9 @@ pub use client::{
     format_size, get_bucket_region, list_buckets, BucketInfo, FolderContent, S3ClientManager,
     S3Object,
 };
-pub use content_type::{infer_content_type, validate_content_type};
+pub use content_type::{
+    check_content_type, infer_content_type, validate_content_type, ContentTypeError,
+};
 pub use multipart::{
     plan_multipart_upload, MultipartPart, MultipartPlan, MultipartUploadGuard,
     MULTIPART_UPLOAD_THRESHOLD,

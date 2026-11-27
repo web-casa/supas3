@@ -2,9 +2,97 @@
 //! Interface preferences that persist between runs.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const FILE_NAME: &str = "interface.json";
+
+/// Default and minimum logical window dimensions (in pixels).
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1200;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 760;
+pub const MIN_WINDOW_WIDTH: u32 = 900;
+pub const MIN_WINDOW_HEIGHT: u32 = 540;
+const MAX_WINDOW_WIDTH: u32 = 7680;
+const MAX_WINDOW_HEIGHT: u32 = 4320;
+
+/// Saved main-window size and maximized state. Normal dimensions are kept
+/// separately from `maximized` so restoring from a maximized session still
+/// remembers the normal window size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPlacement {
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl Default for WindowPlacement {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowPlacement {
+    /// Replaces out-of-range hand-edited dimensions with defaults, keeping
+    /// dimensions within reasonable bounds.
+    pub fn sanitized(self) -> Self {
+        let width = if self.width == 0 || self.width > MAX_WINDOW_WIDTH {
+            DEFAULT_WINDOW_WIDTH
+        } else {
+            self.width.max(MIN_WINDOW_WIDTH)
+        };
+        let height = if self.height == 0 || self.height > MAX_WINDOW_HEIGHT {
+            DEFAULT_WINDOW_HEIGHT
+        } else {
+            self.height.max(MIN_WINDOW_HEIGHT)
+        };
+        Self {
+            width,
+            height,
+            maximized: self.maximized,
+        }
+    }
+
+    /// Computes the window size to restore against the active display's visible
+    /// bounds. Display bounds take precedence over the `900×540` minimum on
+    /// small or high-DPI screens so the window never opens off-screen.
+    pub fn resolved_size(self, available: Option<(f32, f32)>) -> (f32, f32) {
+        let safe = self.sanitized();
+        let mut width = safe.width as f32;
+        let mut height = safe.height as f32;
+        if let Some((avail_w, avail_h)) = available {
+            if avail_w.is_finite() && avail_w > 0.0 {
+                width = width.min(avail_w);
+            }
+            if avail_h.is_finite() && avail_h > 0.0 {
+                height = height.min(avail_h);
+            }
+        }
+        (width, height)
+    }
+
+    /// Minimum window size clamped to the display's visible bounds so tiny
+    /// displays can still resize or fit the window.
+    pub fn resolved_min_size(available: Option<(f32, f32)>) -> (f32, f32) {
+        let mut width = MIN_WINDOW_WIDTH as f32;
+        let mut height = MIN_WINDOW_HEIGHT as f32;
+        if let Some((avail_w, avail_h)) = available {
+            if avail_w.is_finite() && avail_w > 0.0 {
+                width = width.min(avail_w);
+            }
+            if avail_h.is_finite() && avail_h > 0.0 {
+                height = height.min(avail_h);
+            }
+        }
+        (width, height)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,11 +129,21 @@ pub struct Settings {
     /// preference.
     #[serde(deserialize_with = "transfers_or_default")]
     pub transfers: TransferSettings,
+    /// A malformed window block resets only window placement, not preferences.
+    #[serde(deserialize_with = "window_or_default")]
+    pub window: WindowPlacement,
 }
 
 fn transfers_or_default<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<TransferSettings, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+fn window_or_default<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<WindowPlacement, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
@@ -167,16 +265,31 @@ impl Settings {
             .and_then(|text| serde_json::from_str::<Self>(&text).ok())
             .map(|settings| Self {
                 transfers: settings.transfers.sanitized(),
+                window: settings.window.sanitized(),
                 ..settings
             })
             .unwrap_or_default()
     }
 
-    pub fn save(&self, config_dir: &Path) -> std::io::Result<()> {
-        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SAVE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    /// Allocates a strictly increasing sequence number for ordered background
+    /// writes so an older debounced resize snapshot can never overwrite newer
+    /// preference changes.
+    pub fn next_save_seq() -> u64 {
+        static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+        NEXT_SEQ.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Saves `self` only if no newer sequence number has already been written
+    /// to `config_dir`. Returns `Ok(true)` if written, `Ok(false)` if skipped
+    /// as stale.
+    pub fn save_ordered(&self, config_dir: &Path, seq: u64) -> std::io::Result<bool> {
+        static SAVE_LOCK: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+        let lock = SAVE_LOCK.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut last_written = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = config_dir.to_path_buf();
+        if last_written.get(&key).is_some_and(|&prev| seq < prev) {
+            return Ok(false);
+        }
         std::fs::create_dir_all(config_dir)?;
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         // Write beside the file and rename over it, so an interrupted write
@@ -184,13 +297,23 @@ impl Settings {
         let path = Self::path(config_dir);
         let temporary = path.with_extension("json.tmp");
         std::fs::write(&temporary, text)?;
-        std::fs::rename(&temporary, &path)
+        std::fs::rename(&temporary, &path)?;
+        last_written.insert(key, seq);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub fn save(&self, config_dir: &Path) -> std::io::Result<()> {
+        self.save_ordered(config_dir, Self::next_save_seq())
+            .map(|_| ())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, Language, Settings, TransferProblem, TransferSettings};
+    use super::{
+        Appearance, Language, Settings, TransferProblem, TransferSettings, WindowPlacement,
+    };
 
     fn test_dir(name: &str) -> std::path::PathBuf {
         let dir =
@@ -210,6 +333,11 @@ mod tests {
             transfers: TransferSettings {
                 concurrency: 3,
                 bandwidth_kib: 2048,
+            },
+            window: WindowPlacement {
+                width: 1440,
+                height: 900,
+                maximized: true,
             },
         };
         settings.save(&dir).unwrap();
@@ -319,6 +447,54 @@ mod tests {
                 bandwidth_kib: 0
             }
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_window_block_resets_only_window_and_clamps_to_small_displays() {
+        let dir = test_dir("window-fallback");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("interface.json"),
+            r#"{"language":"english","window":{"width":"bad","height":-1}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&dir);
+        assert_eq!(loaded.language, Language::English);
+        assert_eq!(loaded.window, WindowPlacement::default());
+
+        // Small display visible bounds take precedence over the 900x540 minimum.
+        let large = WindowPlacement {
+            width: 1920,
+            height: 1080,
+            maximized: false,
+        };
+        assert_eq!(large.resolved_size(Some((800.0, 500.0))), (800.0, 500.0));
+        assert_eq!(
+            WindowPlacement::resolved_min_size(Some((800.0, 500.0))),
+            (800.0, 500.0)
+        );
+        assert_eq!(
+            large.resolved_size(Some((2560.0, 1440.0))),
+            (1920.0, 1080.0)
+        );
+
+        // Ordered writer skips stale sequence numbers so an old debounced write
+        // cannot overwrite newer preferences.
+        let old_seq = Settings::next_save_seq();
+        let new_seq = Settings::next_save_seq();
+        let newer = Settings {
+            language: Language::SimplifiedChinese,
+            ..Settings::default()
+        };
+        let older = Settings {
+            language: Language::English,
+            ..Settings::default()
+        };
+        assert!(newer.save_ordered(&dir, new_seq).unwrap());
+        assert!(!older.save_ordered(&dir, old_seq).unwrap());
+        assert_eq!(Settings::load(&dir).language, Language::SimplifiedChinese);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

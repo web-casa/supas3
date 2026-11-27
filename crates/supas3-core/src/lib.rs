@@ -116,11 +116,12 @@ impl Core {
         }
 
         let jobs_path = data_dir.join("saved-jobs.json");
-        let jobs = JobStore::open(jobs_path.clone(), chrono::Utc::now().timestamp())
+        let mut jobs = JobStore::open(jobs_path.clone(), chrono::Utc::now().timestamp())
             .unwrap_or_else(|error| {
                 log::error!("Saved jobs unavailable: {error}");
                 JobStore::unavailable(jobs_path, error.to_string())
             });
+        jobs.set_app_handle(app.clone());
         let jobs: JobState = Arc::new(tokio::sync::Mutex::new(jobs));
         app.manage(jobs.clone());
         let scheduler = commands::jobs::start_scheduler(app.clone(), jobs.clone());
@@ -153,6 +154,7 @@ impl Core {
             let _ = scheduler.await;
         }
         commands::jobs::abort_launches(&self.jobs).await;
+        self.jobs.lock().await.clear_app_handle();
 
         // Stop dispatching new queued work before pausing/cancelling active jobs.
         self.transfers.begin_shutdown().await;

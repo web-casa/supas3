@@ -218,7 +218,7 @@ pub async fn get_bucket_policy(
 fn parse_policy(policy: &str) -> Result<serde_json::Value> {
     if policy.len() > 20 * 1024 {
         return Err(AppError::ConfigError(
-            "Bucket policies must be at most 20 KB.".into(),
+            "Bucket policies must be at most 20 KiB.".into(),
         ));
     }
     let value: serde_json::Value = serde_json::from_str(policy)

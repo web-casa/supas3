@@ -23,6 +23,7 @@ mod file_ops;
 mod folder_access;
 mod i18n;
 mod import_view;
+mod jobs_view;
 mod listing;
 mod local_copy;
 mod location;
@@ -100,24 +101,91 @@ struct Quitting(bool);
 
 impl Global for Quitting {}
 
-fn take_pending_places(cx: &mut App) -> Option<places::Places> {
-    let workspace = cx
+/// Pending places/settings snapshots captured right before a window closes so
+/// shutdown can flush them reliably even after the `Workspace` entity drops.
+#[derive(Default)]
+struct PendingFlush {
+    places: Option<places::Places>,
+    settings: Option<(Settings, u64)>,
+}
+
+impl Global for PendingFlush {}
+
+pub(crate) fn stash_pending_flush(
+    cx: &mut App,
+    places: Option<places::Places>,
+    settings: Option<(Settings, u64)>,
+) {
+    if places.is_none() && settings.is_none() {
+        return;
+    }
+    if cx.try_global::<PendingFlush>().is_none() {
+        cx.set_global(PendingFlush::default());
+    }
+    cx.update_global::<PendingFlush, _>(|pending, _| {
+        if let Some(places) = places {
+            pending.places = Some(places);
+        }
+        if let Some((snapshot, seq)) = settings {
+            let replace = pending
+                .settings
+                .as_ref()
+                .is_none_or(|(_, prev)| seq >= *prev);
+            if replace {
+                pending.settings = Some((snapshot, seq));
+            }
+        }
+    });
+}
+
+fn take_pending_flush(cx: &mut App) -> (Option<places::Places>, Option<(Settings, u64)>) {
+    let mut places = None;
+    let mut settings = None;
+    if cx.try_global::<PendingFlush>().is_some() {
+        cx.update_global::<PendingFlush, _>(|pending, _| {
+            places = pending.places.take();
+            settings = pending.settings.take();
+        });
+    }
+    if let Some(workspace) = cx
         .try_global::<MainWorkspace>()
-        .and_then(|main| main.0.upgrade())?;
-    workspace.update(cx, |workspace, cx| workspace.take_pending_places(cx))
+        .and_then(|main| main.0.upgrade())
+    {
+        let (live_places, live_settings) = workspace.update(cx, |workspace, cx| {
+            (
+                workspace.take_pending_places(cx),
+                workspace.take_pending_settings(None),
+            )
+        });
+        if live_places.is_some() {
+            places = live_places;
+        }
+        if let Some((snapshot, seq)) = live_settings {
+            let replace = settings.as_ref().is_none_or(|(_, prev)| seq >= *prev);
+            if replace {
+                settings = Some((snapshot, seq));
+            }
+        }
+    }
+    (places, settings)
 }
 
 fn shutdown_work(cx: &mut App) -> Task<()> {
-    let pending_places = take_pending_places(cx);
+    let (pending_places, pending_settings) = take_pending_flush(cx);
     let backend = AppBackend::take(cx);
-    if pending_places.is_none() && backend.is_none() {
+    if pending_places.is_none() && pending_settings.is_none() && backend.is_none() {
         return Task::ready(());
     }
     cx.background_executor().spawn(async move {
-        if let Some(places) = pending_places {
-            if let Ok(dir) = backend::default_config_dir() {
+        if let Ok(dir) = backend::default_config_dir() {
+            if let Some(places) = pending_places {
                 if let Err(error) = places.save(&dir) {
                     log::warn!("could not flush places during shutdown: {error}");
+                }
+            }
+            if let Some((settings, seq)) = pending_settings {
+                if let Err(error) = settings.save_ordered(&dir, seq) {
+                    log::warn!("could not flush settings during shutdown: {error}");
                 }
             }
         }
@@ -324,7 +392,14 @@ fn main() {
             cx.defer(|cx| {
                 if dialog_open(cx) {
                     explain_dialog_open(cx);
-                } else if !leave_workspace(cx, workspace::Leave::CloseWindow) {
+                } else if cx
+                    .try_global::<MainWorkspace>()
+                    .is_some_and(|main| main.0.upgrade().is_some())
+                {
+                    with_workspace(cx, |workspace, window, cx| {
+                        workspace.close_active_tab_or_window(window, cx);
+                    });
+                } else {
                     with_front_window(cx, |window, _| window.remove_window());
                 }
             });
@@ -397,9 +472,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-w", CloseWindow, None),
         KeyBinding::new("secondary-b", ToggleSidebar, None),
         KeyBinding::new("secondary-i", ToggleDetails, None),
-        KeyBinding::new("secondary-shift-n", NewFolder, None),
-        KeyBinding::new("f2", RenameSelection, None),
-        KeyBinding::new("secondary-f", FilterRows, None),
+        KeyBinding::new("secondary-shift-n", NewFolder, Some("Workspace && !Input")),
+        KeyBinding::new("f2", RenameSelection, Some("Workspace && !Input")),
+        KeyBinding::new("secondary-f", FilterRows, Some("Workspace && !Input")),
         KeyBinding::new(
             "secondary-shift-c",
             CopyToOther,
@@ -443,9 +518,21 @@ fn bind_keys(cx: &mut App) {
 }
 
 fn open_main_window(settings: Settings, events: std::sync::Arc<tasks::EventQueue>, cx: &mut App) {
+    let available = cx.primary_display().map(|display| {
+        let size = display.visible_bounds().size;
+        (f32::from(size.width), f32::from(size.height))
+    });
+    let (width, height) = settings.window.resolved_size(available);
+    let (min_w, min_h) = settings::WindowPlacement::resolved_min_size(available);
+    let restored = Bounds::centered(None, size(px(width), px(height)), cx);
+    let window_bounds = if settings.window.maximized {
+        WindowBounds::Maximized(restored)
+    } else {
+        WindowBounds::Windowed(restored)
+    };
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(1200.), px(760.)), cx)),
-        window_min_size: Some(size(px(860.), px(520.))),
+        window_bounds: Some(window_bounds),
+        window_min_size: Some(size(px(min_w), px(min_h))),
         // Matches the installed desktop entry, so the running window is
         // shown under the application's own icon and launcher.
         app_id: Some("supas3".into()),

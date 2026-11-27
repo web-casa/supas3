@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+- Scheduled one-way sync jobs: create, edit, pause/resume, run on demand, cancel, and delete saved local-to-storage sync jobs from the new "Scheduled jobs…" manager in the sidebar or directly via "Save as scheduled job…" in folder sync preview. Destinations and replacement policies require explicit user approval bound to the reviewed connection identity, active runs cannot be edited or deleted, cancelling an active run pauses its schedule, and missed schedules while the app was closed stay paused until resumed.
+- Faster bucket workflows: standalone "Upload…" button (files or folder) in bucket panes and empty-bucket views; in-place re-search and real backend cancellation in the object search dialog; one-click copy buttons for object keys, ETags, endpoints, bucket names, local paths, and user metadata in the details panel.
+- Clearer transfer errors and bulk recovery: failed items in Transfers now use expandable, copyable error details and support "Retry all failed" in one click.
+- Monospace typography across text editors, bucket policy JSON, file sizes, timestamps, version IDs, and technical metadata fields, with adjusted table column widths so timestamps never clip.
+- Desktop polish and keyboard consistency: `Cmd/Ctrl+W` now closes the active editor or extra tab before asking to close the window (still guarding unsaved editors across both panes); added `Cmd/Ctrl+R` refresh and macOS `Cmd+Backspace` / `Cmd+[` / `Cmd+]` / `Cmd+Up` navigation shortcuts; scoped pane shortcuts so typing in inputs is never intercepted; remember and restore window size and maximized state across restarts (clamped safely to the active display, with a `900×540` minimum size).
+- Connection form & dialog fixes: editing any field clears stale validation errors immediately; active connection tests keep all form controls and dialog dismissal locked cleanly until completion; destructive confirmations use alert-dialog semantics (`Enter` no longer dismisses silently), and status-bar error tinting only triggers when displaying load-more errors.
+- Terminology, localization, and units: localized remaining Content-Type validation and move-error messages, unified Simplified Chinese terminology (`区域`, `复制`, `传输`), and standardized binary size and speed displays to IEC units (`KiB`, `MiB`, `GiB`, `TiB`, `PiB`).
+
 ## 0.4.0
 
 - Large uploads of 32 MiB or more now use adaptive part sizes (8 / 16 / 32 MiB, scaling up for objects over 64 GiB) and upload up to 4 parts concurrently per file with a shared per-transfer speed limit, monotonic speed reporting, and per-part checkpoints. Uploads of 32 MiB or more can now be paused and resumed.

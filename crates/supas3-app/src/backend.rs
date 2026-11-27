@@ -20,8 +20,8 @@ use supas3_core::commands::cross_copy::{self, CopyItem};
 use supas3_core::commands::operations::{ObjectMetadata, ObjectPermissions, SeenProperties};
 use supas3_core::commands::sync::Preview as SyncPreview;
 use supas3_core::commands::{
-    bucket_admin, bucket_management, buckets, objects, operations, preview, profiles, replace,
-    resume as resume_cmd, retry_cleanup, sync, transfer, urls, version_ops, versions,
+    bucket_admin, bucket_management, buckets, jobs, objects, operations, preview, profiles,
+    replace, resume as resume_cmd, retry_cleanup, sync, transfer, urls, version_ops, versions,
 };
 use supas3_core::credentials::{with_profile, Profile};
 use supas3_core::host::EventSink;
@@ -326,6 +326,33 @@ fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
         return Err(format!("The file is larger than {limit} bytes."));
     }
     Ok(bytes)
+}
+
+/// Resolves a bucket's signing region for a saved sync job without inventing a
+/// fallback `"us-east-1"` when region detection fails. Custom endpoints use the
+/// connection's configured region; AWS S3 queries `get_bucket_region` and keeps
+/// `None` if unavailable so execution uses the profile's default client.
+async fn resolve_job_region(core: &Arc<Core>, profile_id: &str, bucket: &str) -> Option<String> {
+    let profile = core
+        .profiles()
+        .read()
+        .await
+        .get_profile(profile_id)
+        .await
+        .ok()?;
+    if matches!(
+        profile.credential_type,
+        supas3_core::credentials::CredentialType::CustomEndpoint { .. }
+    ) {
+        return profile.region.filter(|r| !r.trim().is_empty());
+    }
+    with_profile(
+        profile_id.to_string(),
+        buckets::get_bucket_region(bucket.to_string(), core.profiles(), core.s3()),
+    )
+    .await
+    .ok()
+    .filter(|r| !r.trim().is_empty())
 }
 
 /// The region a bucket is in, falling back to the connection's own region.
@@ -1231,10 +1258,13 @@ impl Requests {
 
     /// Searches a location and everything below it for names containing
     /// `query`, up to the backend's limits on what it scans and returns.
-    pub async fn search(
+    /// Checking `cancel` stops pagination between pages, and dropping the
+    /// returned future aborts the in-flight backend task.
+    pub async fn search_cancellable(
         &self,
         location: Location,
         query: String,
+        cancel: Arc<AtomicBool>,
     ) -> Result<objects::SearchObjectsResult, String> {
         let Location::Objects {
             profile_id,
@@ -1244,10 +1274,20 @@ impl Requests {
         else {
             return Err("Search works inside a bucket.".into());
         };
-        self.run(move |core| async move {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(CLOSING.to_string());
+        }
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let core = self.core.clone();
+        let handle = self.runtime.spawn(async move {
             with_profile(
                 profile_id.clone(),
-                objects::search_objects(
+                objects::search_objects_cancellable(
                     bucket,
                     None,
                     Some(prefix),
@@ -1255,12 +1295,16 @@ impl Requests {
                     profile_id,
                     core.profiles(),
                     core.s3(),
+                    cancel,
                 ),
             )
             .await
             .map_err(|error| error.to_string())
-        })
-        .await
+        });
+        let _abort = AbortOnDrop(handle.abort_handle());
+        handle
+            .await
+            .map_err(|error| format!("The request was interrupted: {error}"))?
     }
 
     /// What is already at `target` under any of `names` (each with whether
@@ -2183,6 +2227,127 @@ impl Requests {
             )
             .await
             .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Reads all saved scheduled sync jobs.
+    pub async fn list_saved_jobs(&self) -> Result<Vec<jobs::SavedJob>, String> {
+        self.run(|core| async move {
+            jobs::list_saved_jobs(core.jobs())
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Saves a new scheduled (or manual) sync job after explicit user approval
+    /// bound to the reviewed profile identity.
+    pub async fn save_sync_job(
+        &self,
+        mut config: jobs::JobConfig,
+        approved: bool,
+        expected_profile_identity: Option<String>,
+    ) -> Result<jobs::SavedJob, String> {
+        self.run(move |core| async move {
+            config.region = resolve_job_region(&core, &config.profile_id, &config.bucket).await;
+            let profile_id = config.profile_id.clone();
+            with_profile(
+                profile_id,
+                jobs::save_sync_job(
+                    config,
+                    approved,
+                    expected_profile_identity,
+                    core.jobs(),
+                    core.profiles(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Updates an existing inactive saved sync job atomically.
+    pub async fn update_saved_job(
+        &self,
+        id: String,
+        mut config: jobs::JobConfig,
+        expected_profile_identity: String,
+        approved_profile_identity: Option<String>,
+    ) -> Result<jobs::SavedJob, String> {
+        self.run(move |core| async move {
+            let current_identity = core
+                .profiles()
+                .read()
+                .await
+                .profile_cache_identity(&config.profile_id);
+            let existing = jobs::list_saved_jobs(core.jobs())
+                .await
+                .ok()
+                .and_then(|all| all.into_iter().find(|job| job.id == id));
+            let target_unchanged = existing.as_ref().is_some_and(|job| {
+                job.config.profile_id == config.profile_id
+                    && job.config.bucket == config.bucket
+                    && current_identity.as_deref() == Some(job.profile_identity.as_str())
+            });
+            if target_unchanged {
+                if let Some(job) = existing {
+                    config.region = job.config.region;
+                }
+            } else {
+                config.region = resolve_job_region(&core, &config.profile_id, &config.bucket).await;
+            }
+            jobs::update_saved_job(
+                id,
+                config,
+                expected_profile_identity,
+                approved_profile_identity,
+                core.jobs(),
+                core.profiles(),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Enables or pauses a saved job's schedule.
+    pub async fn set_saved_job_enabled(&self, id: String, enabled: bool) -> Result<(), String> {
+        self.run(move |core| async move {
+            jobs::set_saved_job_enabled(id, enabled, core.jobs())
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Deletes an inactive saved job.
+    pub async fn delete_saved_job(&self, id: String) -> Result<(), String> {
+        self.run(move |core| async move {
+            jobs::delete_saved_job(id, core.jobs())
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Triggers an immediate run of a saved job.
+    pub async fn run_saved_job(&self, id: String) -> Result<(), String> {
+        self.run(move |core| async move {
+            jobs::run_saved_job(id, core.jobs(), core.app())
+                .await
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Cancels an active saved job run and pauses its schedule.
+    pub async fn cancel_saved_job(&self, id: String) -> Result<(), String> {
+        self.run(move |core| async move {
+            jobs::cancel_saved_job(id, core.jobs(), core.transfers())
+                .await
+                .map_err(|error| error.to_string())
         })
         .await
     }

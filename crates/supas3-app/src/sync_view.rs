@@ -31,6 +31,14 @@ enum Comparison {
     Failed(String),
 }
 
+/// Events emitted by [`SyncView`] to its parent workspace.
+pub enum SyncViewEvent {
+    /// Save the current folder pair and filters as a scheduled sync job.
+    /// Deliberately excludes one-off `replace_agreed` so future scheduled
+    /// replacements require fresh explicit consent.
+    SaveAsJob(SyncPair, SyncFilters),
+}
+
 pub struct SyncView {
     pair: SyncPair,
     /// Leave files that already exist remotely alone, without comparing.
@@ -46,6 +54,8 @@ pub struct SyncView {
     generation: u64,
     _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<SyncViewEvent> for SyncView {}
 
 impl SyncView {
     pub fn new(pair: SyncPair, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -266,7 +276,7 @@ impl SyncView {
                     .gap_3()
                     .text_xs()
                     .child(
-                        div().flex_1().min_w_0().truncate().child(
+                        div().flex_1().min_w(rems(8.)).truncate().child(
                             entry
                                 .key
                                 .get(prefix_len..)
@@ -277,13 +287,14 @@ impl SyncView {
                     .child(
                         div()
                             .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_color(muted)
                             .child(format_size(entry.size)),
                     )
                     .child(
                         div()
-                            .w(rems(6.))
                             .flex_shrink_0()
+                            .text_right()
                             .text_color(muted)
                             .child(t!(sync_action_key(&entry.action)).into_owned()),
                     )
@@ -446,8 +457,21 @@ impl Render for SyncView {
             })
             .child(
                 h_flex()
+                    .w_full()
                     .gap_2()
-                    .justify_end()
+                    .child(
+                        Button::new("save-as-job")
+                            .ghost()
+                            .label(t!("sync.save_as_job").into_owned())
+                            .disabled(self.starting)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                cx.emit(SyncViewEvent::SaveAsJob(
+                                    view.pair.clone(),
+                                    view.filters(cx),
+                                ));
+                            })),
+                    )
+                    .child(div().flex_1())
                     .child(
                         Button::new("compare-again")
                             .ghost()

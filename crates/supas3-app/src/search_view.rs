@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Searches a location and everything below it for names containing some
-//! text, and lists what was found. Lives inside a dialog the workspace
-//! opens; opening a result or its folder is left to the workspace.
+//! text, and lists what was found. Supports in-place re-search and real
+//! backend cancellation. Lives inside a dialog the workspace opens; opening a
+//! result or its folder is left to the workspace.
 
 use crate::app_state::AppBackend;
 use crate::error_details::ErrorDetails;
 use crate::listing::{format_modified, format_size, Entry, EntryKind};
 use crate::location::Location;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use supas3_core::commands::objects::SearchObjectsResult;
 
 /// How many results are drawn; the count covers all of them.
@@ -36,6 +42,7 @@ pub enum SearchViewEvent {
 
 enum State {
     Searching,
+    Cancelled,
     Done {
         summary: String,
         rows: Vec<SearchRow>,
@@ -48,34 +55,111 @@ pub struct SearchView {
     /// Where the search started: a prefix in a bucket.
     location: Location,
     query: String,
+    query_input: Entity<InputState>,
     state: State,
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    search_task: Option<Task<()>>,
     scroll_handle: UniformListScrollHandle,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<SearchViewEvent> for SearchView {}
 
 impl SearchView {
-    pub fn new(location: Location, query: String, cx: &mut Context<Self>) -> Self {
-        let view = Self {
-            location: location.clone(),
+    pub fn new(
+        location: Location,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial = query.clone();
+        let query_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("search.placeholder").into_owned())
+                .default_value(initial)
+        });
+        let input_sub = cx.subscribe(&query_input, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                view.submit_query(cx);
+            }
+        });
+        cx.on_release(|view: &mut Self, _| {
+            if let Some(flag) = view.cancel.take() {
+                flag.store(true, Ordering::Release);
+            }
+            view.search_task = None;
+        })
+        .detach();
+        let mut view = Self {
+            location,
             query: query.clone(),
+            query_input,
             state: State::Searching,
+            generation: 0,
+            cancel: None,
+            search_task: None,
             scroll_handle: UniformListScrollHandle::new(),
+            _subscriptions: vec![input_sub],
         };
-        if let Some(requests) = AppBackend::requests(cx) {
-            cx.spawn(async move |view, cx| {
-                let result = requests.search(location, query).await;
-                let _ = view.update(cx, |view, cx| {
-                    view.state = match result {
-                        Ok(found) => view.build_done(found),
-                        Err(error) => State::Failed(error),
-                    };
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        view.start_search(query, cx);
         view
+    }
+
+    /// Cancels any active search request immediately and stops backend paging.
+    fn abort_active(&mut self) {
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.search_task = None;
+    }
+
+    pub fn submit_query(&mut self, cx: &mut Context<Self>) {
+        let next = self.query_input.read(cx).value().trim().to_string();
+        if next.is_empty() {
+            return;
+        }
+        self.start_search(next, cx);
+    }
+
+    pub fn cancel_search(&mut self, cx: &mut Context<Self>) {
+        self.abort_active();
+        self.generation += 1;
+        self.state = State::Cancelled;
+        cx.notify();
+    }
+
+    fn start_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.abort_active();
+        self.generation += 1;
+        let generation = self.generation;
+        self.query = query.clone();
+        self.state = State::Searching;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        let Some(requests) = AppBackend::requests(cx) else {
+            self.state = State::Failed(t!("error.backend_stopped").into_owned());
+            self.cancel = None;
+            cx.notify();
+            return;
+        };
+        let location = self.location.clone();
+        self.search_task = Some(cx.spawn(async move |view, cx| {
+            let result = requests.search_cancellable(location, query, cancel).await;
+            let _ = view.update(cx, |view, cx| {
+                if view.generation != generation {
+                    return;
+                }
+                view.cancel = None;
+                view.search_task = None;
+                view.state = match result {
+                    Ok(found) => view.build_done(found),
+                    Err(error) => State::Failed(error),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn build_done(&self, found: SearchObjectsResult) -> State {
@@ -164,6 +248,7 @@ impl SearchView {
 
     fn render_row(&self, index: usize, row: &SearchRow, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
         let open_folder = row.folder.clone();
         let open_entry = row.entry.clone();
         let reveal_folder = row.folder.clone();
@@ -179,16 +264,20 @@ impl SearchView {
             .child(div().flex_1().min_w_0().truncate().child(row.shown.clone()))
             .child(
                 div()
-                    .w(rems(5.))
+                    .w(rems(6.))
                     .flex_shrink_0()
                     .text_right()
+                    .text_xs()
+                    .font_family(mono.clone())
                     .text_color(muted)
                     .child(row.size.clone()),
             )
             .child(
                 div()
-                    .w(rems(9.))
+                    .w(rems(10.))
                     .flex_shrink_0()
+                    .text_xs()
+                    .font_family(mono)
                     .text_color(muted)
                     .child(row.modified.clone()),
             )
@@ -220,6 +309,8 @@ impl SearchView {
 impl Render for SearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let searching = matches!(self.state, State::Searching);
+        let can_search = !self.query_input.read(cx).value().trim().is_empty();
         let prefix = match &self.location {
             Location::Objects { prefix, .. } => prefix.clone(),
             _ => String::new(),
@@ -230,6 +321,12 @@ impl Render for SearchView {
                 .text_sm()
                 .text_color(muted)
                 .child(t!("search.running").into_owned())
+                .into_any_element(),
+            State::Cancelled => div()
+                .py_4()
+                .text_sm()
+                .text_color(muted)
+                .child(t!("search.cancelled").into_owned())
                 .into_any_element(),
             State::Failed(error) => ErrorDetails::new("search-error", error.clone())
                 .danger()
@@ -287,6 +384,36 @@ impl Render for SearchView {
             .w_full()
             .gap_3()
             .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.query_input).id("search-query").small()),
+                    )
+                    .child(
+                        Button::new("search-run")
+                            .primary()
+                            .small()
+                            .icon(IconName::Search)
+                            .label(t!("search.button").into_owned())
+                            .disabled(!can_search)
+                            .on_click(cx.listener(|view, _, _, cx| view.submit_query(cx))),
+                    )
+                    .when(searching, |this| {
+                        this.child(
+                            Button::new("search-cancel")
+                                .outline()
+                                .small()
+                                .label(t!("action.cancel").into_owned())
+                                .on_click(cx.listener(|view, _, _, cx| view.cancel_search(cx))),
+                        )
+                    }),
+            )
+            .child(
                 div()
                     .flex_shrink_0()
                     .text_xs()
@@ -308,7 +435,10 @@ impl Render for SearchView {
                         .outline()
                         .small()
                         .label(t!("action.close").into_owned())
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.abort_active();
+                            window.close_dialog(cx);
+                        })),
                 ),
             )
     }

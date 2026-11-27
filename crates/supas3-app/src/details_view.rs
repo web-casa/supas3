@@ -12,6 +12,7 @@ use crate::object_actions::{
     access_of, brief_error, needs_restore, Access, Grant, ObjectRef, CONTENT_TYPE_LIMIT,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
@@ -609,9 +610,39 @@ fn exact_size(size: u64) -> String {
     }
 }
 
+/// Renders a technical value in monospace font with a one-click copy button.
+fn copyable_mono(id: impl Into<ElementId>, value: String, mono: SharedString) -> AnyElement {
+    let raw = value.clone();
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(mono)
+                .child(value),
+        )
+        .child(
+            Clipboard::new(id)
+                .value(raw)
+                .tooltip(t!("details.copy_value").into_owned()),
+        )
+        .into_any_element()
+}
+
+/// Renders a size, timestamp, or technical value in monospace font.
+fn mono_text(value: String, mono: SharedString) -> AnyElement {
+    div().font_family(mono).child(value).into_any_element()
+}
+
 impl Render for DetailsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
         let label_width = rems(8.).to_pixels(window.rem_size());
         // What the panel describes, named in its title.
         let heading = match &self.subject {
@@ -637,23 +668,34 @@ impl Render for DetailsPanel {
                         .unwrap_or_default(),
                     Location::Objects { bucket, prefix, .. } => format!("{bucket}/{prefix}"),
                 };
-                let mut items = list().item(t!("details.location").into_owned(), place, 1);
+                let mut items = list().item(
+                    t!("details.location").into_owned(),
+                    copyable_mono("copy-loc-place", place, mono.clone()),
+                    1,
+                );
                 if let (Location::Buckets { .. }, Some(connection)) = (&location, &self.connection)
                 {
+                    let endpoint_el = match &connection.endpoint {
+                        Some(ep) => copyable_mono("copy-loc-endpoint", ep.clone(), mono.clone()),
+                        None => div().child(unknown()).into_any_element(),
+                    };
                     items = items
-                        .item(
-                            t!("details.endpoint").into_owned(),
-                            connection.endpoint.clone().unwrap_or_else(unknown),
-                            1,
-                        )
+                        .item(t!("details.endpoint").into_owned(), endpoint_el, 1)
                         .item(
                             t!("details.region").into_owned(),
-                            connection.region.clone().unwrap_or_else(unknown),
+                            mono_text(
+                                connection.region.clone().unwrap_or_else(unknown),
+                                mono.clone(),
+                            ),
                             1,
                         );
                 }
                 items
-                    .item(t!("details.loaded").into_owned(), loaded.to_string(), 1)
+                    .item(
+                        t!("details.loaded").into_owned(),
+                        mono_text(loaded.to_string(), mono.clone()),
+                        1,
+                    )
                     .into_any_element()
             }
             Some(Subject::Many {
@@ -662,34 +704,49 @@ impl Render for DetailsPanel {
                 unsized_rows,
             }) => {
                 let mut items = list()
-                    .item(t!("details.selected").into_owned(), count.to_string(), 1)
-                    .item(t!("properties.size").into_owned(), exact_size(size), 1);
+                    .item(
+                        t!("details.selected").into_owned(),
+                        mono_text(count.to_string(), mono.clone()),
+                        1,
+                    )
+                    .item(
+                        t!("properties.size").into_owned(),
+                        mono_text(exact_size(size), mono.clone()),
+                        1,
+                    );
                 if unsized_rows > 0 {
                     items = items.item(
                         t!("details.unsized").into_owned(),
-                        unsized_rows.to_string(),
+                        mono_text(unsized_rows.to_string(), mono.clone()),
                         1,
                     );
                 }
                 items.into_any_element()
             }
             Some(Subject::Bucket { profile_id, bucket }) => {
-                let mut items = list().item(t!("details.bucket").into_owned(), bucket.clone(), 1);
+                let mut items = list().item(
+                    t!("details.bucket").into_owned(),
+                    copyable_mono("copy-bucket-name", bucket.clone(), mono.clone()),
+                    1,
+                );
                 if let Some(connection) = &self.connection {
+                    let endpoint_el = match &connection.endpoint {
+                        Some(ep) => copyable_mono("copy-bucket-endpoint", ep.clone(), mono.clone()),
+                        None => div().child(unknown()).into_any_element(),
+                    };
                     items = items
                         .item(
                             t!("details.connection").into_owned(),
                             connection.name.clone(),
                             1,
                         )
-                        .item(
-                            t!("details.endpoint").into_owned(),
-                            connection.endpoint.clone().unwrap_or_else(unknown),
-                            1,
-                        )
+                        .item(t!("details.endpoint").into_owned(), endpoint_el, 1)
                         .item(
                             t!("details.region").into_owned(),
-                            connection.region.clone().unwrap_or_else(unknown),
+                            mono_text(
+                                connection.region.clone().unwrap_or_else(unknown),
+                                mono.clone(),
+                            ),
                             1,
                         );
                 }
@@ -707,7 +764,11 @@ impl Render for DetailsPanel {
                 };
                 let items = list()
                     .item(t!("details.name").into_owned(), entry.name.clone(), 1)
-                    .item(t!("details.location").into_owned(), place, 1);
+                    .item(
+                        t!("details.location").into_owned(),
+                        copyable_mono("copy-folder-location", place, mono.clone()),
+                        1,
+                    );
                 let changes = self
                     .connection
                     .as_ref()
@@ -767,48 +828,73 @@ impl Render for DetailsPanel {
                 .item(t!("details.name").into_owned(), entry.name.clone(), 1)
                 .item(
                     t!("properties.size").into_owned(),
-                    entry.size.map(exact_size).unwrap_or_else(unknown),
+                    mono_text(
+                        entry.size.map(exact_size).unwrap_or_else(unknown),
+                        mono.clone(),
+                    ),
                     1,
                 )
                 .item(
                     t!("properties.modified").into_owned(),
-                    entry
-                        .modified
-                        .as_deref()
-                        .map(format_modified)
-                        .unwrap_or_else(unknown),
+                    mono_text(
+                        entry
+                            .modified
+                            .as_deref()
+                            .map(format_modified)
+                            .unwrap_or_else(unknown),
+                        mono.clone(),
+                    ),
                     1,
                 )
                 .item(
                     t!("details.path").into_owned(),
-                    path.display().to_string(),
+                    copyable_mono("copy-local-path", path.display().to_string(), mono.clone()),
                     1,
                 )
                 .into_any_element(),
             Some(Subject::Object { object, entry }) => {
                 let reported = match &self.metadata {
                     Metadata::Loaded(metadata) => {
+                        let etag_el = match &metadata.e_tag {
+                            Some(etag) => {
+                                copyable_mono("copy-obj-etag", etag.clone(), mono.clone())
+                            }
+                            None => div().child(unknown()).into_any_element(),
+                        };
                         let mut items = list()
-                            .item(t!("properties.key").into_owned(), object.key.clone(), 1)
+                            .item(
+                                t!("properties.key").into_owned(),
+                                copyable_mono("copy-obj-key", object.key.clone(), mono.clone()),
+                                1,
+                            )
                             .item(
                                 t!("properties.size").into_owned(),
-                                u64::try_from(metadata.size)
-                                    .map(exact_size)
-                                    .unwrap_or_else(|_| unknown()),
+                                mono_text(
+                                    u64::try_from(metadata.size)
+                                        .map(exact_size)
+                                        .unwrap_or_else(|_| unknown()),
+                                    mono.clone(),
+                                ),
                                 1,
                             )
                             .item(
                                 t!("properties.modified").into_owned(),
-                                metadata
-                                    .last_modified
-                                    .as_deref()
-                                    .map(format_modified)
-                                    .unwrap_or_else(unknown),
+                                mono_text(
+                                    metadata
+                                        .last_modified
+                                        .as_deref()
+                                        .map(format_modified)
+                                        .unwrap_or_else(unknown),
+                                    mono.clone(),
+                                ),
                                 1,
                             )
                             .item(
                                 t!("properties.content_type").into_owned(),
-                                metadata.content_type.clone().unwrap_or_else(unknown),
+                                mono_text(
+                                    metadata.content_type.clone().unwrap_or_else(unknown),
+                                    mono.clone(),
+                                ),
                                 1,
                             )
                             .item(
@@ -816,11 +902,15 @@ impl Render for DetailsPanel {
                                 metadata.storage_class.clone().unwrap_or_else(unknown),
                                 1,
                             )
-                            .item("ETag", metadata.e_tag.clone().unwrap_or_else(unknown), 1);
+                            .item("ETag", etag_el, 1);
                         let mut user: Vec<_> = metadata.user_metadata.iter().collect();
                         user.sort();
-                        for (name, value) in user {
-                            items = items.item(format!("x-amz-meta-{name}"), value.clone(), 1);
+                        for (idx, (name, value)) in user.into_iter().enumerate() {
+                            items = items.item(
+                                format!("x-amz-meta-{name}"),
+                                copyable_mono(("copy-meta", idx), value.clone(), mono.clone()),
+                                1,
+                            );
                         }
                         let change = self.content_type_button(&object, &entry.name, metadata, cx);
                         let edit = self.metadata_button(&object, metadata, cx);
@@ -834,10 +924,17 @@ impl Render for DetailsPanel {
                         ErrorDetails::new("details-error", error.clone()).into_any_element()
                     }
                     Metadata::Loading | Metadata::None => list()
-                        .item(t!("properties.key").into_owned(), object.key.clone(), 1)
+                        .item(
+                            t!("properties.key").into_owned(),
+                            copyable_mono("copy-obj-key-loading", object.key.clone(), mono.clone()),
+                            1,
+                        )
                         .item(
                             t!("properties.size").into_owned(),
-                            entry.size.map(exact_size).unwrap_or_else(unknown),
+                            mono_text(
+                                entry.size.map(exact_size).unwrap_or_else(unknown),
+                                mono.clone(),
+                            ),
                             1,
                         )
                         .into_any_element(),

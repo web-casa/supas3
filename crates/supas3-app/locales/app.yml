@@ -85,7 +85,7 @@ form.name:
   zh-CN: 名称
 form.region:
   en: Region
-  zh-CN: 地域
+  zh-CN: 区域
 form.region_example:
   en: "For example %{example}"
   zh-CN: "例如 %{example}"
@@ -97,7 +97,7 @@ form.endpoint_default:
   zh-CN: "留空则使用 %{endpoint}"
 form.endpoint_from_region:
   en: Leave empty to use the service’s endpoint for the region
-  zh-CN: 留空则使用该地域的默认端点
+  zh-CN: 留空则使用该区域的默认端点
 form.access_key:
   en: Access key ID
   zh-CN: Access Key ID
@@ -179,7 +179,7 @@ problem.name_missing:
   zh-CN: 请填写连接名称。
 problem.region_missing:
   en: Enter the region of the bucket.
-  zh-CN: 请填写存储桶所在的地域。
+  zh-CN: 请填写存储桶所在的区域。
 problem.endpoint_missing:
   en: Enter the service endpoint.
   zh-CN: 请填写服务端点。
@@ -311,6 +311,18 @@ content_type.changed:
 content_type.unchanged:
   en: This is already the object’s Content-Type.
   zh-CN: 对象已经是这个内容类型。
+content_type.empty:
+  en: Content-Type cannot be empty.
+  zh-CN: 内容类型不能为空。
+content_type.too_long:
+  en: Content-Type cannot exceed 255 characters.
+  zh-CN: 内容类型不能超过 255 个字符。
+content_type.invalid:
+  en: "Invalid Content-Type “%{value}”. Use a media type such as text/html or application/json."
+  zh-CN: "无效的内容类型“%{value}”。请使用标准媒体类型，例如 text/html 或 application/json。"
+content_type.wildcard:
+  en: Content-Type cannot contain a wildcard.
+  zh-CN: 内容类型不能包含通配符（*）。
 content_type.save:
   en: Change
   zh-CN: 修改
@@ -373,8 +385,8 @@ folder_access.public_title:
   en: Make every object in this folder public?
   zh-CN: 将此文件夹中的所有对象设为公开读取？
 folder_access.count:
-  en: "%{count} objects, in this folder and the folders inside it, are changed one by one. This is not done all at once: if it stops, some are changed and some are not; the task list says how many."
-  zh-CN: "此文件夹及其子文件夹中的 %{count} 个对象会逐个修改，不是一次完成：中途停止时会有部分已改、部分未改，任务列表会显示数量。"
+  en: "%{count} objects, in this folder and the folders inside it, are changed one by one. This is not done all at once: if it stops, some are changed and some are not; Transfers shows how many."
+  zh-CN: "此文件夹及其子文件夹中的 %{count} 个对象会逐个修改，不是一次完成：中途停止时会有部分已改、部分未改，进度与数量见“传输”。"
 folder_access.replaced:
   en: Each object’s current grants are replaced, including ones given to particular accounts.
   zh-CN: 每个对象当前的授权都会被替换，包括授予特定账户的授权。
@@ -385,8 +397,8 @@ folder_access.too_many:
   en: "This folder holds %{count} objects; access is changed here for at most %{limit} at a time."
   zh-CN: "此文件夹中有 %{count} 个对象，这里一次最多修改 %{limit} 个。"
 folder_access.started:
-  en: Changing access; the task list shows progress.
-  zh-CN: 正在修改访问权限，进度见任务列表。
+  en: Changing access; progress is in Transfers.
+  zh-CN: 正在修改访问权限，进度见“传输”。
 folder_access.summary:
   en: "%{changed} changed, %{failed} failed, %{left} not reached. First error: %{error}"
   zh-CN: "已修改 %{changed} 个，失败 %{failed} 个，未处理 %{left} 个。首个错误：%{error}"
@@ -442,8 +454,8 @@ import.start:
   en: Import
   zh-CN: 导入
 import.queued:
-  en: "%{count} imports added; the task list shows progress."
-  zh-CN: "已添加 %{count} 个导入任务，进度见任务列表。"
+  en: "%{count} imports added; progress is in Transfers."
+  zh-CN: "已添加 %{count} 个导入，进度见“传输”。"
 
 bucket.new_ellipsis:
   en: New bucket…
@@ -456,13 +468,13 @@ bucket.name:
   zh-CN: 名称
 bucket.region:
   en: Region
-  zh-CN: 地域
+  zh-CN: 区域
 bucket.region_fixed:
   en: The bucket is made in the connection’s region; another region needs a connection to it.
-  zh-CN: 存储桶建在连接所在的地域；其他地域需要另建对应的连接。
+  zh-CN: 存储桶建在连接所在的区域；其他区域需要另建对应的连接。
 bucket.region_missing:
   en: Enter a region.
-  zh-CN: 请输入地域。
+  zh-CN: 请输入区域。
 bucket.rule:
   en: 3 to 63 lower-case letters, digits and hyphens, starting and ending with a letter or digit. Names are unique within the service or account.
   zh-CN: 3 到 63 个小写字母、数字或连字符，以字母或数字开头和结尾。名称在服务或账户内唯一。
@@ -483,7 +495,7 @@ bucket.name_app_id:
   zh-CN: COS 存储桶名称须以 -APPID 结尾，例如 photos-1250000000。
 bucket.name_cos_long:
   en: The name is too long for this region; COS host names are at most 60 characters.
-  zh-CN: 对此地域而言名称过长：COS 访问域名不超过 60 个字符。
+  zh-CN: 对此区域而言名称过长：COS 访问域名不超过 60 个字符。
 bucket.create:
   en: Create
   zh-CN: 新建
@@ -765,7 +777,7 @@ copy.across_body:
   zh-CN: "来源：“%{source}”。这是两个不同的连接，数据会先下载到此电脑的临时文件，再从这里上传。期间占用此电脑的网络和磁盘空间，完成前请保持 supaS3 运行。"
 copy.queued:
   en: "%{count} transfers queued"
-  zh-CN: "已加入 %{count} 个传输任务"
+  zh-CN: "已加入 %{count} 个传输"
 copy.copied:
   en: "%{count} items copied"
   zh-CN: "已复制 %{count} 项"
@@ -827,7 +839,7 @@ tasks.clear_finished:
   zh-CN: 清除已结束
 tasks.none:
   en: Nothing to show here
-  zh-CN: 这里没有任务
+  zh-CN: 这里没有传输
 tasks.show_more:
   en: "Show %{count} more (%{hidden} not shown)"
   zh-CN: "再显示 %{count} 个（还有 %{hidden} 个未显示）"
@@ -1196,7 +1208,7 @@ menu.cut:
   zh-CN: 剪切
 menu.copy:
   en: Copy
-  zh-CN: 拷贝
+  zh-CN: 复制
 menu.paste:
   en: Paste
   zh-CN: 粘贴
@@ -1219,8 +1231,8 @@ menu.minimize:
   en: Minimize
   zh-CN: 最小化
 menu.close_window:
-  en: Close Window
-  zh-CN: 关闭窗口
+  en: Close Tab or Window
+  zh-CN: 关闭标签页或窗口
 sidebar.favorites:
   en: Favorites
   zh-CN: 收藏
@@ -1508,8 +1520,14 @@ move.body_across:
   en: Data between the two connections passes through this computer.
   zh-CN: 两个连接之间的数据经本机中转。
 move.started:
-  en: Moving in the background. Progress is in Tasks.
-  zh-CN: 正在后台移动，进度见“任务”。
+  en: Moving in the background. Progress is in Transfers.
+  zh-CN: 正在后台移动，进度见“传输”。
+move.transfer_paused:
+  en: The transfer was paused.
+  zh-CN: 传输已暂停。
+move.object_missing:
+  en: "“%{key}” no longer exists."
+  zh-CN: "“%{key}”已不存在。"
 move.kept:
   en: "Moved %{moved}; kept %{kept} originals: %{detail}"
   zh-CN: "已移动 %{moved} 项；保留了 %{kept} 项原件：%{detail}"
@@ -1663,3 +1681,291 @@ tasks.cannot_pause:
 tasks.cannot_continue:
   en: This transfer cannot go on from where it stopped; retry it to start again.
   zh-CN: 该传输无法从中断处继续，请重试以重新开始。
+sidebar.scheduled_jobs:
+  en: Scheduled jobs…
+  zh-CN: 定时任务…
+sync.save_as_job:
+  en: Save as scheduled job…
+  zh-CN: 保存为定时任务…
+jobs.title:
+  en: Scheduled sync jobs
+  zh-CN: 定时同步任务
+jobs.in_process_note:
+  en: One-way upload from a local folder to storage; nothing in storage is deleted. Schedules run only while supaS3 is open—missed runs pause automatically instead of running unexpectedly on restart.
+  zh-CN: 仅从本机文件夹单向上传到存储，不删除存储中的任何对象。定时计划仅在 supaS3 运行期间执行；关闭期间错过的任务会自动暂停，重启后不会意外补跑。
+jobs.loading:
+  en: Loading scheduled jobs…
+  zh-CN: 正在加载定时任务…
+jobs.empty:
+  en: No scheduled sync jobs yet
+  zh-CN: 还没有定时同步任务
+jobs.empty_hint:
+  en: Create a job here, or save one directly from any folder sync preview.
+  zh-CN: 可在此新建定时任务，或在文件夹同步预览中直接保存。
+jobs.new_ellipsis:
+  en: New scheduled job…
+  zh-CN: 新建定时任务…
+jobs.new_title:
+  en: New scheduled sync job
+  zh-CN: 新建定时同步任务
+jobs.edit_ellipsis:
+  en: Edit…
+  zh-CN: 编辑…
+jobs.edit_title:
+  en: "Edit “%{name}”"
+  zh-CN: "编辑“%{name}”"
+jobs.need_connection:
+  en: Add a storage connection first before creating a scheduled job.
+  zh-CN: 请先添加至少一个存储连接，再创建定时任务。
+jobs.name:
+  en: Job name
+  zh-CN: 任务名称
+jobs.name_placeholder:
+  en: Daily backup
+  zh-CN: 例如：每日备份
+jobs.local_folder:
+  en: Local folder
+  zh-CN: 本机文件夹
+jobs.local_path_placeholder:
+  en: Choose an absolute local folder path
+  zh-CN: 选择本机文件夹绝对路径
+jobs.browse_ellipsis:
+  en: Browse…
+  zh-CN: 浏览…
+jobs.choose_folder:
+  en: Choose Folder to Sync
+  zh-CN: 选择要同步的文件夹
+jobs.prefix:
+  en: Target folder prefix
+  zh-CN: 目标文件夹前缀
+jobs.prefix_placeholder:
+  en: Bucket root (optional)
+  zh-CN: 留空表示存储桶根目录（可选）
+jobs.prefix_help:
+  en: Optional folder inside the bucket, for example backups/daily/.
+  zh-CN: 存储桶内的可选子目录前缀，例如 backups/daily/。
+jobs.schedule:
+  en: Schedule
+  zh-CN: 调度频率
+jobs.schedule_manual:
+  en: Manual only
+  zh-CN: 仅手动运行
+jobs.schedule_15m:
+  en: Every 15 minutes
+  zh-CN: 每 15 分钟
+jobs.schedule_30m:
+  en: Every 30 minutes
+  zh-CN: 每 30 分钟
+jobs.schedule_1h:
+  en: Every 1 hour
+  zh-CN: 每 1 小时
+jobs.schedule_6h:
+  en: Every 6 hours
+  zh-CN: 每 6 小时
+jobs.schedule_12h:
+  en: Every 12 hours
+  zh-CN: 每 12 小时
+jobs.schedule_24h:
+  en: Every 24 hours
+  zh-CN: 每 24 小时
+jobs.schedule_custom:
+  en: Custom interval…
+  zh-CN: 自定义间隔…
+jobs.custom_minutes_placeholder:
+  en: 15–10080
+  zh-CN: 15–10080
+jobs.minutes_unit:
+  en: minutes
+  zh-CN: 分钟
+jobs.interval_minutes:
+  en: "Every %{count} min"
+  zh-CN: "每 %{count} 分钟"
+jobs.interval_hours:
+  en: "Every %{count} hr"
+  zh-CN: "每 %{count} 小时"
+jobs.interval_days:
+  en: "Every %{count} d"
+  zh-CN: "每 %{count} 天"
+jobs.options:
+  en: Sync rules
+  zh-CN: 同步规则
+jobs.allow_replacement:
+  en: Allow future runs to replace existing objects in storage when local files differ or cannot be verified
+  zh-CN: 允许后续定时运行在文件变更或无法校验时替换存储中的已有对象
+jobs.edit_keeps_paused:
+  en: This job is currently paused; saving changes keeps it paused until you resume it.
+  zh-CN: 此任务当前已暂停；保存修改后仍保持暂停，需手动恢复调度。
+jobs.approval_heading:
+  en: Confirm destination and policy
+  zh-CN: 确认同步目标与策略
+jobs.approval_profile_changed:
+  en: The connection’s settings changed since this job was last approved. Review the destination carefully before re-approving.
+  zh-CN: 自上次授权以来，该连接的设置已发生变化。请仔细核对目标信息后再重新授权。
+jobs.approve_destination:
+  en: I confirm this destination and one-way upload policy
+  zh-CN: 我确认此目标位置及单向同步替换策略
+jobs.policy_skip_existing:
+  en: "Policy: new files only; existing objects in storage are left untouched."
+  zh-CN: "策略：仅上传新文件，存储中已存在的对象保持不变。"
+jobs.policy_allow_replace:
+  en: "Policy: new files uploaded; changed or unverified objects in storage may be replaced."
+  zh-CN: "策略：上传新文件，并在文件变更或无法校验时替换存储中的已有对象。"
+jobs.policy_replace_unapproved:
+  en: "Policy: check the replacement option above or enable “Skip existing”."
+  zh-CN: "策略：请勾选上方允许替换选项，或启用“存储中已存在的文件一律不动”。"
+jobs.save_job:
+  en: Save job
+  zh-CN: 保存任务
+jobs.created:
+  en: "Saved sync job “%{name}”."
+  zh-CN: "已保存定时任务“%{name}”。"
+jobs.updated:
+  en: "Updated sync job “%{name}”."
+  zh-CN: "已更新定时任务“%{name}”。"
+jobs.deleted:
+  en: Saved sync job deleted.
+  zh-CN: 已删除定时任务。
+jobs.delete_title:
+  en: "Delete “%{name}”?"
+  zh-CN: "删除“%{name}”？"
+jobs.delete_body:
+  en: Only the saved job definition is removed. Nothing in storage or on this computer is deleted.
+  zh-CN: 仅移除该定时任务配置，不会删除存储或本机中的任何文件。
+jobs.delete_failed:
+  en: "Couldn’t delete the job: %{detail}"
+  zh-CN: "无法删除任务：%{detail}"
+jobs.run_now:
+  en: Run now
+  zh-CN: 立即运行
+jobs.run_started:
+  en: Sync job started; uploads appear in Transfers.
+  zh-CN: 定时任务已启动，上传进度可在“传输”中查看。
+jobs.cancel_and_pause:
+  en: Cancel & pause
+  zh-CN: 取消并暂停计划
+jobs.cancel_pauses_note:
+  en: Cancelling an active run also pauses its schedule. Edit and delete are unavailable until the run finishes.
+  zh-CN: 取消运行中的任务会同时暂停其定时计划；运行结束前无法编辑或删除。
+jobs.cancel_requested:
+  en: Cancellation requested; this job’s schedule has been paused.
+  zh-CN: 已请求取消，该任务的定时计划已暂停。
+jobs.pause:
+  en: Pause
+  zh-CN: 暂停
+jobs.resume:
+  en: Resume
+  zh-CN: 恢复
+jobs.status_preparing:
+  en: Preparing
+  zh-CN: 准备中
+jobs.status_running:
+  en: Running
+  zh-CN: 运行中
+jobs.status_completed:
+  en: Completed
+  zh-CN: 已完成
+jobs.status_scheduled:
+  en: Scheduled
+  zh-CN: 已启用
+jobs.status_paused:
+  en: Paused
+  zh-CN: 已暂停
+jobs.status_manual:
+  en: Manual
+  zh-CN: 仅手动
+jobs.status_failed:
+  en: Failed
+  zh-CN: 失败
+jobs.status_interrupted:
+  en: Interrupted
+  zh-CN: 已中断
+jobs.status_missed:
+  en: Missed
+  zh-CN: 已错过
+jobs.status_cancelled:
+  en: Cancelled
+  zh-CN: 已取消
+jobs.next_run:
+  en: "Next run: %{time}"
+  zh-CN: "下次运行：%{time}"
+jobs.last_run:
+  en: "Last run: %{time} (%{status})"
+  zh-CN: "上次运行：%{time}（%{status}）"
+jobs.connection_missing:
+  en: Deleted connection
+  zh-CN: 已删除的连接
+jobs.profile_changed_badge:
+  en: Connection changed
+  zh-CN: 连接已变更
+jobs.profile_changed_hint:
+  en: This connection’s settings changed. Click Edit… to review and re-approve the destination before running again.
+  zh-CN: 该连接的设置已更改。再次运行前请点击“编辑…”核对并重新确认目标位置。
+jobs.finished_ok:
+  en: "Scheduled job “%{name}” finished: %{detail}"
+  zh-CN: "定时任务“%{name}”已完成：%{detail}"
+jobs.finished_cancelled:
+  en: "Scheduled job “%{name}” was cancelled and its schedule was paused."
+  zh-CN: "定时任务“%{name}”已取消，计划已暂停。"
+jobs.finished_failed:
+  en: "Scheduled job “%{name}” failed: %{detail}"
+  zh-CN: "定时任务“%{name}”失败：%{detail}"
+jobs.problem_name:
+  en: Enter a job name of 1 to 120 bytes without control characters.
+  zh-CN: 请输入 1 到 120 字节以内且不含控制字符的任务名称。
+jobs.problem_local_path:
+  en: Choose an absolute local folder path.
+  zh-CN: 请选择本机文件夹的绝对路径。
+jobs.problem_profile:
+  en: Choose an existing storage connection.
+  zh-CN: 请选择一个现有的存储连接。
+jobs.problem_bucket:
+  en: Enter a bucket name.
+  zh-CN: 请填写存储桶名称。
+jobs.problem_prefix:
+  en: Target folder prefix is too long (at most 1024 bytes).
+  zh-CN: 目标文件夹前缀过长（最多 1024 字节）。
+jobs.problem_interval:
+  en: Enter an interval between 15 minutes and 10,080 minutes (7 days).
+  zh-CN: 请输入 15 到 10080 分钟（7 天）之间的间隔。
+jobs.problem_filters:
+  en: "Invalid filter pattern: %{detail}"
+  zh-CN: "过滤规则无效：%{detail}"
+jobs.problem_replacement:
+  en: Either skip existing objects or explicitly allow future runs to replace changed objects.
+  zh-CN: 请勾选“存储中已存在的文件一律不动”，或明确允许后续定时运行替换变更对象。
+jobs.problem_approval:
+  en: Confirm the destination and sync policy before saving.
+  zh-CN: 保存前请先确认目标位置及同步策略。
+tasks.retry_all_failed:
+  en: Retry all failed
+  zh-CN: 重试全部失败
+details.copy_value:
+  en: Copy value
+  zh-CN: 复制此值
+search.dialog_title:
+  en: Search objects
+  zh-CN: 搜索对象
+search.placeholder:
+  en: Search object names…
+  zh-CN: 搜索对象名称…
+search.button:
+  en: Search
+  zh-CN: 搜索
+search.cancelled:
+  en: Search cancelled.
+  zh-CN: 搜索已取消。
+upload.button:
+  en: Upload…
+  zh-CN: 上传…
+upload.files:
+  en: Upload files…
+  zh-CN: 上传文件…
+upload.folder:
+  en: Upload folder…
+  zh-CN: 上传文件夹…
+upload.choose_files:
+  en: Choose Files to Upload
+  zh-CN: 选择要上传的文件
+upload.choose_folder:
+  en: Choose Folder to Upload
+  zh-CN: 选择要上传的文件夹
