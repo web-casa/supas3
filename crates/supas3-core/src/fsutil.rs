@@ -4,10 +4,24 @@
 use std::io;
 use std::path::Path;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_noreplace_unsupported(errno: rustix::io::Errno) -> bool {
+    matches!(
+        errno,
+        rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP
+    )
+}
+
 /// Renames `from` to `to`, failing with `AlreadyExists` if `to` exists. The
 /// check and the rename are one step, so a file that appears at `to`
 /// meanwhile is never replaced. A rename that only changes the case of a
 /// name, on a file system that ignores case, is allowed.
+///
+/// On filesystems where `RENAME_NOREPLACE` is unsupported (such as some FUSE,
+/// SMB, or older NFS mounts), regular files fall back strictly to atomic
+/// `hard_link` + `remove_file`. If neither atomic primitive is supported (or
+/// for directories), this fails closed with `ErrorKind::Unsupported` rather
+/// than falling back to a non-atomic check-then-rename.
 pub fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     // `to` names the same file as `from` only where case is ignored (or
     // for two links to one file, where the rename changes nothing).
@@ -18,14 +32,45 @@ pub fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        rustix::fs::renameat_with(
+        match rustix::fs::renameat_with(
             rustix::fs::CWD,
             from,
             rustix::fs::CWD,
             to,
             rustix::fs::RenameFlags::NOREPLACE,
-        )
-        .map_err(io::Error::from)
+        ) {
+            Ok(()) => Ok(()),
+            Err(errno) if is_noreplace_unsupported(errno) => {
+                let meta = std::fs::symlink_metadata(from)?;
+                if !meta.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "This filesystem does not support atomic no-overwrite folder renames",
+                    ));
+                }
+                match std::fs::hard_link(from, to) {
+                    Ok(()) => {
+                        if let Err(error) = std::fs::remove_file(from) {
+                            log::warn!(
+                                "Destination '{}' was created atomically, but removing '{}' failed: {error}",
+                                to.display(),
+                                from.display()
+                            );
+                            return Err(error);
+                        }
+                        Ok(())
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+                    Err(error) => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "This filesystem does not support atomic no-overwrite renames ({error})"
+                        ),
+                    )),
+                }
+            }
+            Err(errno) => Err(io::Error::from(errno)),
+        }
     }
     #[cfg(windows)]
     {
@@ -138,6 +183,11 @@ impl FileIdentity {
     }
 
     #[cfg(unix)]
+    pub fn of_file(file: &std::fs::File) -> io::Result<Self> {
+        Ok(Self::from_stat(&rustix::fs::fstat(file)?))
+    }
+
+    #[cfg(unix)]
     fn from_stat(stat: &rustix::fs::Stat) -> Self {
         let time = |seconds: i64, nanos: i64| -> u128 {
             u128::try_from(seconds).unwrap_or(0) * 1_000_000_000
@@ -154,7 +204,7 @@ impl FileIdentity {
     }
 
     #[cfg(windows)]
-    fn of_file(file: &std::fs::File) -> io::Result<Self> {
+    pub fn of_file(file: &std::fs::File) -> io::Result<Self> {
         use std::os::windows::io::AsRawHandle as _;
         use windows_sys::Win32::Storage::FileSystem::{
             FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
@@ -193,9 +243,68 @@ fn nanos(time: std::time::SystemTime) -> u128 {
         .unwrap_or(0)
 }
 
+/// Approximate free space (in bytes) available to the current user on the
+/// filesystem containing `path`. Used as an early preflight guard before
+/// staging large objects on temporary disk; callers still handle `ENOSPC`.
+pub fn available_disk_space(path: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statvfs(path)?;
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize
+        } else {
+            stat.f_bsize
+        };
+        #[allow(clippy::unnecessary_cast)]
+        Ok((stat.f_bavail as u64).saturating_mul(block_size as u64))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_bytes_available = 0u64;
+        // SAFETY: `wide` is NUL-terminated and outlives the call; output
+        // pointer is valid and aligned.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes_available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(free_bytes_available)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Disk space queries are not supported on this platform",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{rename_no_clobber, FileIdentity};
+    use super::{available_disk_space, rename_no_clobber, FileIdentity};
+
+    #[test]
+    fn available_disk_space_and_of_file_report_valid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(available_disk_space(dir.path()).unwrap() > 0);
+        let path = dir.path().join("sample.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            FileIdentity::of_file(&file).unwrap(),
+            FileIdentity::of(&path).unwrap()
+        );
+    }
 
     #[test]
     fn md5_of_a_file() {

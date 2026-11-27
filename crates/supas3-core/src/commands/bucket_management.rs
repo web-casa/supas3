@@ -14,6 +14,7 @@ pub(crate) async fn selected_client(
     expected_profile_id: &str,
     region: Option<&str>,
     profiles: &ProfileState,
+    s3: &S3State,
 ) -> Result<(Profile, Client, bool)> {
     let profile = profiles
         .read()
@@ -26,8 +27,13 @@ pub(crate) async fn selected_client(
             "The active profile changed. Reopen the bucket action.".into(),
         ));
     }
-    let sdk = crate::s3::client::load_sdk_config(&profile, region.map(str::to_string)).await;
-    let client = crate::s3::client::client_from_sdk_config(&sdk, &profile);
+    let client = {
+        let manager = s3.read().await;
+        match region {
+            Some(region) => manager.get_client_for_region(&profile, region).await?,
+            None => manager.get_client(&profile).await?,
+        }
+    };
     // Any endpoint not AWS's, including one set in the environment.
     let custom = crate::s3::guard::Protection::of(&client) != crate::s3::guard::Protection::Native;
     Ok((profile, client, custom))
@@ -120,11 +126,16 @@ pub async fn create_bucket(
             "Enter a region for the bucket.".into(),
         ));
     }
-    let (profile, client, custom) =
-        selected_client(&expected_profile_id, Some(&region), &profile_state).await?;
+    let (profile, client, custom) = selected_client(
+        &expected_profile_id,
+        Some(&region),
+        &profile_state,
+        &s3_state,
+    )
+    .await?;
     create_with_client(&client, &bucket_name, &region, custom).await?;
     s3_state
-        .write()
+        .read()
         .await
         .remove_bucket_cache(&profile.id, &bucket_name);
     Ok(())
@@ -147,6 +158,7 @@ pub async fn delete_bucket(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
+        &s3_state,
     )
     .await?;
     request(
@@ -155,9 +167,9 @@ pub async fn delete_bucket(
     )
     .await?;
     s3_state
-        .write()
+        .read()
         .await
-        .remove_bucket_cache(&profile.id, &bucket_name);
+        .forget_bucket_region(&profile.id, &bucket_name);
     Ok(())
 }
 
@@ -191,11 +203,13 @@ pub async fn get_bucket_policy(
     bucket_region: Option<String>,
     expected_profile_id: String,
     profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<Option<String>> {
     let (_, client, _) = selected_client(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
+        &s3_state,
     )
     .await?;
     read_policy(&client, &bucket_name).await
@@ -255,6 +269,7 @@ async fn write_policy(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn put_bucket_policy(
     bucket_name: String,
     bucket_region: Option<String>,
@@ -262,11 +277,13 @@ pub async fn put_bucket_policy(
     expected_policy: Option<String>,
     expected_profile_id: String,
     profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<()> {
     let (_, client, _) = selected_client(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
+        &s3_state,
     )
     .await?;
     write_policy(

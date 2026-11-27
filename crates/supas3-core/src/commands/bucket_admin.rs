@@ -6,6 +6,7 @@ use super::bucket_management::selected_client;
 use super::profiles::ProfileState;
 use crate::error::{AppError, Result};
 use crate::host::State;
+use crate::s3::S3State;
 use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::types::{BucketVersioningStatus, VersioningConfiguration};
 use std::time::Duration;
@@ -42,11 +43,13 @@ pub async fn bucket_versioning(
     bucket_region: Option<String>,
     expected_profile_id: String,
     profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<Versioning> {
     let (_, client, _) = selected_client(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
+        &s3_state,
     )
     .await?;
     let response = tokio::time::timeout(
@@ -79,11 +82,13 @@ pub async fn set_bucket_versioning(
     enabled: bool,
     expected_profile_id: String,
     profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<()> {
     let (_, client, _) = selected_client(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
+        &s3_state,
     )
     .await?;
     let status = if enabled {

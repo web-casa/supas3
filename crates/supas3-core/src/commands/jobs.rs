@@ -515,7 +515,7 @@ async fn prepare(
     .await
     .map_err(|e| invalid(&e.to_string()))??;
     let client = {
-        let mut manager = s3.write().await;
+        let manager = s3.read().await;
         match &job.config.region {
             Some(region) => manager
                 .get_client_for_region(&profile, region)
@@ -795,7 +795,7 @@ mod tests {
             std::env::var("SUPAS3_JOBS_TEST_ENDPOINT").expect("disposable endpoint required"),
         )
         .await;
-        let client = s3.write().await.get_client(&profile).await.unwrap().clone();
+        let client = s3.read().await.get_client(&profile).await.unwrap().clone();
         let bucket = format!("supas3-jobs-test-{}", uuid::Uuid::new_v4().simple());
         client.create_bucket().bucket(&bucket).send().await.unwrap();
         let mut job = job(&local);

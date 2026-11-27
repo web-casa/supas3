@@ -27,7 +27,7 @@ async fn selected(profiles: &ProfileState, expected: &str) -> Result<Profile> {
 }
 async fn client(s3: &S3State, profile: &Profile, region: &str) -> Result<Client> {
     Ok(s3
-        .write()
+        .read()
         .await
         .get_client_for_region(profile, region)
         .await?

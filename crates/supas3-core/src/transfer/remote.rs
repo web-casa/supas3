@@ -61,30 +61,85 @@ pub fn validate_head(head: &HeadObjectOutput) -> Result<(String, u64)> {
     Ok((etag.to_owned(), size))
 }
 
+/// Safety headroom reserved above staged object size when checking temp disk.
+const TEMP_DISK_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) fn check_staging_space(temp_file: &tempfile::NamedTempFile, needed: u64) -> Result<()> {
+    let Some(dir) = temp_file.path().parent() else {
+        return Ok(());
+    };
+    let required = needed
+        .checked_add(TEMP_DISK_MARGIN_BYTES)
+        .ok_or_else(|| AppError::IoError("Staging size calculation overflowed.".into()))?;
+    if let Ok(available) = crate::fsutil::available_disk_space(dir) {
+        if available < required {
+            return Err(AppError::IoError(format!(
+                "Not enough temporary disk space to stage this object ({} available in {}, {} required).",
+                crate::s3::format_size(available),
+                dir.display(),
+                crate::s3::format_size(required),
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn while_active<T>(
+    job: &super::TransferJob,
+    manager: &super::TransferManager,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(future);
+    let period = Duration::from_millis(250);
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = timer.tick() => {
+                if job.progress.lock().unwrap().cancelled {
+                    return Err(AppError::ConfigError("Transfer cancelled".into()));
+                }
+                manager.ensure_multipart_job_active(&job.id).await?;
+            }
+            result = &mut future => return result,
+        }
+    }
+}
+
 pub async fn stage(
     client: &Client,
     source: &RemoteSource,
     job: &super::TransferJob,
     manager: &super::TransferManager,
 ) -> Result<(tempfile::NamedTempFile, super::sync::Attributes)> {
-    let mut output = tokio::time::timeout(
-        Duration::from_secs(60),
-        client
-            .get_object()
-            .bucket(&source.bucket)
-            .key(&source.key)
-            .set_version_id(source.version_id.clone())
-            .if_match(&source.etag)
-            .send(),
-    )
-    .await
-    .map_err(|_| AppError::S3Error("Reading the source timed out.".into()))?
-    .map_err(|e| {
-        AppError::S3Error(format!(
-            "Cannot read source object: {}",
-            aws_sdk_s3::error::DisplayErrorContext(&e)
-        ))
-    })?;
+    if job.progress.lock().unwrap().cancelled {
+        return Err(AppError::ConfigError("Transfer cancelled".into()));
+    }
+    manager.ensure_multipart_job_active(&job.id).await?;
+    let temporary = tempfile::NamedTempFile::new()?;
+    check_staging_space(&temporary, source.size)?;
+    let mut output = while_active(job, manager, async {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            client
+                .get_object()
+                .bucket(&source.bucket)
+                .key(&source.key)
+                .set_version_id(source.version_id.clone())
+                .if_match(&source.etag)
+                .send(),
+        )
+        .await
+        .map_err(|_| AppError::S3Error("Reading the source timed out.".into()))?
+        .map_err(|e| {
+            AppError::S3Error(format!(
+                "Cannot read source object: {}",
+                aws_sdk_s3::error::DisplayErrorContext(&e)
+            ))
+        })
+    })
+    .await?;
     if !output
         .e_tag()
         .is_some_and(|etag| crate::s3::same_etag(etag, &source.etag))
@@ -110,16 +165,16 @@ pub async fn stage(
             output.metadata.clone(),
         ))
         .build();
-    let temporary = tempfile::NamedTempFile::new()?;
     let mut file = tokio::fs::File::from_std(temporary.reopen()?);
     let mut copied = 0u64;
     loop {
         manager.ensure_multipart_job_active(&job.id).await?;
-        let chunk = tokio::time::timeout(Duration::from_secs(60), output.body.next())
-            .await
-            .map_err(|_| AppError::S3Error("Source download stalled for 60 seconds.".into()))?;
-        let Some(chunk) = chunk else { break };
-        let chunk = chunk.map_err(|e| AppError::S3Error(e.to_string()))?;
+        let Some(chunk) =
+            super::resume::next_chunk(&mut output.body, &job.progress, Duration::from_secs(60))
+                .await?
+        else {
+            break;
+        };
         copied = copied
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| AppError::S3Error("Source length overflow".into()))?;

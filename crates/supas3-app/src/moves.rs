@@ -26,6 +26,7 @@ pub struct Listed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transfer {
     Running,
+    Paused,
     /// Finished; for uploads, the ETag the service gave the written object.
     Completed {
         result_etag: Option<String>,
@@ -232,6 +233,41 @@ pub fn describe(report: &Report) -> String {
     message
 }
 
+/// Accumulates progress across all top-level items in a move batch without
+/// resetting to `0/N` when moving from one item or folder to the next.
+struct ProgressTracker<'a> {
+    control: &'a dyn Control,
+    done: u64,
+    total: u64,
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(control: &'a dyn Control, top_level_items: usize) -> Self {
+        let total = top_level_items as u64;
+        if total > 0 {
+            control.progress(0, total);
+        }
+        Self {
+            control,
+            done: 0,
+            total,
+        }
+    }
+
+    /// Expands one top-level item slot into `units` concrete file/object steps.
+    fn expand_item(&mut self, units: usize) {
+        if units > 1 {
+            self.total = self.total.saturating_add((units - 1) as u64);
+            self.control.progress(self.done, self.total);
+        }
+    }
+
+    fn step(&mut self) {
+        self.done = self.done.saturating_add(1).min(self.total);
+        self.control.progress(self.done, self.total);
+    }
+}
+
 /// Carries out a move planned like a copy.
 pub fn run(
     plan: &Plan,
@@ -241,8 +277,9 @@ pub fn run(
     let mut report = Report::default();
     match plan {
         Plan::Upload { items, target } => {
+            let mut progress = ProgressTracker::new(control, items.len());
             for item in items {
-                upload_item(item, target, backend, control, &mut report)?;
+                upload_item(item, target, backend, control, &mut progress, &mut report)?;
             }
         }
         Plan::Download {
@@ -250,8 +287,17 @@ pub fn run(
             items,
             folder,
         } => {
+            let mut progress = ProgressTracker::new(control, items.len());
             for item in items {
-                download_item(profile_id, item, folder, backend, control, &mut report)?;
+                download_item(
+                    profile_id,
+                    item,
+                    folder,
+                    backend,
+                    control,
+                    &mut progress,
+                    &mut report,
+                )?;
             }
         }
         Plan::CopyAcross {
@@ -259,6 +305,7 @@ pub fn run(
             items,
             target,
         } => {
+            let mut progress = ProgressTracker::new(control, items.len());
             for item in items {
                 across_item(
                     source_profile_id,
@@ -266,18 +313,21 @@ pub fn run(
                     target,
                     backend,
                     control,
+                    &mut progress,
                     &mut report,
                 )?;
             }
         }
         Plan::CopyWithin { items, target } => {
+            let mut progress = ProgressTracker::new(control, items.len());
             for item in items {
-                within_item(item, target, backend, control, &mut report)?;
+                within_item(item, target, backend, control, &mut progress, &mut report)?;
             }
         }
         Plan::CopyLocal { items, folder } => {
+            let mut progress = ProgressTracker::new(control, items.len());
             for item in items {
-                local_item(item, folder, backend, control, &mut report)?;
+                local_item(item, folder, backend, control, &mut progress, &mut report)?;
             }
         }
     }
@@ -289,6 +339,7 @@ fn upload_item(
     target: &RemoteTarget,
     backend: &dyn MoveBackend,
     control: &dyn Control,
+    progress: &mut ProgressTracker<'_>,
     report: &mut Report,
 ) -> Result<(), Stopped> {
     let base = format!("{}{}", target.prefix, item.name);
@@ -306,29 +357,31 @@ fn upload_item(
             ),
             Err(error) => {
                 kept(report, &item.name, reason::COPY_FAILED, error.to_string());
+                progress.step();
                 return Ok(());
             }
         }
     } else {
         (vec![(item.path.clone(), base.clone())], Vec::new())
     };
-    let total = files.len() as u64;
+    progress.expand_item(files.len());
     // Each file of a folder as it was when its copy was checked.
     let mut verified: Vec<(PathBuf, FileIdentity)> = Vec::new();
-    for (done, (path, key)) in files.iter().enumerate() {
+    for (path, key) in &files {
         if control.cancelled() {
             return Err(Stopped::Cancelled(report.clone()));
         }
-        control.progress(done as u64, total);
         let name = path.display().to_string();
         let Ok(before) = FileIdentity::of(path) else {
             kept(report, &name, reason::CHANGED, "");
+            progress.step();
             continue;
         };
         let id = match backend.upload(&target.profile_id, &target.bucket, key, path) {
             Ok(id) => id,
             Err(error) => {
                 kept(report, &name, reason::COPY_FAILED, error);
+                progress.step();
                 continue;
             }
         };
@@ -336,8 +389,19 @@ fn upload_item(
             wait(backend, control, &id).map_err(|_| Stopped::Cancelled(report.clone()))?;
         let result_etag = match outcome {
             Transfer::Completed { result_etag } => result_etag,
+            Transfer::Paused => {
+                kept(
+                    report,
+                    &name,
+                    reason::COPY_FAILED,
+                    "The transfer was paused.",
+                );
+                progress.step();
+                continue;
+            }
             Transfer::Failed(error) => {
                 kept(report, &name, reason::COPY_FAILED, error);
+                progress.step();
                 continue;
             }
             Transfer::Cancelled => return Err(Stopped::Cancelled(report.clone())),
@@ -356,10 +420,12 @@ fn upload_item(
         );
         if !matches {
             kept(report, &name, reason::UNVERIFIED, "");
+            progress.step();
             continue;
         }
         if FileIdentity::of(path).ok() != Some(before) {
             kept(report, &name, reason::CHANGED, "");
+            progress.step();
             continue;
         }
         if !item.is_folder {
@@ -369,11 +435,15 @@ fn upload_item(
             }
         }
         verified.push((path.clone(), before));
+        progress.step();
     }
     if item.is_folder {
         for marker in &empty {
             if let Err(error) = backend.create_marker(&target.profile_id, &target.bucket, marker) {
                 kept(report, &item.name, reason::COPY_FAILED, error);
+                if files.is_empty() {
+                    progress.step();
+                }
                 return Ok(());
             }
         }
@@ -391,8 +461,10 @@ fn upload_item(
         } else {
             kept(report, &item.name, reason::FOLDER_PARTLY, "");
         }
+        if files.is_empty() {
+            progress.step();
+        }
     }
-    control.progress(total, total);
     Ok(())
 }
 
@@ -418,23 +490,29 @@ fn download_item(
     folder: &Path,
     backend: &dyn MoveBackend,
     control: &dyn Control,
+    progress: &mut ProgressTracker<'_>,
     report: &mut Report,
 ) -> Result<(), Stopped> {
     let objects = match objects_of(profile, item, backend) {
         Ok(objects) => objects,
         Err(error) => {
             kept(report, &item.name, reason::COPY_FAILED, error);
+            progress.step();
             return Ok(());
         }
     };
-    let total = objects.len() as u64;
-    for (done, object) in objects.iter().enumerate() {
+    if objects.is_empty() {
+        progress.step();
+        return Ok(());
+    }
+    progress.expand_item(objects.len());
+    for object in &objects {
         if control.cancelled() {
             return Err(Stopped::Cancelled(report.clone()));
         }
-        control.progress(done as u64, total);
         if is_odd_folder_object(object) {
             kept(report, &object.key, reason::UNVERIFIED, "");
+            progress.step();
             continue;
         }
         let relative = if item.is_folder {
@@ -449,6 +527,7 @@ fn download_item(
             .collect();
         if parts.iter().any(|part| !is_safe_local_name(part)) {
             kept(report, &object.key, reason::UNSAFE_NAME, "");
+            progress.step();
             continue;
         }
         let mut path = folder.join(&item.name);
@@ -457,18 +536,21 @@ fn download_item(
         }
         let Some(etag) = object.etag.clone().filter(|etag| !etag.is_empty()) else {
             kept(report, &object.key, reason::UNVERIFIED, "");
+            progress.step();
             continue;
         };
         if is_marker(object) {
             // A folder marker: the folder is made here, then the marker goes.
             if let Err(error) = std::fs::create_dir_all(&path) {
                 kept(report, &object.key, reason::COPY_FAILED, error.to_string());
+                progress.step();
                 continue;
             }
         } else {
             if let Some(parent) = path.parent() {
                 if let Err(error) = std::fs::create_dir_all(parent) {
                     kept(report, &object.key, reason::COPY_FAILED, error.to_string());
+                    progress.step();
                     continue;
                 }
             }
@@ -477,13 +559,25 @@ fn download_item(
                 Ok(id) => id,
                 Err(error) => {
                     kept(report, &object.key, reason::COPY_FAILED, error);
+                    progress.step();
                     continue;
                 }
             };
             match wait(backend, control, &id).map_err(|_| Stopped::Cancelled(report.clone()))? {
                 Transfer::Completed { .. } => {}
+                Transfer::Paused => {
+                    kept(
+                        report,
+                        &object.key,
+                        reason::COPY_FAILED,
+                        "The transfer was paused.",
+                    );
+                    progress.step();
+                    continue;
+                }
                 Transfer::Failed(error) => {
                     kept(report, &object.key, reason::COPY_FAILED, error);
+                    progress.step();
                     continue;
                 }
                 Transfer::Cancelled => return Err(Stopped::Cancelled(report.clone())),
@@ -513,6 +607,7 @@ fn download_item(
             let content_matches = !is_md5_etag(&etag) || md5_matches() || kms();
             if !(size_matches && content_matches) {
                 kept(report, &object.key, reason::UNVERIFIED, "");
+                progress.step();
                 continue;
             }
         }
@@ -520,8 +615,8 @@ fn download_item(
             Ok(()) => report.moved += 1,
             Err(error) => kept(report, &object.key, reason::DELETE_FAILED, error),
         }
+        progress.step();
     }
-    control.progress(total, total);
     Ok(())
 }
 
@@ -541,33 +636,41 @@ fn across_item(
     target: &RemoteTarget,
     backend: &dyn MoveBackend,
     control: &dyn Control,
+    progress: &mut ProgressTracker<'_>,
     report: &mut Report,
 ) -> Result<(), Stopped> {
     let objects = match objects_of(source_profile, item, backend) {
         Ok(objects) => objects,
         Err(error) => {
             kept(report, &item.name, reason::COPY_FAILED, error);
+            progress.step();
             return Ok(());
         }
     };
-    let total = objects.len() as u64;
-    for (done, object) in objects.iter().enumerate() {
+    if objects.is_empty() {
+        progress.step();
+        return Ok(());
+    }
+    progress.expand_item(objects.len());
+    for object in &objects {
         if control.cancelled() {
             return Err(Stopped::Cancelled(report.clone()));
         }
-        control.progress(done as u64, total);
         let Some(etag) = object.etag.clone().filter(|etag| !etag.is_empty()) else {
             kept(report, &object.key, reason::UNVERIFIED, "");
+            progress.step();
             continue;
         };
         if is_odd_folder_object(object) {
             kept(report, &object.key, reason::UNVERIFIED, "");
+            progress.step();
             continue;
         }
         let key = target_key(item, &object.key, target);
         if is_marker(object) {
             if let Err(error) = backend.create_marker(&target.profile_id, &target.bucket, &key) {
                 kept(report, &object.key, reason::COPY_FAILED, error);
+                progress.step();
                 continue;
             }
         } else {
@@ -578,6 +681,7 @@ fn across_item(
                 Ok(id) => id,
                 Err(error) => {
                     kept(report, &object.key, reason::COPY_FAILED, error);
+                    progress.step();
                     continue;
                 }
             };
@@ -585,8 +689,19 @@ fn across_item(
                 .map_err(|_| Stopped::Cancelled(report.clone()))?
             {
                 Transfer::Completed { result_etag } => result_etag,
+                Transfer::Paused => {
+                    kept(
+                        report,
+                        &object.key,
+                        reason::COPY_FAILED,
+                        "The transfer was paused.",
+                    );
+                    progress.step();
+                    continue;
+                }
                 Transfer::Failed(error) => {
                     kept(report, &object.key, reason::COPY_FAILED, error);
+                    progress.step();
                     continue;
                 }
                 Transfer::Cancelled => return Err(Stopped::Cancelled(report.clone())),
@@ -604,6 +719,7 @@ fn across_item(
             );
             if !matches {
                 kept(report, &object.key, reason::UNVERIFIED, "");
+                progress.step();
                 continue;
             }
         }
@@ -611,8 +727,8 @@ fn across_item(
             Ok(()) => report.moved += 1,
             Err(error) => kept(report, &object.key, reason::DELETE_FAILED, error),
         }
+        progress.step();
     }
-    control.progress(total, total);
     Ok(())
 }
 
@@ -621,6 +737,7 @@ fn within_item(
     target: &RemoteTarget,
     backend: &dyn MoveBackend,
     control: &dyn Control,
+    progress: &mut ProgressTracker<'_>,
     report: &mut Report,
 ) -> Result<(), Stopped> {
     let profile = target.profile_id.as_str();
@@ -628,17 +745,22 @@ fn within_item(
         Ok(objects) => objects,
         Err(error) => {
             kept(report, &item.name, reason::COPY_FAILED, error);
+            progress.step();
             return Ok(());
         }
     };
-    let total = objects.len() as u64;
-    for (done, object) in objects.iter().enumerate() {
+    if objects.is_empty() {
+        progress.step();
+        return Ok(());
+    }
+    progress.expand_item(objects.len());
+    for object in &objects {
         if control.cancelled() {
             return Err(Stopped::Cancelled(report.clone()));
         }
-        control.progress(done as u64, total);
         if is_odd_folder_object(object) {
             kept(report, &object.key, reason::UNVERIFIED, "");
+            progress.step();
             continue;
         }
         let key = target_key(item, &object.key, target);
@@ -658,8 +780,8 @@ fn within_item(
             Ok(()) => report.moved += 1,
             Err(error) => kept(report, &object.key, reason::COPY_FAILED, error),
         }
+        progress.step();
     }
-    control.progress(total, total);
     Ok(())
 }
 
@@ -668,6 +790,7 @@ fn local_item(
     folder: &Path,
     backend: &dyn MoveBackend,
     control: &dyn Control,
+    progress: &mut ProgressTracker<'_>,
     report: &mut Report,
 ) -> Result<(), Stopped> {
     if control.cancelled() {
@@ -677,10 +800,12 @@ fn local_item(
     match supas3_core::fsutil::rename_no_clobber(&item.path, &to) {
         Ok(()) => {
             report.moved += 1;
+            progress.step();
             return Ok(());
         }
         Err(error) if !crosses_devices(&error) => {
             kept(report, &item.name, reason::COPY_FAILED, error.to_string());
+            progress.step();
             return Ok(());
         }
         Err(_) => {}
@@ -701,6 +826,7 @@ fn local_item(
         Err(local_copy::CopyError::Cancelled) => return Err(Stopped::Cancelled(report.clone())),
         Err(error) => {
             kept(report, &item.name, reason::COPY_FAILED, error.to_string());
+            progress.step();
             return Ok(());
         }
         Ok(()) => {}
@@ -708,12 +834,14 @@ fn local_item(
     let after = local_copy::total_size(std::slice::from_ref(&to));
     if before.is_err() || before.ok() != after.ok() {
         kept(report, &item.name, reason::UNVERIFIED, "");
+        progress.step();
         return Ok(());
     }
     match backend.trash(&item.path) {
         Ok(()) => report.moved += 1,
         Err(error) => kept(report, &item.name, reason::DELETE_FAILED, error),
     }
+    progress.step();
     Ok(())
 }
 
@@ -1050,5 +1178,122 @@ mod tests {
         assert!(is_md5_etag("5D41402ABC4B2A76B9719D911017C592"));
         assert!(!is_md5_etag("\"5d41402abc4b2a76b9719d911017c592-3\""));
         assert!(!is_md5_etag("\"abc\""));
+    }
+
+    #[test]
+    fn a_paused_transfer_does_not_hang_and_keeps_the_original() {
+        struct PausedBackend;
+        impl MoveBackend for PausedBackend {
+            fn upload(&self, _: &str, _: &str, _: &str, _: &Path) -> Result<String, String> {
+                Ok("t-paused".into())
+            }
+            fn download(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &Path,
+                _: u64,
+            ) -> Result<String, String> {
+                unimplemented!()
+            }
+            fn copy_across(
+                &self,
+                _: (&str, &str, &str),
+                _: (&str, &str, &str),
+            ) -> Result<String, String> {
+                unimplemented!()
+            }
+            fn transfer(&self, _: &str) -> Result<Transfer, String> {
+                Ok(Transfer::Paused)
+            }
+            fn cancel(&self, _: &str) {}
+            fn head(&self, _: &str, _: &str, _: &str) -> Result<Option<Listed>, String> {
+                Ok(None)
+            }
+            fn list(&self, _: &str, _: &str, _: &str) -> Result<Vec<Listed>, String> {
+                Ok(Vec::new())
+            }
+            fn delete_if_unchanged(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn move_within(&self, _: &str, _: (&str, &str), _: (&str, &str)) -> Result<(), String> {
+                Ok(())
+            }
+            fn create_marker(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn trash(&self, _: &Path) -> Result<(), String> {
+                panic!("paused move must never trash the original")
+            }
+        }
+        let here = dir("paused");
+        let file = here.join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let report = run(&upload_plan(file.clone(), false), &PausedBackend, &Go).unwrap();
+        assert_eq!(report.moved, 0);
+        assert_eq!(report.kept.len(), 1);
+        assert_eq!(split_reason(&report.kept[0].1).0, reason::COPY_FAILED);
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn multi_item_move_advances_progress_monotonically_without_resetting() {
+        struct Recording {
+            steps: RefCell<Vec<(u64, u64)>>,
+        }
+        impl Control for Recording {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn progress(&self, done: u64, total: u64) {
+                self.steps.borrow_mut().push((done, total));
+            }
+        }
+
+        let here = dir("multi-progress");
+        let a = here.join("a.txt");
+        let b = here.join("b.txt");
+        let c = here.join("c.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::write(&c, b"c").unwrap();
+        let fake = Fake::default();
+        let control = Recording {
+            steps: RefCell::new(Vec::new()),
+        };
+        let plan = Plan::Upload {
+            items: vec![
+                LocalItem {
+                    name: "a.txt".into(),
+                    path: a,
+                    is_folder: false,
+                    replace: None,
+                },
+                LocalItem {
+                    name: "b.txt".into(),
+                    path: b,
+                    is_folder: false,
+                    replace: None,
+                },
+                LocalItem {
+                    name: "c.txt".into(),
+                    path: c,
+                    is_folder: false,
+                    replace: None,
+                },
+            ],
+            target: target(),
+        };
+        let report = run(&plan, &fake, &control).unwrap();
+        assert_eq!(report.moved, 3);
+        let steps = control.steps.borrow();
+        assert_eq!(*steps, vec![(0, 3), (1, 3), (2, 3), (3, 3)]);
     }
 }

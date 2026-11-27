@@ -68,6 +68,9 @@ pub fn copy_into(
     cancelled: impl Fn() -> bool,
 ) -> Result<(), CopyError> {
     let mut done = 0u64;
+    // Reuse a single 1 MiB copy buffer across all files in the batch instead of
+    // allocating a new heap buffer per file.
+    let mut buffer = vec![0u8; CHUNK];
     for item in items {
         let to = target.join(&item.name);
         match item.replace {
@@ -80,6 +83,8 @@ pub fn copy_into(
                     &mut progress,
                     &cancelled,
                     &mut created,
+                    false,
+                    &mut buffer,
                 );
                 if copied.is_err() {
                     // Newest first, so folders are empty when they are reached.
@@ -97,9 +102,10 @@ pub fn copy_into(
                 copied?;
             }
             Some(identity) => {
-                // Copy beside it first, under a name no one else uses; put it
-                // in place only if the file being replaced is still the one
-                // the user saw.
+                // Copy beside it first, under a name no one else uses; flush the
+                // replacement file's data before renaming so a power loss never
+                // swaps a zero-length file over an existing one, and put it in
+                // place only if the target is still the one the user saw.
                 let partial =
                     target.join(format!(".{}.{}.supas3-partial", item.name, unique_suffix()));
                 copy_one(
@@ -109,6 +115,8 @@ pub fn copy_into(
                     &mut progress,
                     &cancelled,
                     &mut Vec::new(),
+                    true,
+                    &mut buffer,
                 )?;
                 let unchanged =
                     supas3_core::fsutil::FileIdentity::of(&to).is_ok_and(|now| now == identity);
@@ -142,6 +150,7 @@ fn unique_suffix() -> String {
 
 /// Copies `from` to `to`, adding each file, folder and link it creates to
 /// `created`.
+#[allow(clippy::too_many_arguments)]
 fn copy_one(
     from: &Path,
     to: &Path,
@@ -149,6 +158,8 @@ fn copy_one(
     progress: &mut impl FnMut(u64),
     cancelled: &impl Fn() -> bool,
     created: &mut Vec<PathBuf>,
+    sync_before_close: bool,
+    buffer: &mut [u8],
 ) -> Result<(), CopyError> {
     if cancelled() {
         return Err(CopyError::Cancelled);
@@ -174,7 +185,16 @@ fn copy_one(
         children.sort();
         for child in children {
             let name = child.file_name().expect("a directory entry has a name");
-            copy_one(&child, &to.join(name), done, progress, cancelled, created)?;
+            copy_one(
+                &child,
+                &to.join(name),
+                done,
+                progress,
+                cancelled,
+                created,
+                sync_before_close,
+                buffer,
+            )?;
         }
         return Ok(());
     }
@@ -195,12 +215,11 @@ fn copy_one(
         Err(error) => return Err(CopyError::Io(to.to_path_buf(), error)),
     };
     let result = (|| {
-        let mut buffer = vec![0u8; CHUNK];
         loop {
             if cancelled() {
                 return Err(CopyError::Cancelled);
             }
-            let read = source.read(&mut buffer).map_err(io(from))?;
+            let read = source.read(buffer).map_err(io(from))?;
             if read == 0 {
                 break;
             }
@@ -208,7 +227,13 @@ fn copy_one(
             *done += read as u64;
             progress(*done);
         }
-        target.sync_all().map_err(io(to))?;
+        // Replacing an existing file syncs data before rename so a power loss
+        // cannot swap an un-flushed replacement over the original. Ordinary
+        // new copies rely on OS page-cache durability, like desktop file
+        // managers, avoiding thousands of per-file fsync stalls on folders.
+        if sync_before_close {
+            target.sync_data().map_err(io(to))?;
+        }
         // Keep the original's modification time, as file managers do.
         if let Ok(modified) = metadata.modified() {
             let _ = target.set_modified(modified);

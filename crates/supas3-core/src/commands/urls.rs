@@ -123,7 +123,7 @@ pub async fn queue_url_imports(
     }
     let p = profile(profile_state.inner(), &expected_profile_id).await?;
     let client = {
-        let mut s3 = s3_state.write().await;
+        let s3 = s3_state.read().await;
         match &region {
             Some(r) => s3.get_client_for_region(&p, r).await?.clone(),
             None => s3.get_client(&p).await?.clone(),

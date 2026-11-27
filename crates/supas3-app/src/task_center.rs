@@ -41,6 +41,14 @@ pub enum TaskCenterEvent {
     StorageFailed(Vec<crate::tasks::StorageError>),
 }
 
+struct TaskCache {
+    revision: u64,
+    filter: TaskFilter,
+    counts: crate::tasks::TaskCounts,
+    active_progress: (u64, u64, f64),
+    ids: Vec<String>,
+}
+
 pub struct TaskCenter {
     /// Taken when Tab moves through the window's regions.
     focus: FocusHandle,
@@ -51,6 +59,10 @@ pub struct TaskCenter {
     row_limit: usize,
     /// The last request that failed, shown until the next action.
     error: Option<String>,
+    /// Derived counts, progress and sorted row IDs cached per `(revision, filter)`
+    /// so repaints avoid repeated full-map scans and sorts while preserving
+    /// variable-height multi-line error rows.
+    cache: Option<TaskCache>,
 }
 
 impl EventEmitter<TaskCenterEvent> for TaskCenter {}
@@ -131,7 +143,28 @@ impl TaskCenter {
             expanded: false,
             row_limit: ROWS_PER_STEP,
             error: None,
+            cache: None,
         }
+    }
+
+    fn ensure_cache(&mut self) -> &TaskCache {
+        let revision = self.tasks.revision();
+        let filter = self.filter;
+        let stale = self
+            .cache
+            .as_ref()
+            .is_none_or(|c| c.revision != revision || c.filter != filter);
+        if stale {
+            let (counts, active_progress, ids) = self.tasks.view_snapshot(filter);
+            self.cache = Some(TaskCache {
+                revision,
+                filter,
+                counts,
+                active_progress,
+                ids,
+            });
+        }
+        self.cache.as_ref().unwrap()
     }
 
     /// Passes on which tasks ended, and whether any completed.
@@ -356,14 +389,13 @@ impl TaskCenter {
         .detach();
     }
 
-    fn summary(&self) -> String {
-        let counts = self.tasks.counts();
+    fn summary(counts: crate::tasks::TaskCounts, active_progress: (u64, u64, f64)) -> String {
         if counts.active == 0 && counts.failed == 0 {
             return t!("tasks.idle").into_owned();
         }
         let mut parts = Vec::new();
         if counts.active > 0 {
-            let (done, total, speed) = self.tasks.active_progress();
+            let (done, total, speed) = active_progress;
             parts.push(t!("tasks.active", count = counts.active).into_owned());
             if total > 0 {
                 parts.push(format!("{} / {}", format_size(done), format_size(total)));
@@ -378,8 +410,12 @@ impl TaskCenter {
         parts.join(" · ")
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let counts = self.tasks.counts();
+    fn render_header(
+        &self,
+        counts: crate::tasks::TaskCounts,
+        active_progress: (u64, u64, f64),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let filters = [
             TaskFilter::Current,
             TaskFilter::Failed,
@@ -422,7 +458,7 @@ impl TaskCenter {
                     } else {
                         cx.theme().muted_foreground
                     })
-                    .child(self.summary()),
+                    .child(Self::summary(counts, active_progress)),
             )
             .when(self.expanded, |this| {
                 this.child(
@@ -641,13 +677,18 @@ enum TaskAction {
 
 impl Render for TaskCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (counts, active_progress) = {
+            let cache = self.ensure_cache();
+            (cache.counts, cache.active_progress)
+        };
         // Nothing below the header is built while the strip is collapsed.
         let (rows, hidden): (Vec<AnyElement>, usize) = if self.expanded {
-            let listed = self.tasks.list(self.filter);
-            let hidden = listed.len().saturating_sub(self.row_limit);
-            let rows = listed
-                .into_iter()
+            let ids = self.cache.as_ref().unwrap().ids.clone();
+            let hidden = ids.len().saturating_sub(self.row_limit);
+            let rows = ids
+                .iter()
                 .take(self.row_limit)
+                .filter_map(|id| self.tasks.get(id))
                 .map(|task| self.render_task(task, cx).into_any_element())
                 .collect();
             (rows, hidden)
@@ -675,7 +716,7 @@ impl Render for TaskCenter {
             .when(self.focus.is_focused(window), |this| {
                 this.border_t_1().border_color(cx.theme().ring)
             })
-            .child(self.render_header(cx))
+            .child(self.render_header(counts, active_progress, cx))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()

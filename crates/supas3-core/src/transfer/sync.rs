@@ -388,6 +388,19 @@ pub fn apply_put(
 ) -> aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder {
     apply_attributes!(request, a)
 }
+
+pub fn apply_copy(
+    request: aws_sdk_s3::operation::copy_object::builders::CopyObjectFluentBuilder,
+    a: &Attributes,
+) -> aws_sdk_s3::operation::copy_object::builders::CopyObjectFluentBuilder {
+    // Always replace both metadata and tags so restoring an older version never
+    // silently copies historical tags onto an untagged current object or over a
+    // delete marker (when `a.tags` is None, REPLACE with no `x-amz-tagging`
+    // header writes an empty tag set, matching staged PutObject).
+    apply_attributes!(request, a)
+        .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
+        .tagging_directive(aws_sdk_s3::types::TaggingDirective::Replace)
+}
 pub fn apply_multipart(
     request: aws_sdk_s3::operation::create_multipart_upload::builders::CreateMultipartUploadFluentBuilder,
     a: &Attributes,

@@ -152,13 +152,32 @@ impl Listing {
     }
 }
 
+/// Case-insensitive comparison matching `left.to_lowercase().cmp(&right.to_lowercase())`
+/// bit-for-bit: zero-allocation ASCII fast path, streaming Unicode lowercase
+/// iterator when context-sensitive Greek final-sigma (`Σ`) is absent, and
+/// exact `str::to_lowercase` fallback otherwise.
+pub fn cmp_ignore_case(left: &str, right: &str) -> Ordering {
+    if left.is_ascii() && right.is_ascii() {
+        return left
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(right.bytes().map(|b| b.to_ascii_lowercase()));
+    }
+    if left.contains('Σ') || right.contains('Σ') {
+        return left.to_lowercase().cmp(&right.to_lowercase());
+    }
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(right.chars().flat_map(char::to_lowercase))
+}
+
 /// Folders and buckets first, then names without regard to case, so the order
 /// matches what file managers show.
 pub fn display_order(left: &Entry, right: &Entry) -> Ordering {
     right
         .opens_a_location()
         .cmp(&left.opens_a_location())
-        .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        .then_with(|| cmp_ignore_case(&left.name, &right.name))
         .then_with(|| left.name.cmp(&right.name))
 }
 
@@ -221,10 +240,44 @@ pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
     });
 }
 
+/// Whether a row's name contains `filter_lower` (which must already be
+/// lowercased). Uses a zero-allocation ASCII fast path when both strings are
+/// ASCII.
+pub fn matches_filter_lower(entry: &Entry, filter_lower: &str) -> bool {
+    if filter_lower.is_empty() {
+        return true;
+    }
+    if filter_lower.is_ascii() && entry.name.is_ascii() {
+        let needle = filter_lower.as_bytes();
+        let hay = entry.name.as_bytes();
+        if needle.len() > hay.len() {
+            return false;
+        }
+        return hay
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    entry.name.to_lowercase().contains(filter_lower)
+}
+
 /// Whether a row's name contains the filter text, ignoring case. An empty
 /// filter keeps every row.
+#[cfg(test)]
 pub fn matches_filter(entry: &Entry, filter: &str) -> bool {
-    filter.is_empty() || entry.name.to_lowercase().contains(&filter.to_lowercase())
+    if filter.is_empty() {
+        return true;
+    }
+    if filter.is_ascii() && entry.name.is_ascii() {
+        let needle = filter.as_bytes();
+        let hay = entry.name.as_bytes();
+        if needle.len() > hay.len() {
+            return false;
+        }
+        return hay
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    entry.name.to_lowercase().contains(&filter.to_lowercase())
 }
 
 /// Whether a page request failed because the backend no longer holds the
@@ -313,6 +366,62 @@ mod tests {
         sort_entries(&mut rows, Sort::default());
         let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["y", "z", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn zero_alloc_case_insensitive_sort_matches_to_lowercase_across_unicode() {
+        use super::{cmp_ignore_case, matches_filter, matches_filter_lower, Entry, EntryKind};
+        let samples = [
+            "a.txt",
+            "A.txt",
+            "b.txt",
+            "Z_file",
+            "İstanbul",
+            "istanbul",
+            "i\u{307}stanbul",
+            "Straße",
+            "STRASSE",
+            "Σίσυφος",
+            "σίσυφος",
+            "ΟΣ",
+            "ος",
+            "οσ",
+            "Éclair",
+            "éclair",
+            "中文目录",
+            "目录A",
+            "目录a",
+            "",
+        ];
+        for left in samples {
+            for right in samples {
+                assert_eq!(
+                    cmp_ignore_case(left, right),
+                    left.to_lowercase().cmp(&right.to_lowercase()),
+                    "mismatch for {left:?} vs {right:?}"
+                );
+            }
+            let entry = Entry {
+                name: left.to_string(),
+                kind: EntryKind::File,
+                size: None,
+                modified: None,
+                prefix: None,
+            };
+            for needle in ["", "a", "TXT", "İST", "目录", "éclair", "zzz"] {
+                let lower = needle.to_lowercase();
+                assert_eq!(
+                    matches_filter_lower(&entry, &lower),
+                    left.to_lowercase().contains(&lower),
+                    "filter_lower mismatch for {left:?} / {needle:?}"
+                );
+                assert_eq!(
+                    matches_filter(&entry, needle),
+                    left.to_lowercase().contains(&lower),
+                    "filter mismatch for {left:?} / {needle:?}"
+                );
+            }
+        }
     }
 
     #[test]

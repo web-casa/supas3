@@ -25,5 +25,7 @@ The import is a one-time copy. Upstream fixes are ported by hand when needed.
 - `credentials::with_profile` runs an operation against a named connection instead of the globally selected one, so two panes can use different connections at once. Queued transfers are tied to the connection revision they were queued with.
 - Secrets are never written to a plaintext file: without a system keychain they are kept in memory for the session. Temporary credentials (session tokens) are supported.
 - A lock file keeps a second instance out of the same data directory.
+- `TransferManager` and `SyncStateStore` coalesce routine state writes via linearized 500 ms background debouncers with synchronous safety checkpoints and ordered `Core::shutdown` draining; multipart uploads use a 32 MiB threshold, adaptive 8/16/32 MiB part sizing, 4-way concurrent part uploads with shared pacing, and retain-until-confirmed `ListParts` resume.
+- `S3ClientManager` uses interior mutability with separated locks, per-profile generation checks, and single-flight client construction; same-bucket version restores execute server-side `CopyObject`/`UploadPartCopy` with strict `NotImplemented`-only fallback; download commits and local no-clobber renames enforce strict atomic `hard_link` fallback and `O_NOFOLLOW`+`fstat` resume checks.
 
 To see every change to the imported files, compare `crates/supas3-core/src` with `src-tauri/src` at the baseline commit.

@@ -119,23 +119,19 @@ impl DownloadDestination {
     /// supaS3: opens the temporary file an earlier attempt kept, cut back to
     /// `bytes`, to write the rest after it. Refused unless it is still a
     /// plain file with the identity it was kept with.
+    ///
+    /// On Unix, opens with `O_NOFOLLOW` and checks `fstat` directly on the
+    /// opened descriptor to eliminate the symlink/path TOCTOU window between
+    /// inspection and open. (Note: once `finish_writing` closes the handle,
+    /// same-directory adversarial modification before `commit` remains outside
+    /// standard POSIX atomic rename guarantees without `linkat(AT_EMPTY_PATH)`.)
     pub async fn resume(
         &self,
         temporary_name: &str,
         bytes: u64,
         identity: crate::fsutil::FileIdentity,
     ) -> io::Result<PendingDownload> {
-        let mut pending = self.begin_named(temporary_name)?;
-        if crate::fsutil::FileIdentity::in_dir(&pending.parent, temporary_name.as_ref())?
-            != identity
-        {
-            // Not ours to remove: it is not the file that was kept.
-            pending.kept = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The kept part of the download changed since",
-            ));
-        }
+        let mut pending = self.begin_named(temporary_name, identity)?;
         let file = pending
             .file
             .as_mut()
@@ -145,7 +141,11 @@ impl DownloadDestination {
         Ok(pending)
     }
 
-    fn begin_named(&self, temporary_name: &str) -> io::Result<PendingDownload> {
+    fn begin_named(
+        &self,
+        temporary_name: &str,
+        expected_identity: crate::fsutil::FileIdentity,
+    ) -> io::Result<PendingDownload> {
         if !(temporary_name.starts_with(".supas3-") && temporary_name.ends_with(".part"))
             || temporary_name.contains(['/', '\\'])
         {
@@ -155,15 +155,58 @@ impl DownloadDestination {
             ));
         }
         let (parent, final_name) = self.parent_and_name()?;
-        let metadata = parent.symlink_metadata(temporary_name)?;
-        if !metadata.is_file() {
-            return Err(io::Error::other(
-                "The kept part of the download is not a file",
-            ));
-        }
-        let file = parent.open_with(temporary_name, OpenOptions::new().write(true))?;
+        #[cfg(unix)]
+        let std_file = {
+            use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
+            let fd = openat(
+                &parent,
+                temporary_name,
+                OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|errno| {
+                if errno == rustix::io::Errno::LOOP {
+                    io::Error::other("The kept part of the download is not a regular file")
+                } else {
+                    io::Error::from(errno)
+                }
+            })?;
+            let std_file = std::fs::File::from(fd);
+            let stat = fstat(&std_file)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(io::Error::other(
+                    "The kept part of the download is not a file",
+                ));
+            }
+            if crate::fsutil::FileIdentity::of_file(&std_file)? != expected_identity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "The kept part of the download changed since",
+                ));
+            }
+            std_file
+        };
+        #[cfg(not(unix))]
+        let std_file = {
+            let metadata = parent.symlink_metadata(temporary_name)?;
+            if !metadata.is_file() {
+                return Err(io::Error::other(
+                    "The kept part of the download is not a file",
+                ));
+            }
+            let file = parent
+                .open_with(temporary_name, OpenOptions::new().write(true))?
+                .into_std();
+            if crate::fsutil::FileIdentity::of_file(&file)? != expected_identity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "The kept part of the download changed since",
+                ));
+            }
+            file
+        };
         Ok(PendingDownload {
-            file: Some(tokio::fs::File::from_std(file.into_std())),
+            file: Some(tokio::fs::File::from_std(std_file)),
             final_name,
             parent,
             temporary_name: temporary_name.to_string(),
@@ -276,13 +319,45 @@ impl PendingDownload {
                 .rename(&self.temporary_name, &self.parent, &self.final_name)?;
         } else {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            rustix::fs::renameat_with(
+            match rustix::fs::renameat_with(
                 &self.parent,
                 &self.temporary_name,
                 &self.parent,
                 &self.final_name,
                 rustix::fs::RenameFlags::NOREPLACE,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(
+                    rustix::io::Errno::INVAL
+                    | rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::OPNOTSUPP,
+                ) => {
+                    // Strict atomic fallback for FUSE/SMB/older NFS mounts that
+                    // lack RENAME_NOREPLACE: hard_link atomically fails with
+                    // AlreadyExists if the destination exists, and Drop removes
+                    // `temporary_name` (logging if unlink fails, without
+                    // failing the already-committed destination).
+                    match self.parent.hard_link(
+                        &self.temporary_name,
+                        &self.parent,
+                        &self.final_name,
+                    ) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                format!(
+                                    "This filesystem does not support atomic no-overwrite downloads ({error})"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Err(errno) => return Err(io::Error::from(errno)),
+            }
             #[cfg(windows)]
             {
                 let handle = self.parent.try_clone()?.into_std_file();
@@ -432,5 +507,26 @@ mod tests {
         std::os::unix::fs::symlink(&outside.0, selected.0.join("reports")).unwrap();
         assert!(destination.begin().is_err());
         assert!(!outside.0.join("result.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_refuses_symlink_in_place_of_kept_part_file() {
+        let fixture = Fixture::new();
+        let outside = Fixture::new();
+        let target = outside.0.join("victim.txt");
+        std::fs::write(&target, b"important").unwrap();
+        let identity = crate::fsutil::FileIdentity::of(&target).unwrap();
+        let part_name = ".supas3-symlink.part";
+        std::os::unix::fs::symlink(&target, fixture.0.join(part_name)).unwrap();
+
+        let err = fixture
+            .destination(false)
+            .resume(part_name, 0, identity)
+            .await
+            .err()
+            .expect("resuming through a symlink must fail");
+        assert!(err.to_string().contains("not a regular file"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"important");
     }
 }

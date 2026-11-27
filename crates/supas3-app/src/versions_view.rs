@@ -279,6 +279,7 @@ impl VersionsView {
         &self,
         index: usize,
         version: &Version,
+        has_current: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
@@ -288,12 +289,12 @@ impl VersionsView {
             .as_ref()
             .filter(|(_, confirming)| *confirming == id)
             .map(|(what, _)| *what);
-        let deletable = can_delete_version(version.is_latest, version.is_delete_marker)
-            && self.current_version().is_some();
+        let deletable =
+            can_delete_version(version.is_latest, version.is_delete_marker) && has_current;
         let downloadable = can_download_version(version.is_delete_marker);
         let status = self.versioning.as_deref().unwrap_or_default();
-        let restorable = can_restore(version.is_latest, version.is_delete_marker, status)
-            && self.current_version().is_some();
+        let restorable =
+            can_restore(version.is_latest, version.is_delete_marker, status) && has_current;
         let modified = version
             .modified
             .as_deref()
@@ -473,11 +474,15 @@ impl Render for VersionsView {
             .versioning
             .as_deref()
             .map(|status| t!(versioning_key(status)).into_owned());
+        let has_current = self.current_version().is_some();
         let rows: Vec<AnyElement> = self
             .versions
             .iter()
             .enumerate()
-            .map(|(index, version)| self.render_version(index, version, cx).into_any_element())
+            .map(|(index, version)| {
+                self.render_version(index, version, has_current, cx)
+                    .into_any_element()
+            })
             .collect();
         let empty = rows.is_empty() && !self.loading && self.error.is_none();
         let next = self.next.clone();

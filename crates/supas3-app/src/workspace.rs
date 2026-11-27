@@ -129,9 +129,9 @@ fn home() -> Location {
     Location::Local(dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")))
 }
 
-/// Renames a folder in a bucket by moving each object under it, one at a
-/// time: each object is copied, then its original deleted, before the next.
-/// Runs on a job thread.
+/// Renames a folder in a bucket by moving each object under it with bounded
+/// concurrency: each object is copied, then its original deleted. Runs on a
+/// job thread.
 fn rename_folder(
     requests: &crate::backend::Requests,
     job: &JobContext,
@@ -140,6 +140,11 @@ fn rename_folder(
     from: &str,
     to: &str,
 ) -> Result<(), JobError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    const RENAME_CONCURRENCY: usize = 6;
+
     let keys = requests
         .wait(requests.list_keys(profile_id.into(), bucket.into(), from.into()))
         .map_err(JobError::Failed)?;
@@ -163,41 +168,87 @@ fn rename_folder(
     let moves = folder_moves(&keys, from, to);
     let total = moves.len() as u64;
     job.progress(0, total);
-    for (done, (old_key, new_key)) in moves.iter().enumerate() {
-        if job.cancelled() {
-            return Err(JobError::Cancelled);
+    if moves.is_empty() {
+        return Ok(());
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let moved_count = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    let first_error: Mutex<Option<(String, String)>> = Mutex::new(None);
+    let workers = RENAME_CONCURRENCY.min(moves.len());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if job.cancelled() {
+                    cancelled.store(true, Ordering::Release);
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                let idx = next_index.fetch_add(1, Ordering::AcqRel);
+                let Some((old_key, new_key)) = moves.get(idx) else {
+                    break;
+                };
+                // Folder markers are empty objects; the backend's move treats a
+                // key ending in `/` as a whole folder, so they are recreated
+                // instead.
+                let moved = if old_key.ends_with('/') {
+                    requests.wait(requests.move_folder_marker(
+                        profile_id.into(),
+                        bucket.into(),
+                        old_key.clone(),
+                        new_key.clone(),
+                        etags.get(old_key).cloned().unwrap_or_default(),
+                    ))
+                } else {
+                    requests.wait(requests.move_object(
+                        profile_id.into(),
+                        bucket.into(),
+                        old_key.clone(),
+                        new_key.clone(),
+                    ))
+                };
+                match moved {
+                    Ok(()) => {
+                        let done = moved_count.fetch_add(1, Ordering::AcqRel) + 1;
+                        job.progress(done as u64, total);
+                    }
+                    Err(error) => {
+                        let mut slot = first_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        slot.get_or_insert((old_key.clone(), error));
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            });
         }
-        // Folder markers are empty objects; the backend's move treats a key
-        // ending in `/` as a whole folder, so they are recreated instead.
-        let moved = if old_key.ends_with('/') {
-            requests.wait(requests.move_folder_marker(
-                profile_id.into(),
-                bucket.into(),
-                old_key.clone(),
-                new_key.clone(),
-                etags.get(old_key).cloned().unwrap_or_default(),
-            ))
-        } else {
-            requests.wait(requests.move_object(
-                profile_id.into(),
-                bucket.into(),
-                old_key.clone(),
-                new_key.clone(),
-            ))
-        };
-        if let Err(error) = moved {
-            return Err(JobError::Failed(
-                t!(
-                    "rename.stopped",
-                    key = old_key.as_str(),
-                    error = crate::error_details::summary(&error),
-                    moved = done,
-                    left = moves.len() - done
-                )
-                .into_owned(),
-            ));
-        }
-        job.progress(done as u64 + 1, total);
+    });
+
+    let done = moved_count.load(Ordering::Acquire);
+    if let Some((old_key, error)) = first_error
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        return Err(JobError::Failed(
+            t!(
+                "rename.stopped",
+                key = old_key.as_str(),
+                error = crate::error_details::summary(&error),
+                moved = done,
+                left = moves.len().saturating_sub(done)
+            )
+            .into_owned(),
+        ));
+    }
+    if cancelled.load(Ordering::Acquire) || job.cancelled() {
+        return Err(JobError::Cancelled);
     }
     Ok(())
 }
@@ -338,6 +389,12 @@ impl Workspace {
                         workspace.storage_failed(errors, cx);
                     }
                     TaskCenterEvent::Ended(ended) => {
+                        for (id, state) in ended {
+                            if state.is_settled() {
+                                workspace.retries.remove(id);
+                                crate::auto_retry::forget(id);
+                            }
+                        }
                         let failed = ended
                             .iter()
                             .filter_map(|(id, state)| match state {
@@ -2869,11 +2926,13 @@ impl Workspace {
                         .wait(self.requests.set_object_access(object, self.to))
                 }
                 fn identity(&self) -> Option<String> {
-                    let profiles = self.requests.wait(self.requests.profiles()).ok()?;
-                    profiles
-                        .iter()
-                        .find(|profile| profile.id == self.profile_id)
-                        .map(|profile| profile.cache_identity())
+                    self.requests
+                        .wait(
+                            self.requests
+                                .profile_cache_identity(self.profile_id.clone()),
+                        )
+                        .ok()
+                        .flatten()
                 }
             }
             let storage = Storage {

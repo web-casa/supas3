@@ -154,6 +154,9 @@ impl Core {
         }
         commands::jobs::abort_launches(&self.jobs).await;
 
+        // Stop dispatching new queued work before pausing/cancelling active jobs.
+        self.transfers.begin_shutdown().await;
+
         // Transfers that can go on later are paused, keeping what they sent;
         // the rest are cancelled.
         for job in self.transfers.list_jobs().await {
@@ -179,6 +182,15 @@ impl Core {
         };
         if unfinished > 0 {
             log::warn!("{unfinished} transfers were still winding down at shutdown");
+        }
+        // Flush debounced transfer and sync-state journals once workers have
+        // settled (or at the grace deadline). Only stop the background flushers
+        // when no transfer is still winding down and writing checkpoints.
+        if let Err(error) = self.transfers.flush_journal().await {
+            log::error!("Could not flush journals during shutdown: {error}");
+        }
+        if unfinished == 0 {
+            self.transfers.stop_background_flushers().await;
         }
         self.transfers.clear_app_handle().await;
         // Shared state can hold handles back to this backend; release it now

@@ -49,9 +49,48 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Builds outgoing headers for one redirect hop.
+///
+/// User-provided `origin_headers` (which may carry API keys or custom signing
+/// headers) are sent ONLY while the redirect chain has never left the original
+/// origin (preventing leaks on `A -> B` or `A -> B -> A` hops).
+/// Program-generated `resume_headers` are filtered through a strict whitelist
+/// (`Range`, `If-Range`) so range-resumed downloads survive CDN 302 redirects.
+pub(crate) fn headers_for_hop(
+    left_original_origin: bool,
+    origin_headers: &HeaderMap,
+    resume_headers: &HeaderMap,
+) -> HeaderMap {
+    let mut outgoing = if left_original_origin {
+        HeaderMap::new()
+    } else {
+        origin_headers.clone()
+    };
+    for name in [reqwest::header::RANGE, reqwest::header::IF_RANGE] {
+        if let Some(value) = resume_headers.get(&name) {
+            outgoing.insert(name, value.clone());
+        }
+    }
+    outgoing.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
+    outgoing
+}
+
 pub async fn request(value: &str, method: Method, headers: HeaderMap) -> Result<Response> {
+    request_with_resume(value, method, headers, HeaderMap::new()).await
+}
+
+pub async fn request_with_resume(
+    value: &str,
+    method: Method,
+    origin_headers: HeaderMap,
+    resume_headers: HeaderMap,
+) -> Result<Response> {
     let mut url = parse_url(value)?;
     let original_origin = url.origin();
+    let mut left_original_origin = false;
     for _ in 0..=5 {
         let host = url
             .host_str()
@@ -80,15 +119,10 @@ pub async fn request(value: &str, method: Method, headers: HeaderMap) -> Result<
             .resolve_to_addrs(host, &addresses)
             .build()
             .map_err(|_| AppError::ConfigError("Cannot initialize HTTP client.".into()))?;
-        let mut outgoing = if url.origin() == original_origin {
-            headers.clone()
-        } else {
-            HeaderMap::new()
-        };
-        outgoing.insert(
-            reqwest::header::ACCEPT_ENCODING,
-            reqwest::header::HeaderValue::from_static("identity"),
-        );
+        if url.origin() != original_origin {
+            left_original_origin = true;
+        }
+        let outgoing = headers_for_hop(left_original_origin, &origin_headers, &resume_headers);
         let response = tokio::time::timeout(
             Duration::from_secs(60),
             client
@@ -153,5 +187,52 @@ mod tests {
         ] {
             assert!(parse_url(url).is_err());
         }
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_custom_secrets_but_keeps_whitelisted_resume_headers() {
+        use reqwest::header::{HeaderName, HeaderValue, IF_RANGE, RANGE};
+        let mut origin = HeaderMap::new();
+        origin.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("secret-token"),
+        );
+        origin.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer abc"),
+        );
+        let mut resume = HeaderMap::new();
+        resume.insert(RANGE, HeaderValue::from_static("bytes=1024-"));
+        resume.insert(IF_RANGE, HeaderValue::from_static("\"etag-1\""));
+        // Non-whitelisted headers placed in `resume` must still be ignored.
+        resume.insert(
+            HeaderName::from_static("x-extra"),
+            HeaderValue::from_static("nope"),
+        );
+
+        let same_origin = headers_for_hop(false, &origin, &resume);
+        assert_eq!(
+            same_origin.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("secret-token")
+        );
+        assert_eq!(
+            same_origin.get(RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes=1024-")
+        );
+        assert!(same_origin.get("x-extra").is_none());
+
+        // After leaving the original origin (including on an A -> B -> A loop),
+        // user secrets are permanently omitted while Range/If-Range remain.
+        let cross_origin = headers_for_hop(true, &origin, &resume);
+        assert!(cross_origin.get("x-api-key").is_none());
+        assert!(cross_origin.get("authorization").is_none());
+        assert_eq!(
+            cross_origin.get(RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes=1024-")
+        );
+        assert_eq!(
+            cross_origin.get(IF_RANGE).and_then(|v| v.to_str().ok()),
+            Some("\"etag-1\"")
+        );
     }
 }

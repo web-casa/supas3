@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- Large uploads of 32 MiB or more now use adaptive part sizes (8 / 16 / 32 MiB, scaling up for objects over 64 GiB) and upload up to 4 parts concurrently per file with a shared per-transfer speed limit, monotonic speed reporting, and per-part checkpoints. Uploads of 32 MiB or more can now be paused and resumed.
+- Resuming a multipart upload keeps saved part checkpoints when `ListParts` is temporarily unreachable, and discards them only when the upload is confirmed gone, refused, or the local file changed.
+- Restoring an older version of an object within the same bucket now uses server-side `CopyObject` (up to 5 GiB) or `UploadPartCopy` (over 5 GiB) without downloading and re-uploading the file, preserving the current object's ACL, tags, storage class and encryption while restoring the historical version's content and metadata; falls back to staged copy only when the service explicitly reports `NotImplemented`.
+- Multipart uploads, URL imports, and cross-connection copies run an advisory preflight check before transferring data to catch existing or changed targets early, check available temporary disk space before staging, and respond to cancellation within 1 second. Cross-origin redirects during URL import strip user-supplied custom headers and forward only range-resume headers.
+- Transfer journal and sync-state persistence now coalesce routine updates with a 500 ms background debouncer and flush synchronously on safety checkpoints and shutdown, reducing disk writes during large batches.
+- S3 clients and bucket regions now use separated internal locks and single-flight client creation, eliminating global write-lock contention across concurrent transfers, listings, and bucket operations.
+- Atomic no-overwrite file moves and download commits fall back strictly to atomic `hard_link` on filesystems without `RENAME_NOREPLACE` (failing closed instead of falling back to non-atomic renames), and Unix download resume opens `.part` files with `O_NOFOLLOW` + `fstat` verification.
+- Pausing a transfer that belongs to a move no longer leaves the move spinning indefinitely; multi-item moves report continuous progress across the whole batch; folder-access tasks no longer skew byte progress totals; and stale listing errors no longer cancel an active "load all" request.
+- Faster browsing and batch operations: zero-allocation case-insensitive sorting, index-based table filtering with 150 ms keystroke debouncing, cached task-center counts and sorting, virtualized search results, O(N) version history rendering, reused 1 MiB local-copy buffers, and bounded concurrency for conflict checks, folder access updates, and folder renames.
+
 ## 0.3.1
 
 - Transfers no longer run past the configured concurrency limit or stall if a worker stops unexpectedly; clearing finished transfers keeps paused and resumable items.

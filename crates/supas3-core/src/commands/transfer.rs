@@ -379,7 +379,7 @@ pub async fn queue_folder_download(
         .or(bucket_region.clone());
 
         let client = {
-            let mut s3 = s3_state.write().await;
+            let s3 = s3_state.read().await;
             if let Some(ref region) = resolved_region {
                 s3.get_client_for_region(&profile, region).await?.clone()
             } else {
@@ -395,7 +395,7 @@ pub async fn queue_folder_download(
                     err
                 );
                 let retry_client = {
-                    let mut s3 = s3_state.write().await;
+                    let s3 = s3_state.read().await;
                     s3.get_client(&profile).await?.clone()
                 };
 
@@ -403,12 +403,12 @@ pub async fn queue_folder_download(
                     crate::s3::get_bucket_region(&retry_client, &bucket_name).await
                 {
                     {
-                        let mut s3 = s3_state.write().await;
+                        let s3 = s3_state.read().await;
                         s3.set_bucket_region(&profile, &bucket_name, new_region.clone());
                     }
 
                     let retry_client = {
-                        let mut s3 = s3_state.write().await;
+                        let s3 = s3_state.read().await;
                         s3.get_client_for_region(&profile, &new_region)
                             .await?
                             .clone()

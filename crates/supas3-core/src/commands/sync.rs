@@ -85,7 +85,7 @@ pub async fn preview_folder_sync(
             .await
             .map_err(|e| AppError::IoError(e.to_string()))??;
     let client = {
-        let mut manager = s3_state.write().await;
+        let manager = s3_state.read().await;
         match &bucket_region {
             Some(region) => manager
                 .get_client_for_region(&profile, region)

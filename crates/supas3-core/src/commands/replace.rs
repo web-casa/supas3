@@ -137,7 +137,7 @@ pub async fn delete_object_if_unchanged(
         manager.get_bucket_region(&profile, &bucket_name)
     };
     let client = {
-        let mut manager = s3_state.write().await;
+        let manager = s3_state.read().await;
         match &region {
             Some(region) => manager
                 .get_client_for_region(&profile, region)
@@ -147,7 +147,7 @@ pub async fn delete_object_if_unchanged(
         }
     };
     super::operations::delete_copied_source(&client, &bucket_name, &key, &expected_etag).await?;
-    let mut manager = s3_state.write().await;
+    let manager = s3_state.read().await;
     manager.remove_bucket_cache(&profile.id, &bucket_name);
     Ok(())
 }

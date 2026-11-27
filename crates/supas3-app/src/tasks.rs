@@ -260,6 +260,9 @@ const MEMORY_LIMIT: usize = 4096;
 #[derive(Debug, Default)]
 pub struct Tasks {
     by_id: HashMap<String, Task>,
+    /// Monotonic counter bumped on every mutation so views can cache derived
+    /// counts, progress totals and sorted lists across repaints.
+    revision: u64,
     /// Tasks that reached an end since the last `take_ended`, with how they
     /// ended. Work that waits on a task (a move deletes its source only once
     /// the copy completed) reads this instead of the event queue.
@@ -272,6 +275,14 @@ pub struct Tasks {
 }
 
 impl Tasks {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Brings the list in line with the backend's own list. Transfers the
     /// backend no longer has are dropped; a task that has already ended here
     /// is not put back into an earlier state by an older snapshot.
@@ -311,6 +322,7 @@ impl Tasks {
         }
         self.by_id = merged;
         self.apply_early();
+        self.bump();
     }
 
     /// Records the latest state of a task the application runs. The same
@@ -330,6 +342,7 @@ impl Tasks {
             self.ended.push((task.id.clone(), task.state.clone()));
         }
         self.by_id.insert(task.id.clone(), task);
+        self.bump();
     }
 
     /// Tasks that ended since the last call, with how they ended.
@@ -371,6 +384,7 @@ impl Tasks {
             Some(known) if !known.state.is_active() => {}
             _ => {
                 self.by_id.insert(job.id.clone(), announced);
+                self.bump();
             }
         }
         let was_active = self.by_id[&job.id].state.is_active();
@@ -431,6 +445,7 @@ impl Tasks {
         task.bytes_per_second = event.bytes_per_second;
         task.pausable = event.pausable;
         task.kept = event.kept;
+        self.bump();
         true
     }
 
@@ -443,26 +458,36 @@ impl Tasks {
         if task.state.is_active() {
             return None;
         }
-        Some(std::mem::replace(&mut task.state, TaskState::Queued))
+        let previous = std::mem::replace(&mut task.state, TaskState::Queued);
+        self.bump();
+        Some(previous)
     }
 
     /// Puts back how a task had ended, after [`Self::requeue`].
     pub fn restore(&mut self, id: &str, state: TaskState) {
+        let mut changed = false;
         if let Some(task) = self.by_id.get_mut(id) {
             if task.state == TaskState::Queued {
                 task.state = state;
+                changed = true;
             }
+        }
+        if changed {
+            self.bump();
         }
     }
 
     /// Forgets a transfer the user removed.
     pub fn remove(&mut self, id: &str) {
-        self.by_id.remove(id);
+        let existed = self.by_id.remove(id).is_some();
         self.early.remove(id);
         if self.removed.len() >= MEMORY_LIMIT {
             self.removed.clear();
         }
         self.removed.insert(id.to_string());
+        if existed {
+            self.bump();
+        }
     }
 
     /// The ids of every completed or cancelled task, with who runs it.
@@ -525,14 +550,66 @@ impl Tasks {
         tasks
     }
 
+    /// Computes counts, aggregate active byte progress, and sorted task IDs
+    /// for `filter` in a single pass over `by_id`.
+    pub fn view_snapshot(&self, filter: TaskFilter) -> (TaskCounts, (u64, u64, f64), Vec<String>) {
+        let mut counts = TaskCounts::default();
+        let mut done = 0u64;
+        let mut total = 0u64;
+        let mut speed = 0.0f64;
+        let mut matching: Vec<&Task> = Vec::new();
+        for task in self.by_id.values() {
+            match task.state {
+                TaskState::Failed(_) => counts.failed += 1,
+                TaskState::Completed | TaskState::Cancelled => counts.finished += 1,
+                _ => {
+                    counts.active += 1;
+                    if !matches!(
+                        task.kind,
+                        TaskKind::Move | TaskKind::Rename | TaskKind::Access
+                    ) {
+                        done += task.processed;
+                        total += task.total;
+                        speed += task.bytes_per_second;
+                    }
+                }
+            }
+            let keep = match filter {
+                TaskFilter::Current => {
+                    task.state.is_active() || matches!(task.state, TaskState::Failed(_))
+                }
+                TaskFilter::Failed => matches!(task.state, TaskState::Failed(_)),
+                TaskFilter::Finished => {
+                    matches!(task.state, TaskState::Completed | TaskState::Cancelled)
+                }
+            };
+            if keep {
+                matching.push(task);
+            }
+        }
+        matching.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let ids = matching.into_iter().map(|task| task.id.clone()).collect();
+        (counts, (done, total, speed), ids)
+    }
+
     /// Combined progress of the active tasks: bytes done, bytes in total and
     /// current speed.
+    #[cfg(test)]
     pub fn active_progress(&self) -> (u64, u64, f64) {
         self.by_id
             .values()
-            // Moves and renames count items, not bytes.
+            // Moves, renames and folder access jobs count items, not bytes.
             .filter(|task| {
-                task.state.is_active() && !matches!(task.kind, TaskKind::Move | TaskKind::Rename)
+                task.state.is_active()
+                    && !matches!(
+                        task.kind,
+                        TaskKind::Move | TaskKind::Rename | TaskKind::Access
+                    )
             })
             .fold((0, 0, 0.0), |(done, total, speed), task| {
                 (
@@ -613,27 +690,35 @@ impl EventQueue {
     }
 
     fn push(&self, event: Event) {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Deserialize off-lock so the pending mutex is held only for O(1)
+        // map/vec insertions even under heavy transfer progress traffic.
         match event.name.as_str() {
             "transfer-added" => {
+                let parsed = serde_json::from_value::<TransferJob>(event.payload).ok();
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if pending.added.len() >= ADDED_LIMIT {
                     pending.overflowed = true;
-                } else if let Ok(job) = serde_json::from_value::<TransferJob>(event.payload) {
+                } else if let Some(job) = parsed {
                     pending.added.push(job);
                 }
             }
             "transfer-update" => {
-                if let Ok(update) = serde_json::from_value::<TransferEvent>(event.payload) {
-                    let keep = pending
-                        .updates
-                        .get(&update.job_id)
-                        .is_none_or(|held| supersedes(&update, held));
-                    if keep {
-                        pending.updates.insert(update.job_id.clone(), update);
-                    }
+                let Ok(update) = serde_json::from_value::<TransferEvent>(event.payload) else {
+                    return;
+                };
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let keep = pending
+                    .updates
+                    .get(&update.job_id)
+                    .is_none_or(|held| supersedes(&update, held));
+                if keep {
+                    pending.updates.insert(update.job_id.clone(), update);
                 }
             }
             "transfer-journal-error" | "saved-job-storage-error" => {
@@ -647,6 +732,10 @@ impl EventQueue {
                 } else {
                     StorageError::SavedJob(detail)
                 };
+                let mut pending = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 // One of each kind is enough to say what happened.
                 if !pending.storage_errors.contains(&error) && pending.storage_errors.len() < 8 {
                     pending.storage_errors.push(error);
@@ -1176,5 +1265,32 @@ mod tests {
         assert!(tasks
             .affected_by(&[("app-1".into(), TaskState::Completed)])
             .is_none());
+    }
+
+    #[test]
+    fn active_progress_excludes_item_counted_access_tasks() {
+        let mut tasks = Tasks::default();
+        tasks.add(&job("u", TransferType::Upload, "file.bin", 1));
+        tasks.update(&update("u", TransferStatus::InProgress, 40));
+        tasks.upsert_app(Task {
+            id: "access-1".into(),
+            kind: TaskKind::Access,
+            name: "folder".into(),
+            source: "s3://b/folder/".into(),
+            target: "private".into(),
+            state: TaskState::Running,
+            processed: 5,
+            total: 20,
+            bytes_per_second: 0.0,
+            group: None,
+            group_name: None,
+            retryable: false,
+            pausable: false,
+            kept: false,
+            origin: TaskOrigin::App,
+            affected: Vec::new(),
+            created_at: 2,
+        });
+        assert_eq!(tasks.active_progress(), (40, 100, 10.0));
     }
 }

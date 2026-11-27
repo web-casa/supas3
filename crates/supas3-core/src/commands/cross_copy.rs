@@ -151,7 +151,7 @@ pub async fn queue_between_profiles(
     };
     let mut clients = HashMap::new();
     {
-        let mut s3 = s3_state.write().await;
+        let s3 = s3_state.read().await;
         for item in &items {
             if !clients.contains_key(&item.region) {
                 clients.insert(

@@ -2,7 +2,7 @@
 //! The table that shows the contents of one tab.
 
 use crate::listing::{
-    format_modified, format_size, matches_filter, Entry, EntryKind, Sort, SortField,
+    format_modified, format_size, matches_filter_lower, Entry, EntryKind, Sort, SortField,
 };
 use crate::location::Location;
 use gpui_kit::component::checkbox::Checkbox;
@@ -107,12 +107,15 @@ impl Render for DragLabel {
 pub struct EntriesDelegate {
     /// Every row loaded for the location.
     all: Vec<Entry>,
-    /// The rows shown: those of `all` that pass the filter. Row numbers and
-    /// marks refer to these, so a hidden row can never be acted on.
-    entries: Vec<Entry>,
+    /// Indices into `all` for the rows currently shown (those passing
+    /// `filter`). Row numbers and marks refer to positions in `visible`, so a
+    /// hidden row can never be acted on without duplicating `Entry` structs.
+    visible: Vec<usize>,
     /// Text the shown rows' names contain; empty shows every row.
     filter: String,
-    /// Rows marked for a batch action, by position.
+    /// Pre-lowercased copy of `filter` for fast filtering.
+    filter_lower: String,
+    /// Rows marked for a batch action, by visible position.
     marked: BTreeSet<usize>,
     /// The marked rows, built once per change of marks rather than once per
     /// row that is drawn.
@@ -142,8 +145,9 @@ impl EntriesDelegate {
     ) -> Self {
         Self {
             all: Vec::new(),
-            entries: Vec::new(),
+            visible: Vec::new(),
             filter: String::new(),
+            filter_lower: String::new(),
             marked: BTreeSet::new(),
             marked_rows: Default::default(),
             location,
@@ -180,9 +184,10 @@ impl EntriesDelegate {
     /// location keeps the filter; another location starts unfiltered.
     pub fn clear(&mut self, location: Location) {
         self.all.clear();
-        self.entries.clear();
+        self.visible.clear();
         if location != self.location {
             self.filter.clear();
+            self.filter_lower.clear();
         }
         self.set_marks(BTreeSet::new());
         self.location = location;
@@ -190,13 +195,13 @@ impl EntriesDelegate {
 
     /// Adds the rows of the page that just arrived.
     pub fn append(&mut self, entries: Vec<Entry>) {
-        self.entries.extend(
-            entries
-                .iter()
-                .filter(|entry| matches_filter(entry, &self.filter))
-                .cloned(),
-        );
+        let start = self.all.len();
         self.all.extend(entries);
+        for index in start..self.all.len() {
+            if matches_filter_lower(&self.all[index], &self.filter_lower) {
+                self.visible.push(index);
+            }
+        }
     }
 
     /// Shows only the rows whose names contain `filter`. Marks are dropped:
@@ -206,12 +211,16 @@ impl EntriesDelegate {
             return;
         }
         self.filter = filter.to_string();
-        self.entries = self
-            .all
-            .iter()
-            .filter(|entry| matches_filter(entry, filter))
-            .cloned()
-            .collect();
+        self.filter_lower = filter.to_lowercase();
+        self.visible.clear();
+        if self.filter_lower.is_empty() {
+            self.visible.extend(0..self.all.len());
+        } else {
+            self.visible.extend(
+                (0..self.all.len())
+                    .filter(|&index| matches_filter_lower(&self.all[index], &self.filter_lower)),
+            );
+        }
         self.set_marks(BTreeSet::new());
     }
 
@@ -226,7 +235,7 @@ impl EntriesDelegate {
 
     /// How many rows are shown, out of how many loaded.
     pub fn shown_count(&self) -> (usize, usize) {
-        (self.entries.len(), self.all.len())
+        (self.visible.len(), self.all.len())
     }
 
     /// `loading`: a request is in flight. `load_more`: the table may ask for
@@ -237,7 +246,7 @@ impl EntriesDelegate {
     }
 
     pub fn entry(&self, row: usize) -> Option<&Entry> {
-        self.entries.get(row)
+        self.visible.get(row).and_then(|&index| self.all.get(index))
     }
 
     pub fn marked_count(&self) -> usize {
@@ -250,7 +259,7 @@ impl EntriesDelegate {
     }
 
     pub fn toggle_mark(&mut self, row: usize) {
-        if row < self.entries.len() {
+        if row < self.visible.len() {
             let mut marked = std::mem::take(&mut self.marked);
             if !marked.remove(&row) {
                 marked.insert(row);
@@ -265,7 +274,7 @@ impl EntriesDelegate {
     pub fn selection(&self, row: Option<usize>) -> Rc<Vec<Entry>> {
         match row {
             Some(row) if !self.marked.contains(&row) => {
-                Rc::new(self.entries.get(row).cloned().into_iter().collect())
+                Rc::new(self.entry(row).cloned().into_iter().collect())
             }
             _ => self
                 .marked_rows
@@ -274,7 +283,7 @@ impl EntriesDelegate {
                     Rc::new(
                         self.marked
                             .iter()
-                            .filter_map(|row| self.entries.get(*row).cloned())
+                            .filter_map(|row| self.entry(*row).cloned())
                             .collect(),
                     )
                 })
@@ -291,7 +300,7 @@ impl EntriesDelegate {
     }
 
     fn all_marked(&self) -> bool {
-        !self.entries.is_empty() && self.marked.len() == self.entries.len()
+        !self.visible.is_empty() && self.marked.len() == self.visible.len()
     }
 }
 
@@ -313,7 +322,7 @@ impl EntriesDelegate {
         let local = matches!(self.location, Location::Local(_));
         let mut entries = Vec::new();
         // Actions for the row under the pointer alone.
-        if let Some(entry) = self.entries.get(row_ix) {
+        if let Some(entry) = self.entry(row_ix) {
             let actions: &[(RowAction, &str)] = match entry.kind {
                 EntryKind::File if remote => &[
                     (RowAction::Open, "action.open"),
@@ -389,7 +398,7 @@ impl TableDelegate for EntriesDelegate {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.entries.len()
+        self.visible.len()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -456,7 +465,7 @@ impl TableDelegate for EntriesDelegate {
                         .on_change(cx.listener(|table, checked: &bool, window, cx| {
                             let delegate = table.delegate_mut();
                             delegate.set_marks(if *checked {
-                                (0..delegate.entries.len()).collect()
+                                (0..delegate.visible.len()).collect()
                             } else {
                                 BTreeSet::new()
                             });
@@ -484,7 +493,7 @@ impl TableDelegate for EntriesDelegate {
         let row = div().id(("row", row_ix));
         // The table renders filler rows below the last entry; they carry no
         // item and must not start an empty "0 items" drag.
-        if row_ix >= self.entries.len() {
+        if row_ix >= self.visible.len() {
             return row;
         }
         let dragged = self.taken(Some(row_ix));
@@ -527,7 +536,7 @@ impl TableDelegate for EntriesDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some(entry) = self.entries.get(row_ix) else {
+        let Some(entry) = self.entry(row_ix) else {
             return div().into_any_element();
         };
         match col_ix {
@@ -589,7 +598,7 @@ impl TableDelegate for EntriesDelegate {
     fn loading(&self, _: &App) -> bool {
         // The first page replaces the table with a loading state; further
         // pages load while the rows stay visible.
-        self.loading && self.entries.is_empty()
+        self.loading && self.visible.is_empty()
     }
 
     fn has_more(&self, _: &App) -> bool {

@@ -7,6 +7,7 @@ use super::bucket_management::selected_client;
 use super::profiles::ProfileState;
 use crate::error::{AppError, Result};
 use crate::host::State;
+use crate::s3::S3State;
 use aws_sdk_s3::error::DisplayErrorContext;
 use std::time::Duration;
 
@@ -22,9 +23,15 @@ pub async fn object_etag(
     key: String,
     expected_profile_id: String,
     profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<Option<String>> {
-    let (_, client, _) =
-        selected_client(&expected_profile_id, region.as_deref(), &profile_state).await?;
+    let (_, client, _) = selected_client(
+        &expected_profile_id,
+        region.as_deref(),
+        &profile_state,
+        &s3_state,
+    )
+    .await?;
     let response = tokio::time::timeout(
         Duration::from_secs(30),
         client.head_object().bucket(&bucket).key(&key).send(),
@@ -60,9 +67,15 @@ pub async fn abort_unfinished_uploads(
     keep: Option<String>,
     expected_profile_id: String,
     profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<usize> {
-    let (_, client, _) =
-        selected_client(&expected_profile_id, region.as_deref(), &profile_state).await?;
+    let (_, client, _) = selected_client(
+        &expected_profile_id,
+        region.as_deref(),
+        &profile_state,
+        &s3_state,
+    )
+    .await?;
     let listed = tokio::time::timeout(
         Duration::from_secs(30),
         client
@@ -115,6 +128,7 @@ pub async fn abort_unfinished_uploads(
 
 /// Aborts one unfinished multipart upload, one a stopped transfer kept.
 /// One the service no longer has counts as aborted.
+#[allow(clippy::too_many_arguments)]
 pub async fn abort_upload(
     bucket: String,
     region: Option<String>,
@@ -122,9 +136,15 @@ pub async fn abort_upload(
     upload_id: String,
     expected_profile_id: String,
     profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<()> {
-    let (_, client, _) =
-        selected_client(&expected_profile_id, region.as_deref(), &profile_state).await?;
+    let (_, client, _) = selected_client(
+        &expected_profile_id,
+        region.as_deref(),
+        &profile_state,
+        &s3_state,
+    )
+    .await?;
     let answer = tokio::time::timeout(
         Duration::from_secs(30),
         client

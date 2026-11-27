@@ -54,6 +54,7 @@ pub async fn continue_transfer(
 pub async fn release_kept(
     job_id: String,
     profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
     transfer_state: State<'_, TransferState>,
 ) -> Result<()> {
     let Some(kept) = transfer_state.take_resume(&job_id).await else {
@@ -77,6 +78,7 @@ pub async fn release_kept(
                 upload.upload_id.clone(),
                 job.profile_id.clone(),
                 profile_state,
+                s3_state,
             )
             .await;
             if aborted.is_err() {

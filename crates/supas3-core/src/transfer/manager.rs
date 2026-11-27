@@ -50,19 +50,38 @@ fn upload_timeout_for(size: u64, rate: u64) -> Duration {
     ))
 }
 
+const JOURNAL_DEBOUNCE_WINDOW: Duration = Duration::from_millis(500);
+const JOURNAL_ERROR_RETRY_DELAY: Duration = Duration::from_secs(2);
+const MULTIPART_PART_CONCURRENCY: usize = 4;
+
 // Define a safe shared state for the manager
 pub struct TransferManager {
     jobs: Arc<RwLock<HashMap<String, TransferJob>>>,
     queue: Arc<Mutex<VecDeque<String>>>, // List of Job IDs
     abort_handles: Arc<RwLock<HashMap<String, (u64, tokio::task::AbortHandle)>>>,
     dispatcher_active: Arc<AtomicBool>,
+    dispatcher_shutdown: Arc<AtomicBool>,
     next_attempt_id: Arc<AtomicU64>,
     max_concurrency: Arc<AtomicUsize>,
     active_count: Arc<AtomicUsize>,
     slot_notify: Arc<Notify>,
+    part_active_count: Arc<AtomicUsize>,
+    part_slot_notify: Arc<Notify>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
-    journal: Mutex<Option<std::path::PathBuf>>,
+    journal: Arc<Mutex<Option<std::path::PathBuf>>>,
+    journal_dirty_gen: Arc<AtomicU64>,
+    journal_flushed_gen: Arc<AtomicU64>,
+    journal_flush_lock: Arc<Mutex<()>>,
+    journal_notify: Arc<Notify>,
+    journal_stopped: Arc<AtomicBool>,
+    journal_worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    sync_state: Arc<super::sync_state::SyncStateStore>,
     bandwidth_limit: AtomicU64,
+}
+
+enum ServerRestoreOutcome {
+    Completed,
+    Unsupported(String),
 }
 
 struct ActiveSlotGuard {
@@ -120,6 +139,21 @@ impl Default for TransferManager {
     }
 }
 
+impl Drop for TransferManager {
+    fn drop(&mut self) {
+        self.journal_stopped.store(true, Ordering::Release);
+        self.journal_notify.notify_waiters();
+        if let Some(handle) = self
+            .journal_worker
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
 impl TransferManager {
     pub fn new() -> Self {
         Self {
@@ -127,13 +161,175 @@ impl TransferManager {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             abort_handles: Arc::new(RwLock::new(HashMap::new())),
             dispatcher_active: Arc::new(AtomicBool::new(false)),
+            dispatcher_shutdown: Arc::new(AtomicBool::new(false)),
             next_attempt_id: Arc::new(AtomicU64::new(1)),
             max_concurrency: Arc::new(AtomicUsize::new(5)),
             active_count: Arc::new(AtomicUsize::new(0)),
             slot_notify: Arc::new(Notify::new()),
+            part_active_count: Arc::new(AtomicUsize::new(0)),
+            part_slot_notify: Arc::new(Notify::new()),
             app_handle: Arc::new(RwLock::new(None)),
-            journal: Mutex::new(None),
+            journal: Arc::new(Mutex::new(None)),
+            journal_dirty_gen: Arc::new(AtomicU64::new(0)),
+            journal_flushed_gen: Arc::new(AtomicU64::new(0)),
+            journal_flush_lock: Arc::new(Mutex::new(())),
+            journal_notify: Arc::new(Notify::new()),
+            journal_stopped: Arc::new(AtomicBool::new(false)),
+            journal_worker: std::sync::Mutex::new(None),
+            sync_state: Arc::new(super::sync_state::SyncStateStore::new()),
             bandwidth_limit: AtomicU64::new(0),
+        }
+    }
+
+    /// Prevents the queue dispatcher from starting new transfers during shutdown.
+    pub async fn begin_shutdown(&self) {
+        self.dispatcher_shutdown.store(true, Ordering::Release);
+        self.slot_notify.notify_waiters();
+    }
+
+    /// Stops the background journal and sync-state debouncers cleanly after
+    /// final flushes have completed.
+    pub async fn stop_background_flushers(&self) {
+        self.journal_stopped.store(true, Ordering::Release);
+        self.journal_notify.notify_waiters();
+        let handle = self
+            .journal_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+        self.sync_state.stop().await;
+    }
+
+    /// Linearizably flushes all pending transfer journal and sync-state updates.
+    pub async fn flush_journal(&self) -> crate::error::Result<()> {
+        let journal_result = self.persist_jobs().await;
+        let sync_result = self
+            .sync_state
+            .flush()
+            .await
+            .map_err(|error| crate::error::AppError::IoError(error.to_string()));
+        journal_result?;
+        sync_result
+    }
+
+    /// Marks the transfer journal dirty. Call while holding `self.jobs.write()`
+    /// so any subsequent flush that observes the returned generation is
+    /// guaranteed to capture this mutation.
+    fn mark_journal_dirty(&self) -> u64 {
+        self.journal_dirty_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Requests a debounced background flush of `transfers.json`.
+    fn schedule_persist(&self) {
+        self.journal_notify.notify_one();
+    }
+
+    fn spawn_journal_worker(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.journal_stopped.store(false, Ordering::Release);
+        let jobs = self.jobs.clone();
+        let journal = self.journal.clone();
+        let dirty_gen = self.journal_dirty_gen.clone();
+        let flushed_gen = self.journal_flushed_gen.clone();
+        let flush_lock = self.journal_flush_lock.clone();
+        let notify = self.journal_notify.clone();
+        let stopped = self.journal_stopped.clone();
+        let app_handle = self.app_handle.clone();
+        let task = runtime.spawn(async move {
+            loop {
+                // Register waiter BEFORE checking `stopped` / `dirty_gen` so a
+                // concurrent `notify_waiters()` during shutdown can never be lost.
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if dirty_gen.load(Ordering::Acquire) <= flushed_gen.load(Ordering::Acquire) {
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
+                    if stopped.load(Ordering::Acquire) {
+                        let target = dirty_gen.load(Ordering::Acquire);
+                        if target > flushed_gen.load(Ordering::Acquire) {
+                            let _ = flush_jobs_to(
+                                &jobs,
+                                &journal,
+                                &dirty_gen,
+                                &flushed_gen,
+                                &flush_lock,
+                                target,
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                let stop_notified = notify.notified();
+                tokio::pin!(stop_notified);
+                stop_notified.as_mut().enable();
+                if !stopped.load(Ordering::Acquire) {
+                    tokio::select! {
+                        _ = tokio::time::sleep(JOURNAL_DEBOUNCE_WINDOW) => {}
+                        _ = stop_notified => {}
+                    }
+                }
+                if stopped.load(Ordering::Acquire) {
+                    let target = dirty_gen.load(Ordering::Acquire);
+                    if target > flushed_gen.load(Ordering::Acquire) {
+                        let _ = flush_jobs_to(
+                            &jobs,
+                            &journal,
+                            &dirty_gen,
+                            &flushed_gen,
+                            &flush_lock,
+                            target,
+                        )
+                        .await;
+                    }
+                    break;
+                }
+                let target = dirty_gen.load(Ordering::Acquire);
+                if target <= flushed_gen.load(Ordering::Acquire) {
+                    continue;
+                }
+                if let Err(error) = flush_jobs_to(
+                    &jobs,
+                    &journal,
+                    &dirty_gen,
+                    &flushed_gen,
+                    &flush_lock,
+                    target,
+                )
+                .await
+                {
+                    log::error!("Transfer recovery journal could not be saved: {error}");
+                    if let Some(app) = app_handle.read().await.as_ref() {
+                        let _ = app.emit("transfer-journal-error", error.to_string());
+                    }
+                    let retry_notified = notify.notified();
+                    tokio::pin!(retry_notified);
+                    retry_notified.as_mut().enable();
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(JOURNAL_ERROR_RETRY_DELAY) => {}
+                        _ = retry_notified => {}
+                    }
+                }
+            }
+        });
+        let mut slot = self
+            .journal_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(old) = slot.replace(task) {
+            old.abort();
         }
     }
 
@@ -164,6 +360,15 @@ impl TransferManager {
 
     pub async fn configure_journal(&self, path: std::path::PathBuf) -> crate::error::Result<()> {
         *self.journal.lock().await = Some(path.clone());
+        if let Some(sync_path) = super::sync_state::path_beside(&path) {
+            let sync_store = self.sync_state.clone();
+            tokio::task::spawn_blocking(move || sync_store.configure(sync_path))
+                .await
+                .map_err(|error| crate::error::AppError::IoError(error.to_string()))?;
+            // Ensure the background worker runs on the Tokio runtime if
+            // `configure` ran on a blocking thread where `try_current` was absent.
+            self.sync_state.ensure_worker();
+        }
         if path.exists() {
             let content = std::fs::read(&path)?;
             let mut restored: Vec<TransferJob> = match serde_json::from_slice(&content) {
@@ -192,47 +397,31 @@ impl TransferManager {
                     job.finished_at = Some(chrono::Utc::now().timestamp_millis());
                 }
             }
-            *self.jobs.write().await = restored
+            let mut jobs = self.jobs.write().await;
+            *jobs = restored
                 .into_iter()
                 .map(|job| (job.id.clone(), job))
                 .collect();
+            self.mark_journal_dirty();
+        } else {
+            let _jobs = self.jobs.write().await;
+            self.mark_journal_dirty();
         }
+        self.spawn_journal_worker();
         self.persist_jobs().await
     }
 
     async fn persist_jobs(&self) -> crate::error::Result<()> {
-        // Serialize snapshots and writes together, so an older snapshot cannot win.
-        let journal = self.journal.lock().await;
-        let Some(path) = journal.as_ref() else {
-            return Ok(());
-        };
-        let mut jobs = self.jobs.write().await;
-        let mut finished: Vec<_> = jobs
-            .values()
-            // supaS3: a record still holding kept parts or a kept file stays.
-            .filter(|job| job.resume.is_none())
-            .filter(|job| {
-                matches!(
-                    job.status,
-                    TransferStatus::Completed
-                        | TransferStatus::Failed(_)
-                        | TransferStatus::Cancelled
-                )
-            })
-            .map(|job| (job.finished_at.unwrap_or(job.created_at), job.id.clone()))
-            .collect();
-        finished.sort_unstable();
-        let excess = finished.len().saturating_sub(1000);
-        for (_, id) in finished.into_iter().take(excess) {
-            jobs.remove(&id);
-        }
-        let bytes = serde_json::to_vec(&jobs.values().collect::<Vec<_>>())?;
-        drop(jobs);
-        let path = path.clone();
-        tokio::task::spawn_blocking(move || crate::credentials::write_private_file(&path, &bytes))
-            .await
-            .map_err(|error| crate::error::AppError::IoError(error.to_string()))??;
-        Ok(())
+        let target = self.journal_dirty_gen.load(Ordering::Acquire);
+        flush_jobs_to(
+            &self.jobs,
+            &self.journal,
+            &self.journal_dirty_gen,
+            &self.journal_flushed_gen,
+            &self.journal_flush_lock,
+            target,
+        )
+        .await
     }
 
     async fn persist_or_log(&self) {
@@ -303,6 +492,7 @@ impl TransferManager {
             for job in &added {
                 jobs.insert(job.id.clone(), job.clone());
             }
+            self.mark_journal_dirty();
         }
         if let Err(error) = self.persist_jobs().await {
             let mut jobs = self.jobs.write().await;
@@ -333,6 +523,39 @@ impl TransferManager {
         let clamped = max.clamp(1, 20);
         self.max_concurrency.store(clamped, Ordering::Release);
         self.slot_notify.notify_waiters();
+        self.part_slot_notify.notify_waiters();
+    }
+
+    fn max_part_concurrency(&self) -> usize {
+        self.max_concurrency
+            .load(Ordering::Acquire)
+            .saturating_mul(2)
+            .max(8)
+    }
+
+    async fn acquire_part_slot(&self) -> ActiveSlotGuard {
+        loop {
+            let notified = self.part_slot_notify.notified();
+            let max = self.max_part_concurrency();
+            let mut current = self.part_active_count.load(Ordering::Acquire);
+            while current < max {
+                match self.part_active_count.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        return ActiveSlotGuard {
+                            active_count: self.part_active_count.clone(),
+                            slot_notify: self.part_slot_notify.clone(),
+                        };
+                    }
+                    Err(actual) => current = actual,
+                }
+            }
+            notified.await;
+        }
     }
 
     pub fn set_bandwidth_limit(&self, rate: u64) -> crate::error::Result<()> {
@@ -388,6 +611,7 @@ impl TransferManager {
                     job.status = TransferStatus::Cancelled;
                     job.progress.lock().unwrap().cancelled = true;
                     job.bytes_per_second = 0.0;
+                    self.mark_journal_dirty();
                     let job_clone = job.clone();
                     let needs_graceful_cleanup = Self::is_multipart_upload_job(job);
 
@@ -449,8 +673,13 @@ impl TransferManager {
             job.progress.lock().unwrap().cancelled = true;
             true
         });
+        if removed {
+            self.mark_journal_dirty();
+        }
         drop(jobs);
-        self.persist_or_log().await;
+        if removed {
+            self.persist_or_log().await;
+        }
         removed
     }
 
@@ -465,8 +694,13 @@ impl TransferManager {
             ) || job.resume.is_some()
         });
         let removed = initial_count - jobs.len();
+        if removed > 0 {
+            self.mark_journal_dirty();
+        }
         drop(jobs);
-        self.persist_or_log().await;
+        if removed > 0 {
+            self.persist_or_log().await;
+        }
         removed
     }
 
@@ -625,10 +859,14 @@ impl TransferManager {
             let _dispatcher_guard = DispatcherGuard(manager.dispatcher_active.clone());
 
             loop {
+                if manager.dispatcher_shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 // Check before waiting for a concurrency slot so idle queues release immediately.
                 if manager.queue.lock().await.is_empty() {
                     manager.dispatcher_active.store(false, Ordering::Release);
-                    if manager.queue.lock().await.is_empty()
+                    if manager.dispatcher_shutdown.load(Ordering::Acquire)
+                        || manager.queue.lock().await.is_empty()
                         || manager
                             .dispatcher_active
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -642,6 +880,10 @@ impl TransferManager {
                 // 1. Wait for a slot in the concurrency limit before popping,
                 //    so queued jobs are never held outside the queue while paused/resumed.
                 let slot_guard = manager.acquire_slot().await;
+                if manager.dispatcher_shutdown.load(Ordering::Acquire) {
+                    drop(slot_guard);
+                    break;
+                }
 
                 // 2. Pop the next queued job after capacity is reserved.
                 let Some(next_id) = manager.queue.lock().await.pop_front() else {
@@ -657,6 +899,7 @@ impl TransferManager {
                         Some(job) if job.status == TransferStatus::Pending => {
                             job.status = TransferStatus::InProgress;
                             job.bytes_per_second = 0.0;
+                            manager.mark_journal_dirty();
                             Some(job.clone())
                         }
                         _ => None,
@@ -686,7 +929,7 @@ impl TransferManager {
                     };
                     let _ = ready_rx.await;
 
-                    manager_inner.persist_or_log().await;
+                    manager_inner.schedule_persist();
                     manager_inner.emit_update(&job).await;
 
                     let still_active = manager_inner
@@ -718,11 +961,19 @@ impl TransferManager {
                                     tokio::select! {
                                         result = &mut execution => break result,
                                         _ = timer.tick() => {
-                                            let (position, attempt) = {
+                                            let (position, sample_bytes, sample_attempt) = {
                                                 let progress = job.progress.lock().unwrap();
-                                                (progress.position, progress.attempt)
+                                                if progress.concurrent_mode {
+                                                    (progress.position, progress.wire_bytes, 0)
+                                                } else {
+                                                    (progress.position, progress.position, progress.attempt)
+                                                }
                                             };
-                                            let rate = speed.sample(std::time::Instant::now(), position, attempt);
+                                            let rate = speed.sample(
+                                                std::time::Instant::now(),
+                                                sample_bytes,
+                                                sample_attempt,
+                                            );
                                             let snapshot = {
                                                 let mut jobs = manager_inner.jobs.write().await;
                                                 jobs.get_mut(&job.id).and_then(|current| {
@@ -823,16 +1074,19 @@ impl TransferManager {
             job.bytes_per_second = 0.0;
             // If final status, set finished_at
             match status {
-                TransferStatus::Completed
-                | TransferStatus::Failed(_)
-                | TransferStatus::Cancelled => {
+                TransferStatus::Completed => {
+                    job.resume = None;
+                    job.finished_at = Some(chrono::Utc::now().timestamp_millis());
+                }
+                TransferStatus::Failed(_) | TransferStatus::Cancelled => {
                     job.finished_at = Some(chrono::Utc::now().timestamp_millis());
                 }
                 _ => {}
             }
+            self.mark_journal_dirty();
             job.clone()
         };
-        self.persist_or_log().await;
+        self.schedule_persist();
         self.emit_update(&updated).await;
     }
 
@@ -879,6 +1133,7 @@ impl TransferManager {
             let mut jobs = self.jobs.write().await;
             jobs.get_mut(id).and_then(|job| {
                 job.result_etag = Some(etag.to_string());
+                self.mark_journal_dirty();
                 job.sync_source.as_ref().map(|source| {
                     super::sync_state::record_key(&source.profile_identity, &job.bucket, &job.key)
                 })
@@ -886,23 +1141,31 @@ impl TransferManager {
         };
         // A sync upload remembers what it wrote, so the next comparison can
         // tell the object is still this file.
-        let journal = self.journal.lock().await.clone();
-        if let (Some(key), Some(path)) = (
-            synced,
-            journal.as_deref().and_then(super::sync_state::path_beside),
-        ) {
-            let etag = etag.to_string();
-            let saved =
-                tokio::task::spawn_blocking(move || super::sync_state::record(&path, key, &etag))
-                    .await;
-            if !matches!(saved, Ok(Ok(()))) {
-                log::warn!("Could not record a sync upload; it will be compared as unknown.");
+        if let Some(key) = synced {
+            if !self.sync_state.is_configured() {
+                let sync_path = self
+                    .journal
+                    .lock()
+                    .await
+                    .as_deref()
+                    .and_then(super::sync_state::path_beside);
+                if let Some(path) = sync_path {
+                    let store = self.sync_state.clone();
+                    let _ = tokio::task::spawn_blocking(move || store.configure(path)).await;
+                    self.sync_state.ensure_worker();
+                }
+            }
+            if self.sync_state.is_configured() {
+                self.sync_state.record(key, etag);
             }
         }
     }
 
     /// Every ETag recorded for sync uploads, by `sync_state::record_key`.
     pub async fn sync_records(&self) -> std::collections::HashMap<String, String> {
+        if self.sync_state.is_configured() {
+            return self.sync_state.snapshot(None);
+        }
         let journal = self.journal.lock().await.clone();
         match journal.as_deref().and_then(super::sync_state::path_beside) {
             Some(path) => tokio::task::spawn_blocking(move || super::sync_state::load(&path))
@@ -913,17 +1176,22 @@ impl TransferManager {
     }
 
     async fn update_job_progress(&self, id: &str, processed: u64) {
-        {
+        let updated = {
             let mut jobs = self.jobs.write().await;
-            if let Some(job) = jobs.get_mut(id) {
+            jobs.get_mut(id).and_then(|job| {
                 if job.status != TransferStatus::InProgress {
-                    return;
+                    return None;
                 }
                 job.processed_bytes = processed;
-                job.progress.lock().unwrap().position = processed;
-            }
-        }
-        if let Some(job) = self.get_job(id).await {
+                let mut progress = job.progress.lock().unwrap();
+                if !progress.concurrent_mode {
+                    progress.position = processed;
+                }
+                drop(progress);
+                Some(job.clone())
+            })
+        };
+        if let Some(job) = updated {
             self.emit_update(&job).await;
         }
     }
@@ -1109,6 +1377,19 @@ impl TransferManager {
             return Ok(());
         }
 
+        if file_size >= MULTIPART_UPLOAD_THRESHOLD && job.restore_guard.is_none() {
+            // Early advisory HEAD avoids uploading gigabytes only to hit a
+            // destination conflict at CompleteMultipartUpload; the final
+            // CompleteMultipartUpload still enforces conditional headers.
+            crate::s3::guard::preflight_before_large_write(
+                client,
+                &job.bucket,
+                &job.key,
+                expected_etag,
+            )
+            .await?;
+        }
+
         self.multipart_upload_file(client, job, content_type, file_size, attributes)
             .await
     }
@@ -1121,6 +1402,23 @@ impl TransferManager {
         file_size: u64,
         attributes: Option<&super::sync::Attributes>,
     ) -> crate::error::Result<()> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PartErrorKind {
+            Definitive,
+            TransientOrStopped,
+        }
+        enum PartOutcome {
+            Done(super::resume::DonePart),
+            Failed {
+                part_number: i32,
+                kind: PartErrorKind,
+                error: crate::error::AppError,
+            },
+        }
+        fn is_definitive_status(status: Option<u16>) -> bool {
+            status.is_some_and(|code| code < 500 && code != 408 && code != 429)
+        }
+
         self.ensure_multipart_job_active(&job.id).await?;
         let plan = plan_multipart_upload(file_size)?;
         // supaS3: go on with the parts an earlier attempt kept, while the
@@ -1191,7 +1489,7 @@ impl TransferManager {
                 )));
                     }
                 };
-                created
+                let upload_id = created
                     .upload_id()
                     .ok_or_else(|| {
                         crate::error::AppError::S3Error(format!(
@@ -1199,124 +1497,254 @@ impl TransferManager {
                             job.bucket, job.key
                         ))
                     })?
-                    .to_string()
+                    .to_string();
+                // Persist the newly created upload ID right away for resumable
+                // jobs so a crash before part 1 completes can still clean it up.
+                if let Some(file_identity) = started_as {
+                    self.checkpoint_upload(
+                        &job.id,
+                        super::resume::UploadResume {
+                            upload_id: upload_id.clone(),
+                            part_size: plan.part_size,
+                            file: file_identity,
+                            parts: Vec::new(),
+                        },
+                        true,
+                    )
+                    .await;
+                }
+                upload_id
             }
         };
         let mut guard = MultipartUploadGuard::new(client.clone(), &job.bucket, &job.key, upload_id);
         let kept_parts = resumed.map(|kept| kept.parts).unwrap_or_default();
-        let mut sent = kept_parts.clone();
-        let mut in_part = false;
+        let mut completed_map: std::collections::BTreeMap<i32, super::resume::DonePart> =
+            kept_parts
+                .iter()
+                .map(|part| (part.number, part.clone()))
+                .collect();
+        let kept_numbers: std::collections::HashSet<i32> =
+            kept_parts.iter().map(|part| part.number).collect();
+        let mut had_definitive_error = false;
+        let mut had_transient_error = false;
 
         let upload_result: crate::error::Result<()> = async {
             self.ensure_multipart_job_active(&job.id).await?;
-            let mut completed_parts = Vec::with_capacity(plan.parts.len());
-            let mut uploaded_bytes = 0_u64;
-            for part in &kept_parts {
-                completed_parts.push(
-                    CompletedPart::builder()
-                        .part_number(part.number)
-                        .e_tag(&part.etag)
-                        .build(),
-                );
-                uploaded_bytes += part.length;
+            let offset = job.remote_source.as_ref().map_or(0, |s| s.size);
+            let mut uploaded_bytes: u64 = completed_map.values().map(|part| part.length).sum();
+            {
+                let mut progress = job.progress.lock().unwrap();
+                progress.reset_concurrent(offset, uploaded_bytes);
             }
-            // Kept parts belong to plain uploads, which start at 0.
             if uploaded_bytes > 0 {
-                job.progress.lock().unwrap().position = uploaded_bytes;
-                self.update_job_progress(&job.id, uploaded_bytes).await;
+                self.update_job_progress(&job.id, offset + uploaded_bytes)
+                    .await;
             }
 
-            for part in &plan.parts {
-                if kept_parts.iter().any(|kept| kept.number == part.number) {
-                    continue;
-                }
-                self.ensure_multipart_job_active(&job.id).await?;
-                in_part = true;
-                let body = ByteStream::read_from()
-                    .path(&job.local_path)
-                    .offset(part.offset)
-                    .length(Length::Exact(part.length))
-                    .buffer_size(if job.bandwidth_limit.unwrap_or(0) == 0 { 1024 * 1024 } else { 16 * 1024 })
-                    .build()
-                    .await
-                    .map_err(|error| {
-                        crate::error::AppError::IoError(format!(
-                            "Could not read part {} from '{}': {error}",
-                            part.number, job.local_path
-                        ))
-                    })?;
+            let mut remaining: VecDeque<crate::s3::MultipartPart> = plan
+                .parts
+                .iter()
+                .copied()
+                .filter(|part| !kept_numbers.contains(&part.number))
+                .collect();
+            let rate = job.bandwidth_limit.unwrap_or(0);
+            let limiter = (rate > 0).then(|| Arc::new(super::speed::SharedRateLimiter::new(rate)));
+            let total_parts = plan.parts.len();
+            let mut in_flight: tokio::task::JoinSet<PartOutcome> = tokio::task::JoinSet::new();
+            let mut stop_spawning = false;
+            let mut first_error: Option<crate::error::AppError> = None;
 
-                let offset = job.remote_source.as_ref().map_or(0, |s| s.size);
-                let body = super::speed::track_limited(body, job.progress.clone(), offset + part.offset, job.bandwidth_limit.unwrap_or(0));
-                let part_timeout = upload_timeout_for(part.length, job.bandwidth_limit.unwrap_or(0));
-                let part_send = client
-                    .upload_part()
-                    .bucket(&job.bucket)
-                    .key(&job.key)
-                    .upload_id(guard.upload_id())
-                    .part_number(part.number)
-                    .content_length(part.length as i64)
-                    .body(body)
-                    .send();
-                let output = match tokio::time::timeout(part_timeout, part_send).await {
-                    Ok(Ok(output)) => output,
-                    Ok(Err(error)) => {
-                        // supaS3: refused outright (not a busy service): the
-                        // parts are not worth keeping.
-                        if error
-                            .raw_response()
-                            .map(|raw| raw.status().as_u16())
-                            .is_some_and(|status| status < 500 && status != 408 && status != 429)
+            while (!stop_spawning && !remaining.is_empty()) || !in_flight.is_empty() {
+                while !stop_spawning
+                    && in_flight.len() < MULTIPART_PART_CONCURRENCY
+                    && !remaining.is_empty()
+                {
+                    if let Err(err) = self.ensure_multipart_job_active(&job.id).await {
+                        stop_spawning = true;
+                        first_error.get_or_insert(err);
+                        break;
+                    }
+                    let slot = self.acquire_part_slot().await;
+                    if let Err(err) = self.ensure_multipart_job_active(&job.id).await {
+                        drop(slot);
+                        stop_spawning = true;
+                        first_error.get_or_insert(err);
+                        break;
+                    }
+                    let part = remaining.pop_front().unwrap();
+                    let client = client.clone();
+                    let bucket = job.bucket.clone();
+                    let key = job.key.clone();
+                    let local_path = job.local_path.clone();
+                    let upload_id = guard.upload_id().to_string();
+                    let progress = job.progress.clone();
+                    let limiter = limiter.clone();
+                    let part_timeout = upload_timeout_for(part.length, rate);
+                    let buffer_size = if rate == 0 { 1024 * 1024 } else { 16 * 1024 };
+
+                    in_flight.spawn(async move {
+                        let _slot = slot;
+                        let body = match ByteStream::read_from()
+                            .path(&local_path)
+                            .offset(part.offset)
+                            .length(Length::Exact(part.length))
+                            .buffer_size(buffer_size)
+                            .build()
+                            .await
                         {
-                            in_part = false;
+                            Ok(body) => body,
+                            Err(error) => {
+                                return PartOutcome::Failed {
+                                    part_number: part.number,
+                                    kind: PartErrorKind::Definitive,
+                                    error: crate::error::AppError::IoError(format!(
+                                        "Could not read part {} from '{}': {error}",
+                                        part.number, local_path
+                                    )),
+                                };
+                            }
+                        };
+                        let body = super::speed::track_part_limited(
+                            body,
+                            progress.clone(),
+                            part.number,
+                            limiter,
+                        );
+                        let part_send = client
+                            .upload_part()
+                            .bucket(&bucket)
+                            .key(&key)
+                            .upload_id(&upload_id)
+                            .part_number(part.number)
+                            .content_length(part.length as i64)
+                            .body(body)
+                            .send();
+                        match tokio::time::timeout(part_timeout, part_send).await {
+                            Ok(Ok(output)) => match output.e_tag() {
+                                Some(e_tag) => PartOutcome::Done(super::resume::DonePart {
+                                    number: part.number,
+                                    etag: e_tag.to_string(),
+                                    length: part.length,
+                                }),
+                                None => PartOutcome::Failed {
+                                    part_number: part.number,
+                                    kind: PartErrorKind::Definitive,
+                                    error: crate::error::AppError::S3Error(format!(
+                                        "S3 did not return an ETag for multipart part {} of s3://{}/{}",
+                                        part.number, bucket, key
+                                    )),
+                                },
+                            },
+                            Ok(Err(error)) => {
+                                let status = error.raw_response().map(|raw| raw.status().as_u16());
+                                let cancelled = progress.lock().unwrap().cancelled;
+                                let kind = if !cancelled && is_definitive_status(status) {
+                                    PartErrorKind::Definitive
+                                } else {
+                                    PartErrorKind::TransientOrStopped
+                                };
+                                PartOutcome::Failed {
+                                    part_number: part.number,
+                                    kind,
+                                    error: crate::error::AppError::S3Error(format!(
+                                        "Multipart upload failed at part {} of {} for s3://{}/{}: {}",
+                                        part.number,
+                                        total_parts,
+                                        bucket,
+                                        key,
+                                        DisplayErrorContext(&error)
+                                    )),
+                                }
+                            }
+                            Err(_) => PartOutcome::Failed {
+                                part_number: part.number,
+                                kind: PartErrorKind::TransientOrStopped,
+                                error: crate::error::AppError::S3Error(format!(
+                                    "Multipart upload timed out after {}s at part {} of {} for s3://{}/{} with no \
+                                     response from S3 (check the endpoint, region, network/proxy, and TLS configuration)",
+                                    part_timeout.as_secs(),
+                                    part.number,
+                                    total_parts,
+                                    bucket,
+                                    key
+                                )),
+                            },
                         }
-                        return Err(crate::error::AppError::S3Error(format!(
-                            "Multipart upload failed at part {} of {} for s3://{}/{}: {}",
-                            part.number,
-                            plan.parts.len(),
-                            job.bucket,
-                            job.key,
-                            DisplayErrorContext(&error)
-                        )));
-                    }
-                    Err(_) => {
-                        return Err(crate::error::AppError::S3Error(format!(
-                            "Multipart upload timed out after {}s at part {} of {} for s3://{}/{} with no \
-                             response from S3 (check the endpoint, region, network/proxy, and TLS configuration)",
-                            part_timeout.as_secs(),
-                            part.number,
-                            plan.parts.len(),
-                            job.bucket,
-                            job.key
-                        )));
-                    }
-                };
-                self.ensure_multipart_job_active(&job.id).await?;
-                let e_tag = output.e_tag().ok_or_else(|| {
-                    crate::error::AppError::S3Error(format!(
-                        "S3 did not return an ETag for multipart part {} of s3://{}/{}",
-                        part.number, job.bucket, job.key
-                    ))
-                })?;
+                    });
+                }
 
-                completed_parts.push(
-                    CompletedPart::builder()
-                        .part_number(part.number)
-                        .e_tag(e_tag)
-                        .build(),
-                );
-                sent.push(super::resume::DonePart {
-                    number: part.number,
-                    etag: e_tag.to_string(),
-                    length: part.length,
-                });
-                in_part = false;
-                uploaded_bytes += part.length;
-                self.update_job_progress(&job.id, offset + uploaded_bytes).await;
+                let Some(joined) = in_flight.join_next().await else {
+                    break;
+                };
+                match joined {
+                    Ok(PartOutcome::Done(done)) => {
+                        {
+                            let mut progress = job.progress.lock().unwrap();
+                            progress.confirm_part(done.number, done.length);
+                        }
+                        uploaded_bytes = uploaded_bytes.saturating_add(done.length);
+                        completed_map.insert(done.number, done);
+                        if !stop_spawning {
+                            if let Some(file_identity) = started_as {
+                                self.checkpoint_upload(
+                                    &job.id,
+                                    super::resume::UploadResume {
+                                        upload_id: guard.upload_id().to_string(),
+                                        part_size: plan.part_size,
+                                        file: file_identity,
+                                        parts: completed_map.values().cloned().collect(),
+                                    },
+                                    false,
+                                )
+                                .await;
+                            }
+                            let current_pos = job.progress.lock().unwrap().position;
+                            self.update_job_progress(&job.id, current_pos).await;
+                        }
+                    }
+                    Ok(PartOutcome::Failed {
+                        part_number,
+                        kind,
+                        error,
+                    }) => {
+                        job.progress.lock().unwrap().clear_part(part_number);
+                        match kind {
+                            PartErrorKind::Definitive => had_definitive_error = true,
+                            PartErrorKind::TransientOrStopped => had_transient_error = true,
+                        }
+                        if !stop_spawning {
+                            stop_spawning = true;
+                            job.progress.lock().unwrap().cancelled = true;
+                        }
+                        first_error.get_or_insert(error);
+                    }
+                    Err(join_error) => {
+                        had_transient_error = true;
+                        if !stop_spawning {
+                            stop_spawning = true;
+                            job.progress.lock().unwrap().cancelled = true;
+                        }
+                        first_error.get_or_insert(crate::error::AppError::S3Error(format!(
+                            "Multipart part task failed unexpectedly: {join_error}"
+                        )));
+                    }
+                }
+            }
+
+            if let Some(error) = first_error {
+                return Err(error);
             }
 
             self.ensure_multipart_job_active(&job.id).await?;
-            completed_parts.sort_by_key(|part| part.part_number());
+            let completed_parts: Vec<CompletedPart> = completed_map
+                .values()
+                .map(|part| {
+                    CompletedPart::builder()
+                        .part_number(part.number)
+                        .e_tag(&part.etag)
+                        .build()
+                })
+                .collect();
             let completed_upload = CompletedMultipartUpload::builder()
                 .set_parts(Some(completed_parts))
                 .build();
@@ -1342,8 +1770,22 @@ impl TransferManager {
                 .multipart_upload(completed_upload)
                 .send();
             match tokio::time::timeout(METADATA_REQUEST_TIMEOUT, complete_send).await {
-                Ok(Ok(output)) => self.record_result_etag(&job.id, output.e_tag()).await,
+                Ok(Ok(output)) => {
+                    self.record_result_etag(&job.id, output.e_tag()).await;
+                    let mut jobs = self.jobs.write().await;
+                    if let Some(current) = jobs.get_mut(&job.id) {
+                        if current.resume.take().is_some() {
+                            self.mark_journal_dirty();
+                        }
+                    }
+                }
                 Ok(Err(error)) => {
+                    let status = error.raw_response().map(|raw| raw.status().as_u16());
+                    if is_definitive_status(status) {
+                        had_definitive_error = true;
+                    } else {
+                        had_transient_error = true;
+                    }
                     return Err(crate::error::AppError::S3Error(format!(
                         "Could not complete multipart upload for s3://{}/{}: {}",
                         job.bucket,
@@ -1352,6 +1794,7 @@ impl TransferManager {
                     )));
                 }
                 Err(_) => {
+                    had_transient_error = true;
                     return Err(crate::error::AppError::S3Error(format!(
                         "Completing multipart upload timed out after {}s for s3://{}/{} with no response from S3 \
                          (check the endpoint, region, network/proxy, and TLS configuration)",
@@ -1367,8 +1810,9 @@ impl TransferManager {
         .await;
 
         if let Err(error) = upload_result {
-            // supaS3: paused, or cut off while sending a part: keep the parts
-            // for the next attempt instead of aborting them.
+            // supaS3: paused, or cut off while sending parts (without any
+            // definitive refusal): keep all confirmed parts for the next try.
+            let sent: Vec<super::resume::DonePart> = completed_map.into_values().collect();
             let kept = super::resume::UploadResume {
                 upload_id: guard.upload_id().to_string(),
                 part_size: plan.part_size,
@@ -1381,10 +1825,15 @@ impl TransferManager {
                 }),
                 parts: sent,
             };
-            if self.keep_upload(job, started_as, in_part, kept).await {
+            if !had_definitive_error
+                && self
+                    .keep_upload(job, started_as, had_transient_error, kept)
+                    .await
+            {
                 guard.disarm();
                 return Err(error);
             }
+            self.clear_resume(&job.id).await;
             if let Err(abort_error) = guard.abort().await {
                 log::error!("{}", abort_error);
             }
@@ -1410,19 +1859,18 @@ impl TransferManager {
                 ));
             }
             let client = {
-                let mut s3 = s3_manager.write().await;
+                let s3 = s3_manager.read().await;
                 match &job.bucket_region {
                     Some(region) => s3.get_client_for_region(destination, region).await?.clone(),
                     None => s3.get_client(destination).await?.clone(),
                 }
             };
             // Refuse a destination conflict before downloading the source.
-            crate::s3::guard::before_write(
+            crate::s3::guard::preflight_before_large_write(
                 &client,
                 &job.bucket,
                 &job.key,
                 job.destination_etag(),
-                crate::s3::guard::Operation::Put,
             )
             .await?;
             let temporary = super::url_import::stage(source, job, self).await?;
@@ -1443,7 +1891,7 @@ impl TransferManager {
             )
             .await?;
             s3_manager
-                .write()
+                .read()
                 .await
                 .remove_bucket_cache(&destination.id, &job.bucket);
             return Ok(());
@@ -1458,7 +1906,7 @@ impl TransferManager {
             .await?;
         source.validate_profiles(&source_profile, destination)?;
         let (source_client, destination_client) = {
-            let mut s3 = s3_manager.write().await;
+            let s3 = s3_manager.read().await;
             let source_client = s3
                 .get_client_for_region(&source_profile, &source.region)
                 .await?
@@ -1472,7 +1920,7 @@ impl TransferManager {
         self.execute_remote_copy(&source_client, &destination_client, job)
             .await?;
         s3_manager
-            .write()
+            .read()
             .await
             .remove_bucket_cache(&destination.id, &job.bucket);
         Ok(())
@@ -1489,18 +1937,39 @@ impl TransferManager {
             .as_ref()
             .ok_or_else(|| crate::error::AppError::ConfigError("Missing remote source.".into()))?;
         if let Some(guard) = &job.restore_guard {
+            let same_bucket = source.profile_identity == source.destination_identity
+                && source.bucket == job.bucket
+                && source.region == job.bucket_region.as_deref().unwrap_or(&source.region)
+                && source.version_id.is_some();
+            if same_bucket {
+                match self
+                    .try_server_side_restore(destination_client, source, guard, job)
+                    .await?
+                {
+                    ServerRestoreOutcome::Completed => return Ok(()),
+                    ServerRestoreOutcome::Unsupported(reason) => {
+                        log::warn!(
+                            "Server-side version restore unsupported for s3://{}/{} ({reason}); falling back to staged copy",
+                            job.bucket,
+                            job.key
+                        );
+                        self.update_job_total_size(&job.id, source.size.saturating_mul(2))
+                            .await;
+                    }
+                }
+            }
             crate::s3::versions::validate_restore(destination_client, &job.bucket, &job.key, guard)
                 .await?;
+        } else {
+            // Refuse a destination conflict before downloading the source.
+            crate::s3::guard::preflight_before_large_write(
+                destination_client,
+                &job.bucket,
+                &job.key,
+                job.destination_etag(),
+            )
+            .await?;
         }
-        // Refuse a destination conflict before downloading the source.
-        crate::s3::guard::before_write(
-            destination_client,
-            &job.bucket,
-            &job.key,
-            job.destination_etag(),
-            crate::s3::guard::Operation::Put,
-        )
-        .await?;
         let (temporary, mut attributes) =
             super::remote::stage(source_client, source, job, self).await?;
         self.ensure_multipart_job_active(&job.id).await?;
@@ -1533,6 +2002,368 @@ impl TransferManager {
         )
         .await?;
         Ok(())
+    }
+
+    /// Restores an older version within the same bucket using server-side
+    /// `CopyObject` (≤ 5 GiB) or `UploadPartCopy` (> 5 GiB), preserving the
+    /// exact attribute contract of the staged restore path (current object's
+    /// ACL/tags/storage-class/SSE when not deleted, overlaid with the selected
+    /// historical version's content metadata).
+    ///
+    /// Only returns `Unsupported` on an explicit `NotImplemented` /
+    /// `XNotImplemented` response (never on 403/404/409/412, timeouts, or
+    /// disconnects). Note: as with staged restore, S3 offers no atomic
+    /// `If-Current-Version-Id` precondition for DeleteMarkers or identical-ETag
+    /// versions, so `validate_restore` guards version state before writing and
+    /// `If-Match` protects non-deleted ETag changes atomically where supported.
+    async fn try_server_side_restore(
+        &self,
+        client: &Client,
+        source: &super::remote::RemoteSource,
+        guard: &crate::s3::versions::RestoreGuard,
+        job: &TransferJob,
+    ) -> crate::error::Result<ServerRestoreOutcome> {
+        const SINGLE_COPY_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+        fn is_explicit_unsupported<
+            E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + 'static,
+        >(
+            error: &aws_sdk_s3::error::SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+        ) -> Option<String> {
+            if super::sync::rejects_acl_grants(error) {
+                return None;
+            }
+            let status = error.raw_response().map(|r| r.status().as_u16());
+            let code = error.as_service_error().and_then(|s| s.code());
+            if matches!(status, Some(403 | 404 | 409 | 412))
+                || matches!(
+                    code,
+                    Some("AccessDenied" | "PreconditionFailed" | "NoSuchVersion" | "NoSuchKey")
+                )
+            {
+                return None;
+            }
+            if status == Some(501) || matches!(code, Some("NotImplemented" | "XNotImplemented")) {
+                return Some(DisplayErrorContext(error).to_string());
+            }
+            None
+        }
+
+        let Some(version_id) = source.version_id.as_deref() else {
+            return Ok(ServerRestoreOutcome::Unsupported(
+                "missing version ID".into(),
+            ));
+        };
+        crate::s3::versions::validate_restore(client, &job.bucket, &job.key, guard).await?;
+        self.ensure_multipart_job_active(&job.id).await?;
+
+        // Read and pin the historical version's portable content metadata.
+        let source_head = tokio::time::timeout(
+            METADATA_REQUEST_TIMEOUT,
+            client
+                .head_object()
+                .bucket(&source.bucket)
+                .key(&source.key)
+                .version_id(version_id)
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            crate::error::AppError::S3Error("Reading the selected version timed out.".into())
+        })?
+        .map_err(|error| {
+            crate::error::AppError::S3Error(format!(
+                "Cannot read selected version: {}",
+                DisplayErrorContext(&error)
+            ))
+        })?;
+        if !source_head
+            .e_tag()
+            .is_some_and(|etag| crate::s3::same_etag(etag, &source.etag))
+            || source_head.content_length() != Some(source.size as i64)
+            || source_head.version_id() != Some(version_id)
+        {
+            return Err(crate::error::AppError::S3Error(
+                "Selected version changed since restore was queued. Refresh history and retry."
+                    .into(),
+            ));
+        }
+
+        let clean_meta = super::sync_state::without_hash(crate::s3::guard::without_e2_metadata(
+            source_head.metadata.clone(),
+        ));
+        let portable_head = aws_sdk_s3::operation::head_object::HeadObjectOutput::builder()
+            .set_content_type(source_head.content_type.clone())
+            .set_cache_control(source_head.cache_control.clone())
+            .set_content_disposition(source_head.content_disposition.clone())
+            .set_content_encoding(source_head.content_encoding.clone())
+            .set_content_language(source_head.content_language.clone())
+            .set_metadata(clean_meta)
+            .build();
+
+        let attributes = if !guard.deleted {
+            if let Some(etag) = &guard.current_etag {
+                let mut current =
+                    super::sync::attributes(client, &job.bucket, &job.key, etag).await?;
+                if current.head.version_id() != Some(guard.current_version.as_str()) {
+                    return Err(crate::error::AppError::S3Error(
+                        "Current version changed. Refresh history and confirm again.".into(),
+                    ));
+                }
+                current.head.content_type = portable_head.content_type;
+                current.head.cache_control = portable_head.cache_control;
+                current.head.content_disposition = portable_head.content_disposition;
+                current.head.content_encoding = portable_head.content_encoding;
+                current.head.content_language = portable_head.content_language;
+                current.head.metadata = portable_head.metadata;
+                current
+            } else {
+                super::sync::Attributes {
+                    head: portable_head,
+                    acl: None,
+                    tags: None,
+                }
+            }
+        } else {
+            super::sync::Attributes {
+                head: portable_head,
+                acl: None,
+                tags: None,
+            }
+        };
+
+        let copy_source = format!(
+            "{}/{}?versionId={}",
+            source.bucket,
+            urlencoding::encode(&source.key),
+            urlencoding::encode(version_id)
+        );
+        self.update_job_total_size(&job.id, source.size).await;
+
+        if source.size <= SINGLE_COPY_LIMIT {
+            crate::s3::guard::before_write(
+                client,
+                &job.bucket,
+                &job.key,
+                job.destination_etag(),
+                crate::s3::guard::Operation::Copy,
+            )
+            .await?;
+            let build = |include_acl: bool| {
+                let request = client
+                    .copy_object()
+                    .bucket(&job.bucket)
+                    .key(&job.key)
+                    .copy_source(&copy_source)
+                    .copy_source_if_match(&source.etag)
+                    .set_if_none_match(job.destination_etag().is_none().then(|| "*".into()))
+                    .set_if_match(job.destination_etag().map(str::to_owned));
+                let request = super::sync::apply_copy(request, &attributes);
+                if include_acl {
+                    request
+                } else {
+                    request
+                        .set_grant_full_control(None)
+                        .set_grant_read(None)
+                        .set_grant_read_acp(None)
+                        .set_grant_write_acp(None)
+                }
+            };
+            let send = async {
+                let result = build(true).send().await;
+                if result
+                    .as_ref()
+                    .err()
+                    .is_some_and(super::sync::rejects_acl_grants)
+                    && attributes.acl.is_some()
+                {
+                    build(false).send().await
+                } else {
+                    result
+                }
+            };
+            match tokio::time::timeout(transfer_timeout_for(source.size), send).await {
+                Ok(Ok(output)) => {
+                    self.record_result_etag(
+                        &job.id,
+                        output.copy_object_result().and_then(|r| r.e_tag()),
+                    )
+                    .await;
+                    self.update_job_progress(&job.id, source.size).await;
+                    return Ok(ServerRestoreOutcome::Completed);
+                }
+                Ok(Err(error)) => {
+                    if let Some(reason) = is_explicit_unsupported(&error) {
+                        return Ok(ServerRestoreOutcome::Unsupported(reason));
+                    }
+                    return Err(crate::error::AppError::S3Error(format!(
+                        "Could not restore version on server for s3://{}/{}: {}",
+                        job.bucket,
+                        job.key,
+                        DisplayErrorContext(&error)
+                    )));
+                }
+                Err(_) => {
+                    return Err(crate::error::AppError::S3Error(format!(
+                        "Server-side version restore timed out for s3://{}/{}",
+                        job.bucket, job.key
+                    )));
+                }
+            }
+        }
+
+        // > 5 GiB: server-side multipart copy (`UploadPartCopy`).
+        let plan = plan_multipart_upload(source.size)?;
+        let create_build = |include_acl: bool| {
+            let req = super::sync::apply_multipart(
+                client
+                    .create_multipart_upload()
+                    .bucket(&job.bucket)
+                    .key(&job.key),
+                &attributes,
+            );
+            if include_acl {
+                req
+            } else {
+                req.set_grant_full_control(None)
+                    .set_grant_read(None)
+                    .set_grant_read_acp(None)
+                    .set_grant_write_acp(None)
+            }
+        };
+        let created = tokio::time::timeout(METADATA_REQUEST_TIMEOUT, async {
+            let res = create_build(true).send().await;
+            if res
+                .as_ref()
+                .err()
+                .is_some_and(super::sync::rejects_acl_grants)
+                && attributes.acl.is_some()
+            {
+                create_build(false).send().await
+            } else {
+                res
+            }
+        })
+        .await
+        .map_err(|_| {
+            crate::error::AppError::S3Error("Starting server-side restore timed out.".into())
+        })?
+        .map_err(|error| {
+            crate::error::AppError::S3Error(format!(
+                "Could not start server-side restore: {}",
+                DisplayErrorContext(&error)
+            ))
+        })?;
+        let upload_id = created
+            .upload_id()
+            .ok_or_else(|| crate::error::AppError::S3Error("Missing multipart upload ID.".into()))?
+            .to_string();
+        let mut mp_guard =
+            MultipartUploadGuard::new(client.clone(), &job.bucket, &job.key, upload_id);
+
+        let mut completed_parts = Vec::with_capacity(plan.parts.len());
+        let mut copied_bytes = 0u64;
+        for part in &plan.parts {
+            if let Err(err) = self.ensure_multipart_job_active(&job.id).await {
+                let _ = mp_guard.abort().await;
+                return Err(err);
+            }
+            let end = part.offset + part.length - 1;
+            let range = format!("bytes={}-{end}", part.offset);
+            let part_send = client
+                .upload_part_copy()
+                .bucket(&job.bucket)
+                .key(&job.key)
+                .upload_id(mp_guard.upload_id())
+                .part_number(part.number)
+                .copy_source(&copy_source)
+                .copy_source_range(range)
+                .copy_source_if_match(&source.etag)
+                .send();
+            match tokio::time::timeout(transfer_timeout_for(part.length), part_send).await {
+                Ok(Ok(output)) => {
+                    let Some(etag) = output.copy_part_result().and_then(|r| r.e_tag()) else {
+                        let _ = mp_guard.abort().await;
+                        return Err(crate::error::AppError::S3Error(format!(
+                            "Server did not return an ETag for restore part {}",
+                            part.number
+                        )));
+                    };
+                    completed_parts.push(
+                        CompletedPart::builder()
+                            .part_number(part.number)
+                            .e_tag(etag)
+                            .build(),
+                    );
+                    copied_bytes = copied_bytes.saturating_add(part.length);
+                    self.update_job_progress(&job.id, copied_bytes).await;
+                }
+                Ok(Err(error)) => {
+                    let _ = mp_guard.abort().await;
+                    if let Some(reason) = is_explicit_unsupported(&error) {
+                        return Ok(ServerRestoreOutcome::Unsupported(reason));
+                    }
+                    return Err(crate::error::AppError::S3Error(format!(
+                        "Server-side restore failed at part {}: {}",
+                        part.number,
+                        DisplayErrorContext(&error)
+                    )));
+                }
+                Err(_) => {
+                    let _ = mp_guard.abort().await;
+                    return Err(crate::error::AppError::S3Error(format!(
+                        "Server-side restore timed out at part {}",
+                        part.number
+                    )));
+                }
+            }
+        }
+
+        if let Err(err) =
+            crate::s3::versions::validate_restore(client, &job.bucket, &job.key, guard).await
+        {
+            let _ = mp_guard.abort().await;
+            return Err(err);
+        }
+        if let Err(err) = crate::s3::guard::before_write(
+            client,
+            &job.bucket,
+            &job.key,
+            job.destination_etag(),
+            crate::s3::guard::Operation::CompleteMultipart,
+        )
+        .await
+        {
+            let _ = mp_guard.abort().await;
+            return Err(err.into());
+        }
+        let completed_upload = CompletedMultipartUpload::builder()
+            .set_parts(Some(completed_parts))
+            .build();
+        let output = tokio::time::timeout(
+            METADATA_REQUEST_TIMEOUT,
+            client
+                .complete_multipart_upload()
+                .bucket(&job.bucket)
+                .key(&job.key)
+                .upload_id(mp_guard.upload_id())
+                .set_if_none_match(job.destination_etag().is_none().then(|| "*".into()))
+                .set_if_match(job.destination_etag().map(str::to_owned))
+                .multipart_upload(completed_upload)
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            crate::error::AppError::S3Error("Completing server-side restore timed out.".into())
+        })?
+        .map_err(|error| {
+            crate::error::AppError::S3Error(format!(
+                "Could not complete server-side restore: {}",
+                DisplayErrorContext(&error)
+            ))
+        })?;
+        mp_guard.disarm();
+        self.record_result_etag(&job.id, output.e_tag()).await;
+        Ok(ServerRestoreOutcome::Completed)
     }
 
     async fn execute_job(
@@ -1568,7 +2399,7 @@ impl TransferManager {
         .or(job.bucket_region.clone());
 
         let client = {
-            let mut s3 = s3_manager.write().await;
+            let s3 = s3_manager.read().await;
             let c = if let Some(ref region) = resolved_region {
                 s3.get_client_for_region(profile, region).await?
             } else {
@@ -1579,7 +2410,7 @@ impl TransferManager {
 
         let detect_region = async {
             let retry_client = {
-                let mut s3 = s3_manager.write().await;
+                let s3 = s3_manager.read().await;
                 s3.get_client(profile).await?.clone()
             };
 
@@ -1587,7 +2418,7 @@ impl TransferManager {
                 .await
                 .ok();
             if let Some(ref region) = new_region {
-                let mut s3 = s3_manager.write().await;
+                let s3 = s3_manager.read().await;
                 s3.set_bucket_region(profile, &job.bucket, region.clone());
             }
             Ok::<Option<String>, crate::error::AppError>(new_region)
@@ -1614,7 +2445,7 @@ impl TransferManager {
                         .filter(|region| resolved_region.as_deref() != Some(region.as_str()));
                     if let Some(new_region) = retry_region {
                         let retry_client = {
-                            let mut s3 = s3_manager.write().await;
+                            let s3 = s3_manager.read().await;
                             s3.get_client_for_region(profile, &new_region)
                                 .await?
                                 .clone()
@@ -1648,7 +2479,7 @@ impl TransferManager {
                 }
 
                 {
-                    let mut s3 = s3_manager.write().await;
+                    let s3 = s3_manager.read().await;
                     s3.remove_bucket_cache(&profile.id, &job.bucket);
                 }
             }
@@ -1694,7 +2525,7 @@ impl TransferManager {
 
                                 if let Some(new_region) = detect_region.await? {
                                     let retry_client = {
-                                        let mut s3 = s3_manager.write().await;
+                                        let s3 = s3_manager.read().await;
                                         s3.get_client_for_region(profile, &new_region)
                                             .await?
                                             .clone()
@@ -1834,14 +2665,72 @@ impl TransferManager {
                     current.status = TransferStatus::Completed;
                     current.bytes_per_second = 0.0;
                     current.finished_at = Some(chrono::Utc::now().timestamp_millis());
+                    self.mark_journal_dirty();
                     current.clone()
                 };
-                self.persist_or_log().await;
+                self.schedule_persist();
                 self.emit_update(&completed).await;
             }
         }
 
         Ok(())
+    }
+}
+
+/// Linearizably flushes `jobs` to `journal` until `flushed_gen >= target_gen`.
+/// Serialized by `flush_lock` so an older snapshot can never overwrite a newer
+/// one, while keeping JSON serialization and disk I/O outside `jobs.write()`.
+async fn flush_jobs_to(
+    jobs_lock: &Arc<RwLock<HashMap<String, TransferJob>>>,
+    journal_path: &Arc<Mutex<Option<std::path::PathBuf>>>,
+    dirty_gen: &Arc<AtomicU64>,
+    flushed_gen: &Arc<AtomicU64>,
+    flush_lock: &Arc<Mutex<()>>,
+    target_gen: u64,
+) -> crate::error::Result<()> {
+    let _writer = flush_lock.lock().await;
+    loop {
+        if flushed_gen.load(Ordering::Acquire) >= target_gen {
+            return Ok(());
+        }
+        let Some(path) = journal_path.lock().await.clone() else {
+            return Ok(());
+        };
+        let (snap_gen, snapshot) = {
+            let mut jobs = jobs_lock.write().await;
+            let mut finished: Vec<_> = jobs
+                .values()
+                // supaS3: a record still holding kept parts or a kept file stays.
+                .filter(|job| job.resume.is_none())
+                .filter(|job| {
+                    matches!(
+                        job.status,
+                        TransferStatus::Completed
+                            | TransferStatus::Failed(_)
+                            | TransferStatus::Cancelled
+                    )
+                })
+                .map(|job| (job.finished_at.unwrap_or(job.created_at), job.id.clone()))
+                .collect();
+            finished.sort_unstable();
+            let excess = finished.len().saturating_sub(1000);
+            for (_, id) in finished.into_iter().take(excess) {
+                jobs.remove(&id);
+            }
+            let snap_gen = dirty_gen.load(Ordering::Acquire);
+            let snapshot: Vec<TransferJob> = jobs.values().cloned().collect();
+            (snap_gen, snapshot)
+        };
+        tokio::task::spawn_blocking(move || {
+            let bytes = serde_json::to_vec(&snapshot)?;
+            crate::credentials::write_private_file(&path, &bytes)
+        })
+        .await
+        .map_err(|error| crate::error::AppError::IoError(error.to_string()))??;
+        flushed_gen.fetch_max(snap_gen, Ordering::Release);
+        if flushed_gen.load(Ordering::Acquire) >= target_gen {
+            return Ok(());
+        }
     }
 }
 
@@ -1867,8 +2756,13 @@ impl TransferManager {
                     marked.push(job.clone());
                 }
             }
+            if !marked.is_empty() {
+                self.mark_journal_dirty();
+            }
         }
-        self.persist_or_log().await;
+        if !marked.is_empty() {
+            self.schedule_persist();
+        }
         for job in &marked {
             self.emit_update(job).await;
         }
@@ -1893,6 +2787,7 @@ impl TransferManager {
             job.status = TransferStatus::Paused;
             job.bytes_per_second = 0.0;
             job.progress.lock().unwrap().cancelled = true;
+            self.mark_journal_dirty();
             job.clone()
         };
         self.queue.lock().await.retain(|queued| queued != id);
@@ -1951,6 +2846,7 @@ impl TransferManager {
             job.bytes_per_second = 0.0;
             job.progress = Default::default();
             job.processed_bytes = job.resume.as_ref().map_or(0, |kept| kept.done_bytes());
+            self.mark_journal_dirty();
             job.clone()
         };
         self.queue.lock().await.push_back(id.to_string());
@@ -1961,12 +2857,14 @@ impl TransferManager {
 
     /// Takes what a stopped transfer kept, leaving it to the caller.
     pub async fn take_resume(&self, id: &str) -> Option<super::resume::ResumeState> {
-        let taken = self
-            .jobs
-            .write()
-            .await
-            .get_mut(id)
-            .and_then(|job| job.resume.take());
+        let taken = {
+            let mut jobs = self.jobs.write().await;
+            let taken = jobs.get_mut(id).and_then(|job| job.resume.take());
+            if taken.is_some() {
+                self.mark_journal_dirty();
+            }
+            taken
+        };
         if taken.is_some() {
             self.persist_or_log().await;
         }
@@ -1982,12 +2880,16 @@ impl TransferManager {
     /// Records what a stopped transfer kept, unless it was cancelled or
     /// removed meanwhile: then nobody would let go of it. True when kept.
     async fn keep_resume(&self, id: &str, state: super::resume::ResumeState) -> bool {
-        let kept = match self.jobs.write().await.get_mut(id) {
-            Some(job) if job.status != TransferStatus::Cancelled => {
-                job.resume = Some(state);
-                Some(job.clone())
+        let kept = {
+            let mut jobs = self.jobs.write().await;
+            match jobs.get_mut(id) {
+                Some(job) if job.status != TransferStatus::Cancelled => {
+                    job.resume = Some(state);
+                    self.mark_journal_dirty();
+                    Some(job.clone())
+                }
+                _ => None,
             }
-            _ => None,
         };
         if let Some(job) = kept {
             self.persist_or_log().await;
@@ -1998,9 +2900,59 @@ impl TransferManager {
         }
     }
 
+    /// Atomically updates an in-progress resumable upload's checkpoint without
+    /// ever writing resume state back onto a cancelled, paused, or removed job.
+    async fn checkpoint_upload(
+        &self,
+        id: &str,
+        state: super::resume::UploadResume,
+        sync_flush: bool,
+    ) {
+        let updated = {
+            let mut jobs = self.jobs.write().await;
+            match jobs.get_mut(id) {
+                Some(job)
+                    if job.status == TransferStatus::InProgress && super::resume::may_keep(job) =>
+                {
+                    job.resume = Some(super::resume::ResumeState::Upload(state));
+                    self.mark_journal_dirty();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if updated {
+            if sync_flush {
+                self.persist_or_log().await;
+            } else {
+                self.schedule_persist();
+            }
+        }
+    }
+
+    /// Clears persisted resume state for `id` and synchronously flushes it.
+    async fn clear_resume(&self, id: &str) {
+        let cleared = {
+            let mut jobs = self.jobs.write().await;
+            match jobs.get_mut(id) {
+                Some(job) if job.resume.is_some() => {
+                    job.resume = None;
+                    self.mark_journal_dirty();
+                    Some(job.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(job) = cleared {
+            self.persist_or_log().await;
+            self.emit_update(&job).await;
+        }
+    }
+
     /// The parts an earlier attempt kept that can still be used, or `None`
-    /// to start afresh (after letting go of anything unusable). Without an
-    /// answer from the service, what was kept stays for the next attempt.
+    /// to start afresh (after letting go of anything unusable). The persisted
+    /// resume record stays intact while `ListParts` is checked, so a crash or
+    /// unreachable service never loses the upload ID.
     async fn resumed_upload(
         &self,
         client: &Client,
@@ -2008,10 +2960,11 @@ impl TransferManager {
         started_as: Option<crate::fsutil::FileIdentity>,
     ) -> crate::error::Result<Option<super::resume::UploadResume>> {
         use super::resume::{list_parts, usable, ListError, Listed, ResumeState};
-        let Some(ResumeState::Upload(kept)) = self.take_resume(&job.id).await else {
+        let current = self.get_job(&job.id).await;
+        let Some(ResumeState::Upload(kept)) = current.as_ref().and_then(|j| j.resume.clone())
+        else {
             return Ok(None);
         };
-        let current = self.get_job(&job.id).await;
         if current.as_ref().is_some_and(super::resume::may_keep) && started_as == Some(kept.file) {
             let listed = tokio::time::timeout(
                 METADATA_REQUEST_TIMEOUT,
@@ -2026,9 +2979,11 @@ impl TransferManager {
                         return Ok(Some(super::resume::UploadResume { parts, ..kept }));
                     }
                 }
-                Ok(Listed::Gone) => return Ok(None),
+                Ok(Listed::Gone) => {
+                    self.clear_resume(&job.id).await;
+                    return Ok(None);
+                }
                 Err(ListError::Unreachable(error)) => {
-                    self.keep_resume(&job.id, ResumeState::Upload(kept)).await;
                     return Err(crate::error::AppError::S3Error(format!(
                         "Could not reach the service to go on with the upload: {error}"
                     )));
@@ -2048,6 +3003,7 @@ impl TransferManager {
                 .send(),
         )
         .await;
+        self.clear_resume(&job.id).await;
         Ok(None)
     }
 
@@ -2847,7 +3803,12 @@ mod tests {
             (200, "ETag: \"source-etag\"\r\n", "short", true),
             (200, "ETag: \"source-etag\"\r\n", "too long", false),
         ] {
-            let (source, server) = scripted_client(vec![response(status, headers, content)]).await;
+            let responses = if cancelled {
+                Vec::new()
+            } else {
+                vec![response(status, headers, content)]
+            };
+            let (source, server) = scripted_client(responses).await;
             let manager = TransferManager::new();
             let mut job = remote_job();
             if cancelled {
@@ -2862,7 +3823,7 @@ mod tests {
             )
             .await
             .is_err());
-            assert_eq!(server.await.unwrap().len(), 1);
+            assert_eq!(server.await.unwrap().len(), usize::from(!cancelled));
         }
     }
 
@@ -4028,5 +4989,363 @@ mod tests {
         tokio::fs::remove_file(cancel_path)
             .await
             .expect("sparse cancellation file should be deleted");
+    }
+
+    #[tokio::test]
+    async fn debounced_journal_flushes_linearizably_and_recovers_after_write_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("transfers.json");
+        let manager = TransferManager::new();
+        manager.configure_journal(path.clone()).await.unwrap();
+
+        let job = test_job(TransferStatus::InProgress);
+        let id = job.id.clone();
+        manager.try_add_jobs(vec![job]).await.unwrap();
+
+        // Schedule a debounced status transition and flush explicitly.
+        manager
+            .update_job_status(&id, TransferStatus::Completed)
+            .await;
+        manager.flush_journal().await.unwrap();
+
+        let persisted: Vec<TransferJob> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].status, TransferStatus::Completed);
+
+        // Simulate a write failure during a mutation; dirty state must remain
+        // until the filesystem issue clears so a later flush persists it.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("blocker"), b"x").unwrap();
+        assert!(manager.remove_job(&id).await);
+        assert!(manager.flush_journal().await.is_err());
+
+        std::fs::remove_dir_all(&path).unwrap();
+        manager.flush_journal().await.unwrap();
+        let after_retry: Vec<TransferJob> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(after_retry.is_empty());
+
+        manager.stop_background_flushers().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_multipart_upload_completes_sorted_parts_and_retains_resume_on_unreachable_list_parts(
+    ) {
+        use crate::commands::test_s3::{response, scripted_client};
+        let root = tempfile::tempdir().unwrap();
+        let file_path = root.path().join("big.bin");
+        // 32 MiB file splits into 4 x 8 MiB parts under the new adaptive plan.
+        let file = std::fs::File::create(&file_path).unwrap();
+        file.set_len(32 * 1024 * 1024).unwrap();
+        drop(file);
+        let identity = crate::fsutil::FileIdentity::of(&file_path).unwrap();
+
+        // 1. Unreachable ListParts must NOT erase the persisted upload_id.
+        let mut job = TransferJob::new(
+            TransferType::Upload,
+            "p".into(),
+            "bucket".into(),
+            None,
+            "big.bin".into(),
+            file_path.clone(),
+            32 * 1024 * 1024,
+        );
+        job.status = TransferStatus::InProgress;
+        job.resumable = true;
+        job.resume = Some(super::super::resume::ResumeState::Upload(
+            super::super::resume::UploadResume {
+                upload_id: "kept-u1".into(),
+                part_size: 8 * 1024 * 1024,
+                file: identity,
+                parts: vec![super::super::resume::DonePart {
+                    number: 1,
+                    etag: "\"p1\"".into(),
+                    length: 8 * 1024 * 1024,
+                }],
+            },
+        ));
+        let (unreachable_client, server) = scripted_client(vec![response(
+            503,
+            "",
+            "<Error><Code>SlowDown</Code></Error>",
+        )])
+        .await;
+        let manager = TransferManager::new();
+        manager.add_job(job.clone()).await;
+        assert!(manager
+            .multipart_upload_file(
+                &unreachable_client,
+                &job,
+                "application/octet-stream",
+                32 * 1024 * 1024,
+                None,
+            )
+            .await
+            .is_err());
+        server.await.unwrap();
+        // Resume record must still be intact after an unreachable ListParts!
+        let still_kept = manager.get_job(&job.id).await.unwrap().resume;
+        assert!(matches!(
+            still_kept,
+            Some(super::super::resume::ResumeState::Upload(ref u)) if u.upload_id == "kept-u1"
+        ));
+
+        // 2. Resuming with part 1 confirmed uploads parts 2..=4 concurrently and
+        //    completes with parts 1..=4 sorted, clearing `resume` on success.
+        let (resume_client, server) = scripted_client(vec![
+            response(
+                200,
+                "",
+                "<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>\"p1\"</ETag><Size>8388608</Size></Part></ListPartsResult>",
+            ),
+            response(200, "ETag: \"p-a\"\r\n", ""),
+            response(200, "ETag: \"p-b\"\r\n", ""),
+            response(200, "ETag: \"p-c\"\r\n", ""),
+            response(
+                200,
+                "",
+                "<CompleteMultipartUploadResult><ETag>\"final-4\"</ETag></CompleteMultipartUploadResult>",
+            ),
+        ])
+        .await;
+        manager
+            .multipart_upload_file(
+                &resume_client,
+                &job,
+                "application/octet-stream",
+                32 * 1024 * 1024,
+                None,
+            )
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[0].starts_with("GET ") && requests[0].contains("uploadId=kept-u1"));
+        let complete = requests.last().unwrap();
+        assert!(complete.starts_with("POST ") && complete.contains("uploadId=kept-u1"));
+        let p1 = complete.find("<PartNumber>1</PartNumber>").unwrap();
+        let p2 = complete.find("<PartNumber>2</PartNumber>").unwrap();
+        let p3 = complete.find("<PartNumber>3</PartNumber>").unwrap();
+        let p4 = complete.find("<PartNumber>4</PartNumber>").unwrap();
+        assert!(p1 < p2 && p2 < p3 && p3 < p4);
+        assert!(manager.get_job(&job.id).await.unwrap().resume.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_side_restore_uses_copy_object_preserving_current_acl_and_historical_metadata() {
+        use crate::commands::test_s3::{response, scripted_client};
+        use crate::s3::versions::RestoreGuard;
+        use crate::transfer::remote::RemoteSource;
+
+        let identity = "p1:fp1".to_string();
+        let mut job = TransferJob::new(
+            TransferType::Upload,
+            "p1".into(),
+            "bucket".into(),
+            Some("us-east-1".into()),
+            "docs/report.txt".into(),
+            PathBuf::new(),
+            10,
+        );
+        job.status = TransferStatus::InProgress;
+        job.remote_source = Some(RemoteSource {
+            profile_id: "p1".into(),
+            profile_identity: identity.clone(),
+            destination_identity: identity,
+            bucket: "bucket".into(),
+            region: "us-east-1".into(),
+            key: "docs/report.txt".into(),
+            version_id: Some("v1".into()),
+            etag: "\"e-v1\"".into(),
+            size: 5,
+            current_session: true,
+        });
+        job.restore_guard = Some(RestoreGuard {
+            current_version: "v2".into(),
+            current_etag: Some("\"e-v2\"".into()),
+            deleted: false,
+        });
+
+        let versioning_xml =
+            "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        let list_versions_xml = "<ListVersionsResult><IsTruncated>false</IsTruncated>\
+            <Version><Key>docs/report.txt</Key><VersionId>v2</VersionId><IsLatest>true</IsLatest><ETag>&quot;e-v2&quot;</ETag><Size>7</Size></Version>\
+            <Version><Key>docs/report.txt</Key><VersionId>v1</VersionId><IsLatest>false</IsLatest><ETag>&quot;e-v1&quot;</ETag><Size>5</Size></Version>\
+            </ListVersionsResult>";
+        let acl_xml = "<AccessControlPolicy><Owner><ID>owner-1</ID></Owner><AccessControlList>\
+            <Grant><Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"CanonicalUser\"><ID>owner-1</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant>\
+            <Grant><Grantee xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Group\"><URI>http://acs.amazonaws.com/groups/global/AllUsers</URI></Grantee><Permission>READ</Permission></Grant>\
+            </AccessControlList></AccessControlPolicy>";
+        let tagging_xml =
+            "<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>";
+
+        let head_response = |extra_headers: &str| {
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{extra_headers}\r\n")
+        };
+        let (client, server) = scripted_client(vec![
+            // 1. validate_restore -> GetBucketVersioning + ListObjectVersions
+            response(200, "", versioning_xml),
+            response(200, "", list_versions_xml),
+            // 2. historical HEAD ?versionId=v1
+            head_response(
+                "ETag: \"e-v1\"\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nx-amz-version-id: v1\r\nx-amz-meta-note: old\r\nx-amz-meta-supas3-sha256: deadbeef\r\n",
+            ),
+            // 3. current attributes: HEAD + GET ?acl + GET ?tagging
+            head_response(
+                "ETag: \"e-v2\"\r\nContent-Length: 7\r\nContent-Type: application/json\r\nx-amz-version-id: v2\r\nx-amz-storage-class: STANDARD_IA\r\n",
+            ),
+            response(200, "", acl_xml),
+            response(200, "", tagging_xml),
+            // 4. CopyObject (no GET object body!)
+            response(
+                200,
+                "",
+                "<CopyObjectResult><ETag>\"e-v3\"</ETag></CopyObjectResult>",
+            ),
+        ])
+        .await;
+
+        let manager = TransferManager::new();
+        manager.add_job(job.clone()).await;
+        manager
+            .execute_remote_copy(&client, &client, &job)
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 7);
+        let copy_req = requests.last().unwrap().to_ascii_lowercase();
+        assert!(copy_req.starts_with("put /bucket/docs/report.txt"));
+        assert!(copy_req.contains("x-amz-copy-source: bucket/docs%2freport.txt?versionid=v1"));
+        assert!(copy_req.contains("x-amz-copy-source-if-match: \"e-v1\""));
+        assert!(copy_req.contains("if-match: \"e-v2\""));
+        assert!(copy_req.contains("x-amz-metadata-directive: replace"));
+        assert!(copy_req.contains("content-type: text/plain"));
+        assert!(copy_req.contains("x-amz-meta-note: old"));
+        assert!(!copy_req.contains("supas3-sha256"));
+        assert!(copy_req.contains("x-amz-storage-class: standard_ia"));
+        assert!(copy_req.contains("x-amz-tagging: env=prod"));
+        assert!(copy_req.contains("x-amz-tagging-directive: replace"));
+        assert!(copy_req.contains("x-amz-grant-read:"));
+
+        let saved = manager.get_job(&job.id).await.unwrap();
+        assert_eq!(saved.result_etag.as_deref(), Some("\"e-v3\""));
+        assert_eq!(saved.total_bytes, 5);
+        assert_eq!(saved.processed_bytes, 5);
+    }
+
+    #[tokio::test]
+    async fn server_side_restore_falls_back_only_on_not_implemented_and_never_on_precondition_failed(
+    ) {
+        use crate::commands::test_s3::{response, scripted_client};
+        use crate::s3::versions::RestoreGuard;
+        use crate::transfer::remote::RemoteSource;
+
+        let make_job = || {
+            let identity = "p1:fp1".to_string();
+            let mut job = TransferJob::new(
+                TransferType::Upload,
+                "p1".into(),
+                "bucket".into(),
+                Some("us-east-1".into()),
+                "a.txt".into(),
+                PathBuf::new(),
+                10,
+            );
+            job.status = TransferStatus::InProgress;
+            job.remote_source = Some(RemoteSource {
+                profile_id: "p1".into(),
+                profile_identity: identity.clone(),
+                destination_identity: identity,
+                bucket: "bucket".into(),
+                region: "us-east-1".into(),
+                key: "a.txt".into(),
+                version_id: Some("v1".into()),
+                etag: "\"e1\"".into(),
+                size: 5,
+                current_session: true,
+            });
+            job.restore_guard = Some(RestoreGuard {
+                current_version: "dm1".into(),
+                current_etag: None,
+                deleted: true,
+            });
+            job
+        };
+
+        let versioning_xml =
+            "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        let list_deleted_xml = "<ListVersionsResult><IsTruncated>false</IsTruncated>\
+            <DeleteMarker><Key>a.txt</Key><VersionId>dm1</VersionId><IsLatest>true</IsLatest></DeleteMarker>\
+            <Version><Key>a.txt</Key><VersionId>v1</VersionId><IsLatest>false</IsLatest><ETag>&quot;e1&quot;</ETag><Size>5</Size></Version>\
+            </ListVersionsResult>";
+
+        let head_response = |extra_headers: &str| {
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{extra_headers}\r\n")
+        };
+
+        // 1. 412 PreconditionFailed must fail immediately without staging fallback.
+        let job = make_job();
+        let (client, server) = scripted_client(vec![
+            response(200, "", versioning_xml),
+            response(200, "", list_deleted_xml),
+            head_response(
+                "ETag: \"e1\"\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nx-amz-version-id: v1\r\n",
+            ),
+            response(
+                412,
+                "",
+                "<Error><Code>PreconditionFailed</Code><Message>changed</Message></Error>",
+            ),
+        ])
+        .await;
+        let manager = TransferManager::new();
+        manager.add_job(job.clone()).await;
+        assert!(manager
+            .execute_remote_copy(&client, &client, &job)
+            .await
+            .is_err());
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 4);
+
+        // 2. 501 NotImplemented re-validates restore and falls back to staged GET + PUT.
+        let job = make_job();
+        let (client, server) = scripted_client(vec![
+            // Server-side attempt
+            response(200, "", versioning_xml),
+            response(200, "", list_deleted_xml),
+            head_response(
+                "ETag: \"e1\"\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nx-amz-version-id: v1\r\n",
+            ),
+            response(
+                501,
+                "",
+                "<Error><Code>NotImplemented</Code><Message>copy version unsupported</Message></Error>",
+            ),
+            // Fallback: validate_restore -> stage GET ?versionId=v1 -> validate_restore -> PUT
+            response(200, "", versioning_xml),
+            response(200, "", list_deleted_xml),
+            response(
+                200,
+                "ETag: \"e1\"\r\nContent-Type: text/plain\r\nx-amz-version-id: v1\r\n",
+                "hello",
+            ),
+            response(200, "", versioning_xml),
+            response(200, "", list_deleted_xml),
+            response(200, "ETag: \"e-restored\"\r\n", ""),
+        ])
+        .await;
+        manager.add_job(job.clone()).await;
+        manager
+            .execute_remote_copy(&client, &client, &job)
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 10);
+        assert!(
+            requests[6].starts_with("GET /bucket/a.txt") && requests[6].contains("versionId=v1")
+        );
+        assert!(requests[9].starts_with("PUT /bucket/a.txt"));
     }
 }

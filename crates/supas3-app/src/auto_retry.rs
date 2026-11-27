@@ -131,6 +131,19 @@ pub fn release(id: &str) {
     }
 }
 
+/// Drops tracking state for a transfer that has settled (completed/cancelled)
+/// or been removed from the backend's transfer list. Never called while a
+/// failed transfer is still present in the backend, so moves and retries
+/// cannot race.
+pub fn forget(id: &str) {
+    if let Ok(mut set) = awaited().lock() {
+        set.remove(id);
+    }
+    if let Ok(mut set) = claimed().lock() {
+        set.remove(id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{claim, delay, release, transient};
@@ -173,6 +186,17 @@ mod tests {
         release("t-claimed");
         assert!(claim("t-claimed"));
         release("t-claimed");
+    }
+
+    #[test]
+    fn forget_clears_awaited_and_claimed_entries() {
+        super::awaited_by_app("t-forgot");
+        assert!(super::is_awaited_by_app("t-forgot"));
+        assert!(claim("t-forgot"));
+        super::forget("t-forgot");
+        assert!(!super::is_awaited_by_app("t-forgot"));
+        assert!(claim("t-forgot"));
+        super::forget("t-forgot");
     }
 
     #[test]

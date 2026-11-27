@@ -118,6 +118,9 @@ pub struct Pane {
     filter_input: Entity<InputState>,
     /// The filter bar is shown.
     filtering: bool,
+    /// Debounces filter keystrokes over large listings, bound to
+    /// `(tab_id, location, generation)` so stale timers never cross tabs.
+    filter_timer: Option<Task<()>>,
     /// Coalesces automatic reloads during bulk transfers so listings are not
     /// re-fetched every 200 ms.
     refresh_timer: Option<Task<()>>,
@@ -163,6 +166,7 @@ impl Pane {
             editing_path: false,
             filter_input,
             filtering: false,
+            filter_timer: None,
             refresh_timer: None,
             last_auto_refresh: None,
             _subscriptions: subscriptions,
@@ -915,7 +919,7 @@ impl Pane {
                 return;
             }
         }
-        if result.is_err() {
+        if result.is_err() && self.tabs[index].listing.generation() == generation {
             self.tabs[index].load_all = false;
         }
         let Some(rows) = self.tabs[index].listing.finish(generation, result) else {
@@ -1065,7 +1069,35 @@ impl Pane {
     ) {
         if let InputEvent::Change = event {
             let text = input.read(cx).value().to_string();
-            self.apply_filter(&text, cx);
+            if text.is_empty() {
+                self.filter_timer = None;
+                self.apply_filter("", cx);
+            } else {
+                let tab = &self.tabs[self.active];
+                let tab_id = tab.id;
+                let location = tab.history.current().clone();
+                let generation = tab.listing.generation();
+                self.filter_timer = Some(cx.spawn(async move |pane, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                    let _ = pane.update(cx, |pane, cx| {
+                        pane.filter_timer = None;
+                        if !pane.filtering {
+                            return;
+                        }
+                        let Some(active) = pane.tabs.get(pane.active) else {
+                            return;
+                        };
+                        if active.id == tab_id
+                            && *active.history.current() == location
+                            && active.listing.generation() == generation
+                        {
+                            pane.apply_filter(&text, cx);
+                        }
+                    });
+                }));
+            }
         }
         let _ = window;
     }
@@ -1137,6 +1169,7 @@ impl Pane {
     /// Hides the filter bar and shows every row again.
     fn close_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filtering = false;
+        self.filter_timer = None;
         self.filter_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.apply_filter("", cx);

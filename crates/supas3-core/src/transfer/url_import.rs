@@ -166,9 +166,20 @@ pub async fn stage(
     job: &super::TransferJob,
     manager: &super::TransferManager,
 ) -> Result<tempfile::NamedTempFile> {
-    stage_with_request(source, job, manager, |headers| async move {
-        super::web::request(&source.url, Method::GET, headers).await
-    })
+    stage_with_request(
+        source,
+        job,
+        manager,
+        |origin_headers, resume_headers| async move {
+            super::web::request_with_resume(
+                &source.url,
+                Method::GET,
+                origin_headers,
+                resume_headers,
+            )
+            .await
+        },
+    )
     .await
 }
 
@@ -195,7 +206,7 @@ async fn stage_with_request<F, Fut>(
     request: F,
 ) -> Result<tempfile::NamedTempFile>
 where
-    F: Fn(HeaderMap) -> Fut,
+    F: Fn(HeaderMap, HeaderMap) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response>>,
 {
     if source.url.is_empty() {
@@ -229,13 +240,15 @@ where
             manager.ensure_multipart_job_active(&job.id).await?;
         }
         let result: Result<()> = async {
-            let mut request_headers = headers(&source.headers)?;
+            let origin_headers = headers(&source.headers)?;
+            let mut resume_headers = HeaderMap::new();
             let resume = copied > 0 && etag.is_some();
             if resume {
-                request_headers.insert(reqwest::header::RANGE, HeaderValue::from_str(&format!("bytes={copied}-")).unwrap());
-                request_headers.insert(reqwest::header::IF_RANGE, HeaderValue::from_str(etag.as_ref().unwrap()).map_err(|_| AppError::ConfigError("Invalid source ETag.".into()))?);
+                resume_headers.insert(reqwest::header::RANGE, HeaderValue::from_str(&format!("bytes={copied}-")).unwrap());
+                resume_headers.insert(reqwest::header::IF_RANGE, HeaderValue::from_str(etag.as_ref().unwrap()).map_err(|_| AppError::ConfigError("Invalid source ETag.".into()))?);
             }
-            let mut response = while_active(job, manager, request(request_headers)).await?;
+            let mut response =
+                while_active(job, manager, request(origin_headers, resume_headers)).await?;
             source_status(response.status())?;
             if response.headers().get(reqwest::header::CONTENT_ENCODING).is_some_and(|v| v != "identity") {
                 return Err(AppError::ConfigError("Source ignored identity encoding; use a direct uncompressed download URL.".into()));
@@ -255,6 +268,9 @@ where
                 etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).filter(|s| s.starts_with('"') && s.ends_with('"')).map(str::to_owned);
             } else { return Err(AppError::ConfigError("Source did not return a downloadable file (HTTP 200 or valid 206 required).".into())); }
             if expected.is_some_and(|n| n > source.max_bytes) { return Err(AppError::ConfigError("Source exceeds the configured size limit.".into())); }
+            if let Some(total) = expected {
+                super::remote::check_staging_space(&temporary, total.saturating_sub(copied))?;
+            }
             manager.set_job_phase(&job.id, "Fetching source", expected.unwrap_or(0), copied).await;
             loop {
                 manager.ensure_multipart_job_active(&job.id).await?;
@@ -321,8 +337,9 @@ mod tests {
             sha256,
             ..Default::default()
         };
-        let result = stage_with_request(&source, &job, &manager, |headers| {
+        let result = stage_with_request(&source, &job, &manager, |origin, resume| {
             let endpoint = endpoint.clone();
+            let headers = crate::transfer::web::headers_for_hop(false, &origin, &resume);
             async move {
                 reqwest::Client::new()
                     .get(endpoint)
@@ -460,7 +477,7 @@ mod tests {
             max_bytes: 10,
             ..Default::default()
         };
-        assert!(stage_with_request(&source, &job, &manager, |_| async {
+        assert!(stage_with_request(&source, &job, &manager, |_, _| async {
             panic!("cancelled source must not be requested")
         })
         .await
@@ -487,7 +504,7 @@ mod tests {
             ..Default::default()
         };
         let started = tokio::sync::Notify::new();
-        let download = stage_with_request(&source, &job, &manager, |_| async {
+        let download = stage_with_request(&source, &job, &manager, |_, _| async {
             started.notify_one();
             std::future::pending::<Result<reqwest::Response>>().await
         });

@@ -178,6 +178,40 @@ pub(crate) async fn before_write(
         return Ok(());
     }
 
+    check_object_state(client, bucket, key, expected_etag).await
+}
+
+/// Advisory preflight `HEAD` before starting a large transfer (multipart
+/// upload, URL import, or cross-cloud copy). Even when the service enforces
+/// conditional headers on the final write, catching an already-existing or
+/// changed destination up front avoids wasting gigabytes of bandwidth.
+///
+/// Only definite conflicts (`Refusal::Conflict`) stop the transfer here;
+/// inconclusive `HEAD` errors (for example S3 returning 403 for a nonexistent
+/// key when a write-only principal lacks `s3:ListBucket`) are ignored so the
+/// authoritative final write (`before_write` + conditional headers) decides.
+pub(crate) async fn preflight_before_large_write(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    expected_etag: Option<&str>,
+) -> Result<(), Refusal> {
+    match check_object_state(client, bucket, key, expected_etag).await {
+        Ok(()) => Ok(()),
+        Err(conflict @ Refusal::Conflict(_)) => Err(conflict),
+        Err(Refusal::Unchecked(error)) => {
+            log::debug!("Advisory preflight HEAD for s3://{bucket}/{key} was inconclusive ({error}); deferring to final write guard");
+            Ok(())
+        }
+    }
+}
+
+async fn check_object_state(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    expected_etag: Option<&str>,
+) -> Result<(), Refusal> {
     let head = client.head_object().bucket(bucket).key(key).send().await;
     let current = match head {
         Ok(output) => Some(output.e_tag().unwrap_or_default().to_string()),
@@ -782,5 +816,39 @@ mod tests {
             client_with(Some(WriteGuard::CheckFirst), vec![response(403, "", "")]).await;
         let refused = before_write(&client, "b", "k", None, Operation::Put).await;
         assert!(matches!(refused, Err(Refusal::Unchecked(_))));
+    }
+
+    #[tokio::test]
+    async fn preflight_before_large_write_checks_even_on_atomic_providers() {
+        let (native_exists, server) =
+            client_with(None, vec![response(200, "ETag: \"abc\"\r\n", "")]).await;
+        let refused = preflight_before_large_write(&native_exists, "b", "k", None).await;
+        assert!(matches!(refused, Err(Refusal::Conflict(_))));
+        assert!(server.await.unwrap()[0].starts_with("HEAD "));
+
+        let (oss_ok, _) = client_with(
+            Some(WriteGuard::OssForbidOverwrite),
+            vec![response(
+                200,
+                "ETag: \"900150983CD24FB0D6963F7D28E17F72\"\r\n",
+                "",
+            )],
+        )
+        .await;
+        preflight_before_large_write(
+            &oss_ok,
+            "b",
+            "k",
+            Some("\"900150983cd24fb0d6963f7d28e17f72\""),
+        )
+        .await
+        .unwrap();
+
+        // A write-only principal without ListBucket gets 403 on HEAD for a
+        // nonexistent key; advisory preflight must not block the real write.
+        let (write_only, _) = client_with(None, vec![response(403, "", "")]).await;
+        preflight_before_large_write(&write_only, "b", "k", None)
+            .await
+            .unwrap();
     }
 }

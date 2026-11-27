@@ -2,15 +2,18 @@ use crate::error::{AppError, Result};
 use aws_sdk_s3::Client;
 
 const MIB: u64 = 1024 * 1024;
-const DEFAULT_PART_SIZE: u64 = 128 * MIB;
+const GIB: u64 = 1024 * MIB;
 const MIN_PART_SIZE: u64 = 5 * MIB;
-const MAX_PART_SIZE: u64 = 5 * 1024 * MIB;
+const SMALL_PART_SIZE: u64 = 8 * MIB;
+const MEDIUM_PART_SIZE: u64 = 16 * MIB;
+const LARGE_PART_SIZE: u64 = 32 * MIB;
+const MAX_PART_SIZE: u64 = 5 * GIB;
 const MAX_PARTS: u64 = 10_000;
 const MAX_OBJECT_SIZE: u64 = 50_000_000_000_000;
 
-/// AWS recommends considering multipart upload at 100 MB. Starting here also
-/// gives large uploads retryable chunks instead of restarting the whole file.
-pub const MULTIPART_UPLOAD_THRESHOLD: u64 = 100 * MIB;
+/// Files at or above 32 MiB use concurrent multipart upload so uploads saturate
+/// high-latency links and can pause/resume in bounded chunks.
+pub const MULTIPART_UPLOAD_THRESHOLD: u64 = 32 * MIB;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MultipartPart {
@@ -23,6 +26,16 @@ pub struct MultipartPart {
 pub struct MultipartPlan {
     pub part_size: u64,
     pub parts: Vec<MultipartPart>,
+}
+
+fn target_part_size(object_size: u64) -> u64 {
+    if object_size < 512 * MIB {
+        SMALL_PART_SIZE
+    } else if object_size < 4 * GIB {
+        MEDIUM_PART_SIZE
+    } else {
+        LARGE_PART_SIZE
+    }
 }
 
 pub fn plan_multipart_upload(object_size: u64) -> Result<MultipartPlan> {
@@ -38,7 +51,7 @@ pub fn plan_multipart_upload(object_size: u64) -> Result<MultipartPlan> {
     }
 
     let minimum_for_part_limit = object_size.div_ceil(MAX_PARTS);
-    let part_size = round_up_to_mib(DEFAULT_PART_SIZE.max(minimum_for_part_limit));
+    let part_size = round_up_to_mib(target_part_size(object_size).max(minimum_for_part_limit));
     if !(MIN_PART_SIZE..=MAX_PART_SIZE).contains(&part_size) {
         return Err(AppError::ConfigError(format!(
             "No valid S3 multipart part size is available for an object of {object_size} bytes"
@@ -165,8 +178,8 @@ impl Drop for MultipartUploadGuard {
 #[cfg(test)]
 mod tests {
     use super::{
-        plan_multipart_upload, DEFAULT_PART_SIZE, MAX_OBJECT_SIZE, MAX_PARTS, MAX_PART_SIZE,
-        MIN_PART_SIZE,
+        plan_multipart_upload, GIB, LARGE_PART_SIZE, MAX_OBJECT_SIZE, MAX_PARTS, MAX_PART_SIZE,
+        MEDIUM_PART_SIZE, MIB, MIN_PART_SIZE, MULTIPART_UPLOAD_THRESHOLD, SMALL_PART_SIZE,
     };
 
     #[tokio::test]
@@ -205,7 +218,7 @@ mod tests {
         let size = 14_700_000_000;
         let plan = plan_multipart_upload(size).unwrap();
 
-        assert_eq!(plan.part_size, DEFAULT_PART_SIZE);
+        assert_eq!(plan.part_size, LARGE_PART_SIZE);
         assert!(plan.parts.len() > 1);
         assert!(plan.parts.len() <= MAX_PARTS as usize);
         assert_eq!(plan.parts.first().unwrap().offset, 0);
@@ -216,6 +229,26 @@ mod tests {
             assert_eq!(pair[0].offset + pair[0].length, pair[1].offset);
             assert!(pair[0].length >= MIN_PART_SIZE);
         }
+    }
+
+    #[test]
+    fn adapts_part_size_across_file_size_tiers() {
+        assert_eq!(MULTIPART_UPLOAD_THRESHOLD, 32 * MIB);
+        let p32 = plan_multipart_upload(32 * MIB).unwrap();
+        assert_eq!(p32.part_size, SMALL_PART_SIZE);
+        assert_eq!(p32.parts.len(), 4);
+
+        let p100 = plan_multipart_upload(100 * MIB).unwrap();
+        assert_eq!(p100.part_size, SMALL_PART_SIZE);
+        assert_eq!(p100.parts.len(), 13);
+
+        let p1g = plan_multipart_upload(GIB).unwrap();
+        assert_eq!(p1g.part_size, MEDIUM_PART_SIZE);
+        assert_eq!(p1g.parts.len(), 64);
+
+        let p10g = plan_multipart_upload(10 * GIB).unwrap();
+        assert_eq!(p10g.part_size, LARGE_PART_SIZE);
+        assert_eq!(p10g.parts.len(), 320);
     }
 
     #[test]

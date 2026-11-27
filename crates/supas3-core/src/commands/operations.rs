@@ -26,7 +26,7 @@ async fn detect_and_cache_bucket_region(
     s3_state: &S3State,
 ) -> Result<Option<String>> {
     let retry_client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.get_client(active_profile).await?.clone()
     };
 
@@ -35,7 +35,7 @@ async fn detect_and_cache_bucket_region(
         .ok();
 
     if let Some(ref new_region) = detected_region {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.set_bucket_region(active_profile, bucket_name, new_region.clone());
     }
 
@@ -573,7 +573,7 @@ async fn put_object_with_profile(
 
     // Get S3 client
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref d) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, d)
@@ -629,7 +629,7 @@ async fn put_object_with_profile(
             detect_and_cache_bucket_region(&active_profile, &bucket_name, s3_state).await?
         {
             let new_client = {
-                let mut s3_manager = s3_state.write().await;
+                let s3_manager = s3_state.read().await;
                 s3_manager
                     .get_client_for_region(&active_profile, &new_region)
                     .await?
@@ -669,7 +669,7 @@ async fn put_object_with_profile(
     }
 
     {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&active_profile.id, &bucket_name);
     }
 
@@ -703,7 +703,7 @@ pub async fn get_object(
 
     // Get S3 client
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref d) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, d)
@@ -731,7 +731,7 @@ pub async fn get_object(
                 detect_and_cache_bucket_region(&active_profile, &bucket_name, &s3_state).await?
             {
                 let new_client = {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager
                         .get_client_for_region(&active_profile, &new_region)
                         .await?
@@ -810,7 +810,7 @@ async fn delete_object_with_profile(
 
     // Get S3 client
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref d) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, d)
@@ -835,7 +835,7 @@ async fn delete_object_with_profile(
             detect_and_cache_bucket_region(&active_profile, &bucket_name, s3_state).await?
         {
             let new_client = {
-                let mut s3_manager = s3_state.write().await;
+                let s3_manager = s3_state.read().await;
                 s3_manager
                     .get_client_for_region(&active_profile, &new_region)
                     .await?
@@ -857,7 +857,7 @@ async fn delete_object_with_profile(
     }
 
     {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&active_profile.id, &bucket_name);
     }
 
@@ -981,7 +981,7 @@ async fn copy_object_with_profile(
         .or(source_region.clone());
 
         let client = {
-            let mut s3_manager = s3_state.write().await;
+            let s3_manager = s3_state.read().await;
             if let Some(ref r) = source_region_resolved {
                 s3_manager
                     .get_client_for_region(&active_profile, r)
@@ -1113,7 +1113,7 @@ async fn copy_single_object_over(
     .or(destination_region);
 
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         // We need the client for the destination region to initiate the copy.
         if let Some(ref d) = destination_region {
             s3_manager
@@ -1126,7 +1126,7 @@ async fn copy_single_object_over(
     };
 
     let source_client = {
-        let mut manager = s3_state.write().await;
+        let manager = s3_state.read().await;
         let region = manager
             .get_bucket_region(active_profile, source_bucket)
             .or(source_region);
@@ -1188,7 +1188,7 @@ async fn copy_single_object_over(
     .await?;
 
     {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&active_profile.id, destination_bucket);
     }
 
@@ -1389,7 +1389,7 @@ pub async fn delete_prefix(
     }
     .or(bucket_region);
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         match &region {
             Some(region) => s3_manager
                 .get_client_for_region(&active_profile, region)
@@ -1425,7 +1425,7 @@ async fn delete_objects_with_profile(
     .or(bucket_region);
 
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref d) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, d)
@@ -1459,7 +1459,7 @@ async fn delete_objects_with_profile(
                     );
                     let detected_region = {
                         let retry_client = {
-                            let mut s3_manager = s3_state.write().await;
+                            let s3_manager = s3_state.read().await;
                             s3_manager.get_client(&active_profile).await?.clone()
                         };
                         crate::s3::get_bucket_region(&retry_client, &bucket_name)
@@ -1469,7 +1469,7 @@ async fn delete_objects_with_profile(
 
                     if let Some(new_region) = detected_region {
                         let new_client = {
-                            let mut s3_manager = s3_state.write().await;
+                            let s3_manager = s3_state.read().await;
                             s3_manager.set_bucket_region(&active_profile, &bucket_name, new_region.clone());
                             s3_manager
                                 .get_client_for_region(&active_profile, &new_region)
@@ -1509,7 +1509,7 @@ async fn delete_objects_with_profile(
     .await;
 
     {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&active_profile.id, &bucket_name);
     }
 
@@ -1581,7 +1581,7 @@ async fn move_object_with_profile(
         .or(source_region.clone());
 
         let client = {
-            let mut s3_manager = s3_state.write().await;
+            let s3_manager = s3_state.read().await;
             if let Some(ref r) = source_region_resolved {
                 s3_manager
                     .get_client_for_region(&active_profile, r)
@@ -1653,7 +1653,7 @@ async fn move_object_with_profile(
         }
         .await;
         s3_state
-            .write()
+            .read()
             .await
             .remove_bucket_cache(&active_profile.id, &source_bucket);
 
@@ -1671,7 +1671,7 @@ async fn move_object_with_profile(
         )
         .await?;
         let client = {
-            let mut manager = s3_state.write().await;
+            let manager = s3_state.read().await;
             let region = manager
                 .get_bucket_region(&active_profile, &source_bucket)
                 .or(source_region);
@@ -1685,7 +1685,7 @@ async fn move_object_with_profile(
         };
         let result = delete_copied_source(&client, &source_bucket, &source_key, &etag).await;
         s3_state
-            .write()
+            .read()
             .await
             .remove_bucket_cache(&active_profile.id, &source_bucket);
         result
@@ -2004,7 +2004,7 @@ async fn replace_in_place(
     .or(bucket_region);
 
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref region) = resolved_region {
             s3_manager
                 .get_client_for_region(&active_profile, region)
@@ -2131,7 +2131,7 @@ async fn replace_in_place(
         )
         .await?;
 
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&active_profile.id, &bucket_name);
         return Ok(());
     }
@@ -2200,7 +2200,7 @@ async fn replace_in_place(
     }
 
     {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&active_profile.id, &bucket_name);
     }
 
@@ -2273,7 +2273,7 @@ pub async fn get_object_permissions(
     .or(bucket_region);
 
     let mut client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref region) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, region)
@@ -2296,7 +2296,7 @@ pub async fn get_object_permissions(
                     detect_and_cache_bucket_region(&active_profile, &bucket_name, &s3_state).await?
                 {
                     client = {
-                        let mut s3_manager = s3_state.write().await;
+                        let s3_manager = s3_state.read().await;
                         s3_manager
                             .get_client_for_region(&active_profile, &new_region)
                             .await?
@@ -2406,7 +2406,7 @@ pub async fn set_object_permissions(
     .or(bucket_region);
 
     let mut client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref region) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, region)
@@ -2429,7 +2429,7 @@ pub async fn set_object_permissions(
                     detect_and_cache_bucket_region(&active_profile, &bucket_name, &s3_state).await?
                 {
                     client = {
-                        let mut s3_manager = s3_state.write().await;
+                        let s3_manager = s3_state.read().await;
                         s3_manager
                             .get_client_for_region(&active_profile, &new_region)
                             .await?
@@ -2455,7 +2455,7 @@ pub async fn set_object_permissions(
 
     {
         let profile_id = active_profile.id.clone();
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&profile_id, &bucket_name);
     }
 
@@ -2488,7 +2488,7 @@ pub async fn get_object_metadata(
     .or(bucket_region);
 
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref d) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, d)
@@ -2520,7 +2520,7 @@ pub async fn get_object_metadata(
             log::warn!("head_object failed, attempting region discovery: {}", err);
             let detected_region = {
                 let retry_client = {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager.get_client(&active_profile).await?.clone()
                 };
                 crate::s3::get_bucket_region(&retry_client, &bucket_name)
@@ -2530,7 +2530,7 @@ pub async fn get_object_metadata(
 
             if let Some(new_region) = detected_region {
                 let new_client = {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager.set_bucket_region(&active_profile, &bucket_name, new_region.clone());
                     s3_manager
                         .get_client_for_region(&active_profile, &new_region)
@@ -3353,7 +3353,7 @@ mod partial_delete_tests {
             },
             Some("us-east-1".into()),
         );
-        let mut manager = S3ClientManager::new();
+        let manager = S3ClientManager::new();
         manager.set_sorted_folder_content(
             &profile.id,
             "bucket",

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Giving every object under a folder the same canned ACL, one object at a
-//! time, as an application job the user can cancel.
+//! Giving every object under a folder the same canned ACL with bounded
+//! concurrency, as an application job the user can cancel.
 
 use crate::app_jobs::{JobContext, JobError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// The most objects a folder may hold for this; more is refused up front.
 pub const FOLDER_ACCESS_LIMIT: usize = 1_000;
 
+/// Maximum concurrent per-object ACL updates after the initial probe succeeds.
+const ACCESS_CONCURRENCY: usize = 6;
+
 /// What the job needs from storage.
-pub trait AccessBackend {
+pub trait AccessBackend: Sync {
     /// Gives one object the ACL chosen for the job.
     fn set(&self, key: &str) -> Result<(), String>;
     /// The connection's identity now, to notice it being edited meanwhile.
@@ -28,7 +33,7 @@ pub struct Report {
 }
 
 /// What a job checks between objects.
-pub trait Control {
+pub trait Control: Sync {
     fn cancelled(&self) -> bool;
     fn progress(&self, done: u64, total: u64);
 }
@@ -43,8 +48,9 @@ impl Control for JobContext {
     }
 }
 
-/// Sets the ACL of each key in turn, while the connection is the one the
-/// user confirmed (`identity`) and the user has not cancelled.
+/// Sets the ACL of each key, probing the first object sequentially so a
+/// blanket refusal stops immediately, then processing remaining objects with
+/// bounded concurrency while the connection is unchanged and not cancelled.
 pub fn run(
     keys: &[String],
     identity: &str,
@@ -52,32 +58,91 @@ pub fn run(
     control: &dyn Control,
 ) -> Report {
     let mut report = Report::default();
-    let total = keys.len() as u64;
-    for (index, key) in keys.iter().enumerate() {
-        if control.cancelled() {
-            report.left = keys.len() - index;
-            return report;
-        }
-        if backend.identity().as_deref() != Some(identity) {
-            report.connection_changed = true;
-            report.left = keys.len() - index;
-            return report;
-        }
-        match backend.set(key) {
-            Ok(()) => report.changed += 1,
-            Err(error) => {
-                report.failed += 1;
-                report.first_error.get_or_insert(error);
-                // Refused at the first object, the rest would be refused
-                // alike: the service or the bucket does not allow it.
-                if report.changed == 0 {
-                    report.left = keys.len() - index - 1;
-                    return report;
-                }
-            }
-        }
-        control.progress(index as u64 + 1, total);
+    if keys.is_empty() {
+        return report;
     }
+    let total = keys.len() as u64;
+
+    // Probe object #0 sequentially first: if the bucket or provider refuses
+    // ACL writes outright, fail fast without touching the rest.
+    if control.cancelled() {
+        report.left = keys.len();
+        return report;
+    }
+    if backend.identity().as_deref() != Some(identity) {
+        report.connection_changed = true;
+        report.left = keys.len();
+        return report;
+    }
+    match backend.set(&keys[0]) {
+        Ok(()) => report.changed = 1,
+        Err(error) => {
+            report.failed = 1;
+            report.first_error = Some(error);
+            report.left = keys.len() - 1;
+            return report;
+        }
+    }
+    control.progress(1, total);
+
+    let rest = &keys[1..];
+    if rest.is_empty() {
+        return report;
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(1);
+    let changed = AtomicUsize::new(1);
+    let failed = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let connection_changed = AtomicBool::new(false);
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+    let workers = ACCESS_CONCURRENCY.min(rest.len());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if control.cancelled() {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                if backend.identity().as_deref() != Some(identity) {
+                    connection_changed.store(true, Ordering::Release);
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                let idx = next_index.fetch_add(1, Ordering::AcqRel);
+                let Some(key) = rest.get(idx) else {
+                    break;
+                };
+                match backend.set(key) {
+                    Ok(()) => {
+                        changed.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(error) => {
+                        failed.fetch_add(1, Ordering::AcqRel);
+                        let mut slot = first_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        slot.get_or_insert(error);
+                    }
+                }
+                let done = completed.fetch_add(1, Ordering::AcqRel) + 1;
+                control.progress(done as u64, total);
+            });
+        }
+    });
+
+    report.changed = changed.load(Ordering::Acquire);
+    report.failed = failed.load(Ordering::Acquire);
+    report.left = keys.len().saturating_sub(report.changed + report.failed);
+    report.first_error = first_error
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    report.connection_changed = connection_changed.load(Ordering::Acquire);
     report
 }
 
@@ -102,17 +167,18 @@ pub fn outcome(
 mod tests {
     use super::{outcome, run, AccessBackend, Control, Report};
     use crate::app_jobs::JobError;
-    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
 
     struct Fake {
         refuse: &'static str,
-        identity: RefCell<Vec<&'static str>>,
-        set: RefCell<Vec<String>>,
+        identity: Mutex<Vec<&'static str>>,
+        set: Mutex<Vec<String>>,
     }
 
     impl AccessBackend for Fake {
         fn set(&self, key: &str) -> Result<(), String> {
-            self.set.borrow_mut().push(key.to_string());
+            self.set.lock().unwrap().push(key.to_string());
             if key == self.refuse {
                 Err(format!("refused {key}"))
             } else {
@@ -121,7 +187,7 @@ mod tests {
         }
 
         fn identity(&self) -> Option<String> {
-            let mut identities = self.identity.borrow_mut();
+            let mut identities = self.identity.lock().unwrap();
             let now = if identities.len() > 1 {
                 identities.remove(0)
             } else {
@@ -131,13 +197,17 @@ mod tests {
         }
     }
 
-    struct Stop(Cell<usize>);
+    struct Stop(AtomicUsize);
 
     impl Control for Stop {
         fn cancelled(&self) -> bool {
-            let left = self.0.get();
-            self.0.set(left.saturating_sub(1));
-            left == 0
+            let left = self.0.load(Ordering::Acquire);
+            if left == 0 {
+                true
+            } else {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+                false
+            }
         }
 
         fn progress(&self, _: u64, _: u64) {}
@@ -151,11 +221,16 @@ mod tests {
     fn every_object_is_tried_and_failures_are_counted() {
         let fake = Fake {
             refuse: "b",
-            identity: RefCell::new(vec!["id"]),
-            set: RefCell::default(),
+            identity: Mutex::new(vec!["id"]),
+            set: Mutex::default(),
         };
-        let report = run(&keys(&["a", "b", "c"]), "id", &fake, &Stop(Cell::new(9)));
-        assert_eq!(fake.set.borrow().len(), 3);
+        let report = run(
+            &keys(&["a", "b", "c"]),
+            "id",
+            &fake,
+            &Stop(AtomicUsize::new(9)),
+        );
+        assert_eq!(fake.set.lock().unwrap().len(), 3);
         assert_eq!((report.changed, report.failed, report.left), (2, 1, 0));
         assert!(
             matches!(outcome(&report, false, |_| "summary".into()), Err(JobError::Failed(s)) if s == "summary")
@@ -164,11 +239,16 @@ mod tests {
         // Refused at the very first object: the rest is not tried.
         let fake = Fake {
             refuse: "a",
-            identity: RefCell::new(vec!["id"]),
-            set: RefCell::default(),
+            identity: Mutex::new(vec!["id"]),
+            set: Mutex::default(),
         };
-        let report = run(&keys(&["a", "b", "c"]), "id", &fake, &Stop(Cell::new(9)));
-        assert_eq!(*fake.set.borrow(), ["a"]);
+        let report = run(
+            &keys(&["a", "b", "c"]),
+            "id",
+            &fake,
+            &Stop(AtomicUsize::new(9)),
+        );
+        assert_eq!(*fake.set.lock().unwrap(), ["a"]);
         assert_eq!((report.changed, report.failed, report.left), (0, 1, 2));
         assert_eq!(report.first_error.as_deref(), Some("refused a"));
     }
@@ -177,10 +257,15 @@ mod tests {
     fn a_cancel_or_an_edited_connection_stops_before_the_next_object() {
         let fake = Fake {
             refuse: "",
-            identity: RefCell::new(vec!["id"]),
-            set: RefCell::default(),
+            identity: Mutex::new(vec!["id"]),
+            set: Mutex::default(),
         };
-        let report = run(&keys(&["a", "b", "c"]), "id", &fake, &Stop(Cell::new(1)));
+        let report = run(
+            &keys(&["a", "b", "c"]),
+            "id",
+            &fake,
+            &Stop(AtomicUsize::new(1)),
+        );
         assert_eq!((report.changed, report.left), (1, 2));
         assert_eq!(
             outcome(&report, true, |_| String::new()),
@@ -189,11 +274,11 @@ mod tests {
 
         let fake = Fake {
             refuse: "",
-            identity: RefCell::new(vec!["id", "other"]),
-            set: RefCell::default(),
+            identity: Mutex::new(vec!["id", "other"]),
+            set: Mutex::default(),
         };
-        let report = run(&keys(&["a", "b"]), "id", &fake, &Stop(Cell::new(9)));
-        assert_eq!(*fake.set.borrow(), ["a"]);
+        let report = run(&keys(&["a", "b"]), "id", &fake, &Stop(AtomicUsize::new(9)));
+        assert_eq!(*fake.set.lock().unwrap(), ["a"]);
         assert!(report.connection_changed);
         assert_eq!(report.left, 1);
         assert!(outcome(&report, false, |_| String::new()).is_err());
@@ -203,5 +288,33 @@ mod tests {
             ..Report::default()
         };
         assert_eq!(outcome(&all, false, |_| String::new()), Ok(()));
+    }
+
+    #[test]
+    fn remaining_objects_run_concurrently_after_probe() {
+        struct Parallel {
+            barrier: Barrier,
+        }
+        impl AccessBackend for Parallel {
+            fn set(&self, key: &str) -> Result<(), String> {
+                if key != "a" {
+                    self.barrier.wait();
+                }
+                Ok(())
+            }
+            fn identity(&self) -> Option<String> {
+                Some("id".into())
+            }
+        }
+        let backend = Parallel {
+            barrier: Barrier::new(2),
+        };
+        let report = run(
+            &keys(&["a", "b", "c"]),
+            "id",
+            &backend,
+            &Stop(AtomicUsize::new(99)),
+        );
+        assert_eq!((report.changed, report.failed, report.left), (3, 0, 0));
     }
 }

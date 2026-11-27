@@ -36,7 +36,7 @@ pub async fn get_object_bytes(
     }
     .or(bucket_region);
     let client = {
-        let mut manager = s3_state.write().await;
+        let manager = s3_state.read().await;
         match &region {
             Some(region) => manager
                 .get_client_for_region(&profile, region)
@@ -92,9 +92,9 @@ pub async fn connection_write_traits(
         .await?
         .ok_or_else(|| AppError::ProfileNotFound("No active profile".into()))?;
     super::operations::validate_operation_profile(Some(&expected_profile_id), &profile.id)?;
-    let mut manager = s3_state.write().await;
+    let manager = s3_state.read().await;
     let client = manager.get_client(&profile).await?;
-    Ok(crate::s3::guard::write_traits(client))
+    Ok(crate::s3::guard::write_traits(&client))
 }
 
 /// One object found under a prefix.
@@ -126,7 +126,7 @@ pub async fn list_keys(
         manager.get_bucket_region(&profile, &bucket_name)
     };
     let client = {
-        let mut manager = s3_state.write().await;
+        let manager = s3_state.read().await;
         match &region {
             Some(region) => manager
                 .get_client_for_region(&profile, region)

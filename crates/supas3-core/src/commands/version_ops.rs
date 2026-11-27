@@ -175,7 +175,7 @@ pub async fn delete_object_version(
 ) -> Result<()> {
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
     let client = s3_state
-        .write()
+        .read()
         .await
         .get_client_for_region(&profile, &region)
         .await?
@@ -207,7 +207,7 @@ pub async fn delete_object_version(
     })
     .await
     .map_err(|_| AppError::S3Error("Deleting the version timed out.".into()))??;
-    let mut manager = s3_state.write().await;
+    let manager = s3_state.read().await;
     manager.remove_bucket_cache(&profile.id, &bucket_name);
     Ok(())
 }

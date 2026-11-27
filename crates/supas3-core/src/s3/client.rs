@@ -6,6 +6,7 @@ use aws_sdk_s3::Client;
 use serde::{Deserialize, Serialize};
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
 
 type SortedFolderCacheKey = (String, String, String, String, String);
 
@@ -193,28 +194,59 @@ pub struct FolderContent {
     pub common_prefixes: Vec<String>,
 }
 
-/// S3 Client Manager - creates and caches S3 clients per profile and region
-pub struct S3ClientManager {
+#[derive(Default)]
+struct ClientCache {
     clients: HashMap<(String, String), Client>,
-    sorted_folder_cache: HashMap<SortedFolderCacheKey, FolderContent>,
-    sorted_folder_cache_order: VecDeque<SortedFolderCacheKey>,
-    sorted_folder_cache_items: usize,
-    bucket_regions: HashMap<(String, String), String>, // profile revision + bucket
+    /// Tracks which profile ID owns each cached `(cache_identity, region)` key.
+    owners: HashMap<(String, String), String>,
+    profile_generations: HashMap<String, u64>,
+    global_generation: u64,
+}
+
+#[derive(Default)]
+struct RegionCache {
+    regions: HashMap<(String, String), String>,
+    owners: HashMap<(String, String), String>,
+    profile_generations: HashMap<String, u64>,
+    global_generation: u64,
+}
+
+#[derive(Default)]
+struct FolderCache {
+    entries: HashMap<SortedFolderCacheKey, Arc<FolderContent>>,
+    order: VecDeque<SortedFolderCacheKey>,
+    items: usize,
+    generation: u64,
+}
+
+type InFlightKey = (String, String, u64, u64);
+type InFlightCell = Arc<tokio::sync::OnceCell<std::result::Result<Client, String>>>;
+
+/// S3 Client Manager - creates and caches S3 clients per profile and region.
+///
+/// Uses separated internal locks for clients, bucket regions, and sorted
+/// folder listings, with single-flight off-lock client construction and
+/// generation checks so stale builds or stale listings never overwrite or
+/// evict newer revisions.
+pub struct S3ClientManager {
+    clients: RwLock<ClientCache>,
+    in_flight: Mutex<HashMap<InFlightKey, InFlightCell>>,
+    regions: RwLock<RegionCache>,
+    folder_cache: RwLock<FolderCache>,
 }
 
 impl S3ClientManager {
     pub fn new() -> Self {
         Self {
-            clients: HashMap::new(),
-            sorted_folder_cache: HashMap::new(),
-            sorted_folder_cache_order: VecDeque::new(),
-            sorted_folder_cache_items: 0,
-            bucket_regions: HashMap::new(),
+            clients: RwLock::new(ClientCache::default()),
+            in_flight: Mutex::new(HashMap::new()),
+            regions: RwLock::new(RegionCache::default()),
+            folder_cache: RwLock::new(FolderCache::default()),
         }
     }
 
-    /// Get or create an S3 client for the given profile's default region
-    pub async fn get_client(&mut self, profile: &Profile) -> Result<&Client> {
+    /// Get or create an S3 client for the given profile's default region.
+    pub async fn get_client(&self, profile: &Profile) -> Result<Client> {
         let region = profile
             .region
             .clone()
@@ -222,23 +254,118 @@ impl S3ClientManager {
         self.get_client_for_region(profile, &region).await
     }
 
-    /// Get or create an S3 client for the given profile and specific region
-    pub async fn get_client_for_region(
-        &mut self,
-        profile: &Profile,
-        region: &str,
-    ) -> Result<&Client> {
-        let key = (profile.cache_identity(), region.to_string());
+    /// Get or create an S3 client for the given profile and specific region.
+    /// Fast path holds only a short read lock; misses build off-lock using
+    /// per-`(identity, region, generation)` single-flight coalescing.
+    pub async fn get_client_for_region(&self, profile: &Profile, region: &str) -> Result<Client> {
+        let identity = profile.cache_identity();
+        let key = (identity.clone(), region.to_string());
 
-        if !self.clients.contains_key(&key) {
-            let client = self.build_client(profile, Some(region.to_string())).await?;
-            self.clients.insert(key.clone(), client);
+        let (profile_gen, global_gen) = {
+            let cache = self
+                .clients
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(client) = cache.clients.get(&key) {
+                return Ok(client.clone());
+            }
+            (
+                cache
+                    .profile_generations
+                    .get(&profile.id)
+                    .copied()
+                    .unwrap_or(0),
+                cache.global_generation,
+            )
+        };
+
+        let flight_key = (
+            identity.clone(),
+            region.to_string(),
+            profile_gen,
+            global_gen,
+        );
+        let cell = {
+            let mut flights = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            flights
+                .entry(flight_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+
+        let built = cell
+            .get_or_init(|| async {
+                self.build_client(profile, Some(region.to_string()))
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .clone();
+
+        {
+            let mut flights = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if flights
+                .get(&flight_key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &cell))
+            {
+                flights.remove(&flight_key);
+            }
         }
 
-        Ok(self.clients.get(&key).unwrap())
+        let client = built.map_err(AppError::S3Error)?;
+        self.store_built_client(profile, key, profile_gen, global_gen, client.clone());
+        Ok(client)
     }
 
-    /// Build a new S3 client for the given profile
+    fn store_built_client(
+        &self,
+        profile: &Profile,
+        key: (String, String),
+        observed_profile_gen: u64,
+        observed_global_gen: u64,
+        client: Client,
+    ) {
+        let mut cache = self
+            .clients
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current_profile_gen = cache
+            .profile_generations
+            .get(&profile.id)
+            .copied()
+            .unwrap_or(0);
+        if cache.global_generation != observed_global_gen
+            || current_profile_gen != observed_profile_gen
+        {
+            // A newer invalidation or cache clear happened while building:
+            // never store or evict using stale state.
+            return;
+        }
+        // Evict older cached revisions of the same profile ID once this build
+        // is verified to belong to the current generation.
+        let stale_keys: Vec<(String, String)> = cache
+            .owners
+            .iter()
+            .filter(|((cached_identity, _), owner)| {
+                owner.as_str() == profile.id && cached_identity.as_str() != key.0
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for stale in stale_keys {
+            cache.clients.remove(&stale);
+            cache.owners.remove(&stale);
+        }
+        cache.clients.entry(key.clone()).or_insert(client);
+        cache.owners.insert(key, profile.id.clone());
+    }
+
+    /// Build a new S3 client for the given profile.
     async fn build_client(
         &self,
         profile: &Profile,
@@ -247,18 +374,135 @@ impl S3ClientManager {
         build_s3_client(profile, override_region).await
     }
 
-    /// Clear cached clients, sorted folder results, and discovered regions.
-    pub fn clear_cache(&mut self) {
-        self.clients.clear();
-        self.sorted_folder_cache.clear();
-        self.sorted_folder_cache_order.clear();
-        self.sorted_folder_cache_items = 0;
-        self.bucket_regions.clear();
+    /// Evicts cached clients, bucket regions, and sorted listings for a
+    /// profile after it is edited or deleted, and bumps its generation so any
+    /// in-flight build for an older revision cannot backfill the cache.
+    pub fn invalidate_profile(&self, profile_id: &str) {
+        {
+            let mut cache = self
+                .clients
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gen = cache
+                .profile_generations
+                .entry(profile_id.to_string())
+                .or_insert(0);
+            *gen += 1;
+            let doomed: Vec<_> = cache
+                .owners
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == profile_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in doomed {
+                cache.clients.remove(&key);
+                cache.owners.remove(&key);
+            }
+        }
+        {
+            let mut cache = self
+                .regions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gen = cache
+                .profile_generations
+                .entry(profile_id.to_string())
+                .or_insert(0);
+            *gen += 1;
+            let doomed: Vec<_> = cache
+                .owners
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == profile_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in doomed {
+                cache.regions.remove(&key);
+                cache.owners.remove(&key);
+            }
+        }
+        {
+            let mut cache = self
+                .folder_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.generation += 1;
+            let pid = profile_id;
+            let revision_prefix = format!("{profile_id}:");
+            cache
+                .entries
+                .retain(|(p, _, _, _, _), _| p != pid && !p.starts_with(&revision_prefix));
+            cache
+                .order
+                .retain(|(p, _, _, _, _)| p != pid && !p.starts_with(&revision_prefix));
+            cache.items = cache
+                .entries
+                .values()
+                .map(|content| {
+                    content
+                        .objects
+                        .len()
+                        .saturating_add(content.common_prefixes.len())
+                })
+                .sum();
+        }
     }
 
-    /// Get cached region for a bucket
+    /// Clear cached clients, sorted folder results, and discovered regions.
+    pub fn clear_cache(&self) {
+        {
+            let mut cache = self
+                .clients
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.global_generation += 1;
+            cache.clients.clear();
+            cache.owners.clear();
+        }
+        {
+            let mut cache = self
+                .regions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.global_generation += 1;
+            cache.regions.clear();
+            cache.owners.clear();
+        }
+        {
+            let mut cache = self
+                .folder_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.generation += 1;
+            cache.entries.clear();
+            cache.order.clear();
+            cache.items = 0;
+        }
+    }
+
+    /// Snapshot of the current generation for a profile's region cache.
+    pub fn region_generation(&self, profile_id: &str) -> (u64, u64) {
+        let cache = self
+            .regions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            cache
+                .profile_generations
+                .get(profile_id)
+                .copied()
+                .unwrap_or(0),
+            cache.global_generation,
+        )
+    }
+
+    /// Get cached region for a bucket.
     pub fn get_bucket_region(&self, profile: &Profile, bucket_name: &str) -> Option<String> {
-        self.bucket_regions
+        let cache = self
+            .regions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .regions
             .get(&(profile.cache_identity(), bucket_name.to_string()))
             .cloned()
     }
@@ -266,27 +510,88 @@ impl S3ClientManager {
     /// Forgets what is cached about a deleted bucket: its region, under any
     /// connection revision, and its listings. A bucket of the same name
     /// made later may be elsewhere.
-    pub fn forget_bucket_region(&mut self, profile_id: &str, bucket_name: &str) {
-        self.bucket_regions
-            .retain(|(_, bucket), _| bucket != bucket_name);
+    pub fn forget_bucket_region(&self, profile_id: &str, bucket_name: &str) {
+        {
+            let mut cache = self
+                .regions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gen = cache
+                .profile_generations
+                .entry(profile_id.to_string())
+                .or_insert(0);
+            *gen += 1;
+            cache.regions.retain(|(_, bucket), _| bucket != bucket_name);
+            cache.owners.retain(|(_, bucket), _| bucket != bucket_name);
+        }
         self.remove_bucket_cache(profile_id, bucket_name);
     }
 
-    /// Cache the region for a bucket
-    pub fn set_bucket_region(&mut self, profile: &Profile, bucket_name: &str, region: String) {
-        self.bucket_regions
-            .insert((profile.cache_identity(), bucket_name.to_string()), region);
+    /// Cache the region for a bucket.
+    pub fn set_bucket_region(&self, profile: &Profile, bucket_name: &str, region: String) {
+        let mut cache = self
+            .regions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (profile.cache_identity(), bucket_name.to_string());
+        cache.regions.insert(key.clone(), region);
+        cache.owners.insert(key, profile.id.clone());
+    }
+
+    /// Cache the region for a bucket only if no profile/global invalidation
+    /// occurred since `observed_gen`.
+    pub fn set_bucket_region_if_current(
+        &self,
+        profile: &Profile,
+        bucket_name: &str,
+        region: String,
+        observed_gen: (u64, u64),
+    ) {
+        let mut cache = self
+            .regions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = (
+            cache
+                .profile_generations
+                .get(&profile.id)
+                .copied()
+                .unwrap_or(0),
+            cache.global_generation,
+        );
+        if current != observed_gen {
+            return;
+        }
+        let key = (profile.cache_identity(), bucket_name.to_string());
+        cache.regions.insert(key.clone(), region);
+        cache.owners.insert(key, profile.id.clone());
     }
 
     /// Cache the same region for a set of buckets.
-    pub fn set_bucket_regions<I>(&mut self, profile: &Profile, bucket_names: I, region: &str)
+    pub fn set_bucket_regions<I>(&self, profile: &Profile, bucket_names: I, region: &str)
     where
         I: IntoIterator,
         I::Item: AsRef<str>,
     {
+        let mut cache = self
+            .regions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let identity = profile.cache_identity();
         for bucket_name in bucket_names {
-            self.set_bucket_region(profile, bucket_name.as_ref(), region.to_string());
+            let key = (identity.clone(), bucket_name.as_ref().to_string());
+            cache.regions.insert(key.clone(), region.to_string());
+            cache.owners.insert(key, profile.id.clone());
         }
+    }
+
+    /// Current generation of the sorted folder cache, used to prevent slow
+    /// listings from backfilling stale results after an invalidation.
+    pub fn folder_cache_generation(&self) -> u64 {
+        self.folder_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .generation
     }
 
     pub fn get_sorted_folder_content(
@@ -296,18 +601,25 @@ impl S3ClientManager {
         prefix: &str,
         sort_field: &str,
         sort_direction: &str,
-    ) -> Option<&FolderContent> {
-        self.sorted_folder_cache.get(&(
-            profile_id.to_string(),
-            bucket_name.to_string(),
-            prefix.to_string(),
-            sort_field.to_string(),
-            sort_direction.to_string(),
-        ))
+    ) -> Option<Arc<FolderContent>> {
+        let cache = self
+            .folder_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entries
+            .get(&(
+                profile_id.to_string(),
+                bucket_name.to_string(),
+                prefix.to_string(),
+                sort_field.to_string(),
+                sort_direction.to_string(),
+            ))
+            .cloned()
     }
 
     pub fn set_sorted_folder_content(
-        &mut self,
+        &self,
         profile_id: &str,
         bucket_name: &str,
         prefix: &str,
@@ -315,6 +627,59 @@ impl S3ClientManager {
         sort_direction: &str,
         content: FolderContent,
     ) {
+        self.insert_sorted_folder_content(
+            None,
+            profile_id,
+            bucket_name,
+            prefix,
+            sort_field,
+            sort_direction,
+            Arc::new(content),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_sorted_folder_content_if_current(
+        &self,
+        expected_generation: u64,
+        profile_id: &str,
+        bucket_name: &str,
+        prefix: &str,
+        sort_field: &str,
+        sort_direction: &str,
+        content: Arc<FolderContent>,
+    ) {
+        self.insert_sorted_folder_content(
+            Some(expected_generation),
+            profile_id,
+            bucket_name,
+            prefix,
+            sort_field,
+            sort_direction,
+            content,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_sorted_folder_content(
+        &self,
+        expected_generation: Option<u64>,
+        profile_id: &str,
+        bucket_name: &str,
+        prefix: &str,
+        sort_field: &str,
+        sort_direction: &str,
+        content: Arc<FolderContent>,
+    ) {
+        let mut cache = self
+            .folder_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(expected) = expected_generation {
+            if cache.generation != expected {
+                return;
+            }
+        }
         let key = (
             profile_id.to_string(),
             bucket_name.to_string(),
@@ -327,29 +692,28 @@ impl S3ClientManager {
             .len()
             .saturating_add(content.common_prefixes.len());
 
-        if let Some(previous) = self.sorted_folder_cache.remove(&key) {
-            self.sorted_folder_cache_items = self.sorted_folder_cache_items.saturating_sub(
+        if let Some(previous) = cache.entries.remove(&key) {
+            cache.items = cache.items.saturating_sub(
                 previous
                     .objects
                     .len()
                     .saturating_add(previous.common_prefixes.len()),
             );
-            self.sorted_folder_cache_order
-                .retain(|cached_key| cached_key != &key);
+            cache.order.retain(|cached_key| cached_key != &key);
         }
 
         if item_count > MAX_SORTED_CACHE_ITEMS {
             return;
         }
 
-        while self.sorted_folder_cache.len() >= MAX_SORTED_CACHE_ENTRIES
-            || self.sorted_folder_cache_items.saturating_add(item_count) > MAX_SORTED_CACHE_ITEMS
+        while cache.entries.len() >= MAX_SORTED_CACHE_ENTRIES
+            || cache.items.saturating_add(item_count) > MAX_SORTED_CACHE_ITEMS
         {
-            let Some(oldest_key) = self.sorted_folder_cache_order.pop_front() else {
+            let Some(oldest_key) = cache.order.pop_front() else {
                 break;
             };
-            if let Some(evicted) = self.sorted_folder_cache.remove(&oldest_key) {
-                self.sorted_folder_cache_items = self.sorted_folder_cache_items.saturating_sub(
+            if let Some(evicted) = cache.entries.remove(&oldest_key) {
+                cache.items = cache.items.saturating_sub(
                     evicted
                         .objects
                         .len()
@@ -358,25 +722,30 @@ impl S3ClientManager {
             }
         }
 
-        self.sorted_folder_cache_items = self.sorted_folder_cache_items.saturating_add(item_count);
-        self.sorted_folder_cache_order.push_back(key.clone());
-        self.sorted_folder_cache.insert(key, content);
+        cache.items = cache.items.saturating_add(item_count);
+        cache.order.push_back(key.clone());
+        cache.entries.insert(key, content);
     }
 
     /// Remove cached sorted results for a specific profile and bucket.
-    pub fn remove_bucket_cache(&mut self, profile_id: &str, bucket_name: &str) {
-        let pid = profile_id.to_string();
+    pub fn remove_bucket_cache(&self, profile_id: &str, bucket_name: &str) {
+        let mut cache = self
+            .folder_cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.generation += 1;
+        let pid = profile_id;
         let revision_prefix = format!("{profile_id}:");
-        let bname = bucket_name.to_string();
+        let bname = bucket_name;
 
-        self.sorted_folder_cache.retain(|(p, b, _, _, _), _| {
-            (p != &pid && !p.starts_with(&revision_prefix)) || b != &bname
+        cache.entries.retain(|(p, b, _, _, _), _| {
+            (p != pid && !p.starts_with(&revision_prefix)) || b != bname
         });
-        self.sorted_folder_cache_order.retain(|(p, b, _, _, _)| {
-            (p != &pid && !p.starts_with(&revision_prefix)) || b != &bname
-        });
-        self.sorted_folder_cache_items = self
-            .sorted_folder_cache
+        cache
+            .order
+            .retain(|(p, b, _, _, _)| (p != pid && !p.starts_with(&revision_prefix)) || b != bname);
+        cache.items = cache
+            .entries
             .values()
             .map(|content| {
                 content
@@ -514,7 +883,7 @@ mod tests {
 
     #[test]
     fn bucket_regions_are_isolated_by_profile_and_revision() {
-        let mut manager = S3ClientManager::new();
+        let manager = S3ClientManager::new();
         let a = Profile::new("A".into(), CredentialType::Environment, None);
         let b = Profile::new("B".into(), CredentialType::Environment, None);
         manager.set_bucket_region(&a, "shared", "region-a".into());
@@ -634,7 +1003,7 @@ mod tests {
 
     #[test]
     fn sorted_folder_cache_evicts_the_oldest_entry_at_its_limit() {
-        let mut manager = S3ClientManager::new();
+        let manager = S3ClientManager::new();
 
         for index in 0..=MAX_SORTED_CACHE_ENTRIES {
             manager.set_sorted_folder_content(
@@ -668,6 +1037,82 @@ mod tests {
                 "desc"
             )
             .is_some());
-        assert_eq!(manager.sorted_folder_cache.len(), MAX_SORTED_CACHE_ENTRIES);
+        assert_eq!(
+            manager.folder_cache.read().unwrap().entries.len(),
+            MAX_SORTED_CACHE_ENTRIES
+        );
+    }
+
+    #[test]
+    fn stale_client_and_folder_generations_cannot_evict_or_backfill_newer_state() {
+        let manager = S3ClientManager::new();
+        let mut p1 = Profile::new(
+            "A".into(),
+            CredentialType::Environment,
+            Some("us-east-1".into()),
+        );
+        let mut p2 = p1.clone();
+        p2.updated_at = p1.updated_at.map(|d| d + chrono::Duration::seconds(5));
+
+        let dummy_client = |region: &str| {
+            let sdk = SdkConfig::builder()
+                .behavior_version(aws_config::BehaviorVersion::latest())
+                .region(Region::new(region.to_string()))
+                .build();
+            super::client_from_sdk_config(&sdk, &p1)
+        };
+
+        // Simulate p1 starting a slow build at generation 0, then profile is
+        // edited (invalidate_profile bumps generation to 1) and p2 is stored.
+        let stale_gen = 0;
+        let global_gen = 0;
+        manager.invalidate_profile(&p1.id);
+        manager.store_built_client(
+            &p2,
+            (p2.cache_identity(), "us-east-1".into()),
+            1,
+            global_gen,
+            dummy_client("us-east-1"),
+        );
+        // Late completion of p1 at stale_gen=0 must NOT insert p1 or evict p2.
+        manager.store_built_client(
+            &p1,
+            (p1.cache_identity(), "us-east-1".into()),
+            stale_gen,
+            global_gen,
+            dummy_client("us-east-1"),
+        );
+        {
+            let cache = manager.clients.read().unwrap();
+            assert!(cache
+                .clients
+                .contains_key(&(p2.cache_identity(), "us-east-1".into())));
+            assert!(!cache
+                .clients
+                .contains_key(&(p1.cache_identity(), "us-east-1".into())));
+        }
+
+        // Folder cache generation prevents stale listing backfill after invalidation.
+        let before_invalidation = manager.folder_cache_generation();
+        manager.remove_bucket_cache(&p2.id, "bucket");
+        manager.set_sorted_folder_content_if_current(
+            before_invalidation,
+            &p2.cache_identity(),
+            "bucket",
+            "",
+            "name",
+            "asc",
+            std::sync::Arc::new(FolderContent::default()),
+        );
+        assert!(manager
+            .get_sorted_folder_content(&p2.cache_identity(), "bucket", "", "name", "asc")
+            .is_none());
+
+        // Region generation prevents stale region backfill after invalidation.
+        let reg_gen = manager.region_generation(&p2.id);
+        manager.forget_bucket_region(&p2.id, "bucket");
+        manager.set_bucket_region_if_current(&p2, "bucket", "ap-east-1".into(), reg_gen);
+        assert!(manager.get_bucket_region(&p2, "bucket").is_none());
+        let _ = &mut p1;
     }
 }

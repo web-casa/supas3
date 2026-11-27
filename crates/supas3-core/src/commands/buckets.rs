@@ -30,7 +30,7 @@ pub async fn list_buckets(
     drop(profile_manager);
 
     // Get S3 client
-    let mut s3_manager = s3_state.write().await;
+    let s3_manager = s3_state.read().await;
     let client = s3_manager
         .get_client(&active_profile)
         .await
@@ -62,7 +62,7 @@ pub async fn list_buckets_with_regions(
     drop(profile_manager);
 
     // Get S3 client
-    let mut s3_manager = s3_state.write().await;
+    let s3_manager = s3_state.read().await;
     let client = s3_manager
         .get_client(&active_profile)
         .await
@@ -89,7 +89,7 @@ pub async fn list_buckets_with_regions(
 
     if is_custom_endpoint {
         // Skip GetBucketLocation entirely for custom endpoints
-        s3_state.write().await.set_bucket_regions(
+        s3_state.read().await.set_bucket_regions(
             &active_profile,
             buckets.iter().map(|bucket| bucket.name.as_str()),
             &profile_region,
@@ -167,13 +167,13 @@ pub async fn get_bucket_region(
             .region
             .clone()
             .unwrap_or_else(|| "us-east-1".to_string());
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.set_bucket_region(&active_profile, &bucket_name, region.clone());
         return Ok(region);
     }
 
     // Get S3 client
-    let mut s3_manager = s3_state.write().await;
+    let s3_manager = s3_state.read().await;
     let client = s3_manager
         .get_client(&active_profile)
         .await
@@ -199,7 +199,7 @@ pub async fn get_bucket_region(
 
 /// Refresh the S3 client (clear cache)
 pub async fn refresh_s3_client(s3_state: State<'_, S3State>) -> Result<(), String> {
-    let mut s3_manager = s3_state.write().await;
+    let s3_manager = s3_state.read().await;
     s3_manager.clear_cache();
     Ok(())
 }

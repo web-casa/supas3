@@ -372,6 +372,12 @@ impl ProfileManager {
         Ok(profiles)
     }
 
+    /// Reads one profile's `cache_identity()` directly from memory without
+    /// touching the system keychain or cloning other profiles.
+    pub fn profile_cache_identity(&self, id: &str) -> Option<String> {
+        self.data.profiles.get(id).map(Profile::cache_identity)
+    }
+
     pub async fn get_profile(&self, id: &str) -> Result<Profile> {
         let profile = self
             .data

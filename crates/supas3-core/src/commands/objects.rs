@@ -310,7 +310,7 @@ pub async fn list_objects(
                     &sort_direction,
                 ) {
                     return paginate_folder_content(
-                        content,
+                        &content,
                         prefix_str,
                         cached_bucket_region,
                         continuation_token,
@@ -329,9 +329,11 @@ pub async fn list_objects(
 
     // If bypassing cache, we should invalidate the existing cache for this bucket
     if bypass_cache.unwrap_or(false) {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&active_profile.id, &bucket_name);
     }
+
+    let folder_cache_gen = s3_state.read().await.folder_cache_generation();
 
     // Check cache for bucket region first
     let mut resolved_bucket_region = {
@@ -341,14 +343,13 @@ pub async fn list_objects(
     .or(bucket_region);
 
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref region) = resolved_bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, region)
                 .await?
-                .clone()
         } else {
-            s3_manager.get_client(&active_profile).await?.clone()
+            s3_manager.get_client(&active_profile).await?
         }
     };
 
@@ -368,10 +369,11 @@ pub async fn list_objects(
                         "Sorted list_objects failed, attempting region discovery: {}",
                         err
                     );
+                    let reg_gen = s3_state.read().await.region_generation(&active_profile.id);
                     let detected_region = {
                         let retry_client = {
-                            let mut s3_manager = s3_state.write().await;
-                            s3_manager.get_client(&active_profile).await?.clone()
+                            let s3_manager = s3_state.read().await;
+                            s3_manager.get_client(&active_profile).await?
                         };
                         crate::s3::get_bucket_region(&retry_client, &bucket_name)
                             .await
@@ -380,16 +382,16 @@ pub async fn list_objects(
 
                     if let Some(new_region) = detected_region {
                         let new_client = {
-                            let mut s3_manager = s3_state.write().await;
-                            s3_manager.set_bucket_region(
+                            let s3_manager = s3_state.read().await;
+                            s3_manager.set_bucket_region_if_current(
                                 &active_profile,
                                 &bucket_name,
                                 new_region.clone(),
+                                reg_gen,
                             );
                             s3_manager
                                 .get_client_for_region(&active_profile, &new_region)
                                 .await?
-                                .clone()
                         };
                         resolved_bucket_region = Some(new_region);
                         list_complete_folder_content(
@@ -406,10 +408,12 @@ pub async fn list_objects(
             };
 
         sort_folder_content(&mut content, &field, &sort_direction);
+        let content = std::sync::Arc::new(content);
 
         {
-            let mut s3_manager = s3_state.write().await;
-            s3_manager.set_sorted_folder_content(
+            let s3_manager = s3_state.read().await;
+            s3_manager.set_sorted_folder_content_if_current(
+                folder_cache_gen,
                 &active_profile.cache_identity(),
                 &bucket_name,
                 &prefix_str,
@@ -462,7 +466,7 @@ pub async fn list_objects(
                     // We don't need write lock just to get a client that might already exist
                     // Wait, get_client requires &mut Self. Okay, we need write lock.
                     drop(s3_manager);
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager.get_client(&active_profile).await?.clone()
                 };
 
@@ -485,7 +489,7 @@ pub async fn list_objects(
             if let Some(new_region) = detected_region {
                 // Get NEW client for this region
                 let new_client = {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager
                         .get_client_for_region(&active_profile, &new_region)
                         .await?
@@ -515,7 +519,7 @@ pub async fn list_objects(
 
                 // Cache the discovered region for future requests
                 {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager.set_bucket_region(&active_profile, &bucket_name, new_region);
                 }
 
@@ -577,7 +581,7 @@ pub async fn list_objects(
         let clean_key = prefix_str.trim_end_matches('/').to_string();
         if !clean_key.is_empty() {
             let client = {
-                let mut s3_manager = s3_state.write().await;
+                let s3_manager = s3_state.read().await;
                 if let Some(ref region) = resolved_bucket_region {
                     s3_manager
                         .get_client_for_region(&active_profile, region)
@@ -643,7 +647,7 @@ pub async fn search_objects(
     .or(bucket_region);
 
     let mut client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref region) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, region)
@@ -688,7 +692,7 @@ pub async fn search_objects(
                 // Attempt to detect region and retry (only if this is the first call)
                 let detected_region = {
                     let retry_client = {
-                        let mut s3_manager = s3_state.write().await;
+                        let s3_manager = s3_state.read().await;
                         s3_manager.get_client(&active_profile).await?.clone()
                     };
                     crate::s3::get_bucket_region(&retry_client, &bucket_name)
@@ -698,7 +702,7 @@ pub async fn search_objects(
 
                 if let Some(new_region) = detected_region {
                     let new_client = {
-                        let mut s3_manager = s3_state.write().await;
+                        let s3_manager = s3_state.read().await;
                         s3_manager.set_bucket_region(
                             &active_profile,
                             &bucket_name,
@@ -828,7 +832,7 @@ pub async fn get_presigned_url(
     .or(bucket_region);
 
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref region) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, region)
@@ -867,7 +871,7 @@ pub async fn get_presigned_url(
             log::warn!("Presigning failed, attempting region discovery: {}", err);
             let detected_region = {
                 let retry_client = {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager.get_client(&active_profile).await?.clone()
                 };
                 crate::s3::get_bucket_region(&retry_client, &bucket_name)
@@ -877,7 +881,7 @@ pub async fn get_presigned_url(
 
             if let Some(new_region) = detected_region {
                 let new_client = {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager.set_bucket_region(&active_profile, &bucket_name, new_region.clone());
                     s3_manager
                         .get_client_for_region(&active_profile, &new_region)
@@ -942,7 +946,7 @@ pub async fn get_object_content(
     .or(bucket_region);
 
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref region) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, region)
@@ -969,7 +973,7 @@ pub async fn get_object_content(
             );
             let detected_region = {
                 let retry_client = {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager.get_client(&active_profile).await?.clone()
                 };
                 crate::s3::get_bucket_region(&retry_client, &bucket_name)
@@ -979,7 +983,7 @@ pub async fn get_object_content(
 
             if let Some(new_region) = detected_region {
                 let new_client = {
-                    let mut s3_manager = s3_state.write().await;
+                    let s3_manager = s3_state.read().await;
                     s3_manager.set_bucket_region(&active_profile, &bucket_name, new_region.clone());
                     s3_manager
                         .get_client_for_region(&active_profile, &new_region)
@@ -1076,7 +1080,7 @@ pub async fn put_object_content(
     .or(bucket_region);
 
     let client = {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         if let Some(ref region) = bucket_region {
             s3_manager
                 .get_client_for_region(&active_profile, region)
@@ -1092,7 +1096,7 @@ pub async fn put_object_content(
             .await;
 
     {
-        let mut s3_manager = s3_state.write().await;
+        let s3_manager = s3_state.read().await;
         s3_manager.remove_bucket_cache(&active_profile.id, &bucket_name);
     }
 

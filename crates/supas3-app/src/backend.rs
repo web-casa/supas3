@@ -3,7 +3,7 @@
 //! the interface to them.
 
 use crate::conflicts::Existing;
-use crate::listing::{display_order, sort_entries, Entry, EntryKind, Page, Sort};
+use crate::listing::{sort_entries, Entry, EntryKind, Page, Sort};
 use crate::location::Location;
 use crate::object_actions::{
     Access, FileRef, ObjectRef, SyncFilters, SyncPair, IMAGE_LIMIT, TEXT_LIMIT,
@@ -168,7 +168,7 @@ async fn release_kept(core: &Core, id: &str) -> Result<(), String> {
     }
     let released = with_profile(
         job.profile_id.clone(),
-        resume_cmd::release_kept(id.to_string(), core.profiles(), core.transfers()),
+        resume_cmd::release_kept(id.to_string(), core.profiles(), core.s3(), core.transfers()),
     )
     .await
     .map_err(|error| error.to_string());
@@ -236,9 +236,13 @@ async fn redownload(core: &Core, job: TransferJob) -> Result<String, String> {
     }
     .map_err(|error| error.to_string())?;
     if job.resumable {
-        core.transfers().mark_resumable(&[queued.clone()]).await;
+        core.transfers()
+            .mark_resumable(std::slice::from_ref(&queued))
+            .await;
     }
-    let _ = transfer::remove_transfer(job.id, core.transfers()).await;
+    let old_id = job.id;
+    let _ = transfer::remove_transfer(old_id.clone(), core.transfers()).await;
+    crate::auto_retry::forget(&old_id);
     Ok(queued)
 }
 
@@ -386,7 +390,11 @@ impl Requests {
     pub async fn save_profile(&self, profile: Profile, editing: bool) -> Result<Profile, String> {
         self.run(move |core| async move {
             if editing {
-                profiles::update_profile(profile.id.clone(), profile, core.profiles()).await
+                let id = profile.id.clone();
+                let updated =
+                    profiles::update_profile(id.clone(), profile, core.profiles()).await?;
+                core.s3().read().await.invalidate_profile(&id);
+                Ok(updated)
             } else {
                 profiles::add_profile(profile, core.profiles()).await
             }
@@ -395,8 +403,12 @@ impl Requests {
     }
 
     pub async fn delete_profile(&self, id: String) -> Result<(), String> {
-        self.run(move |core| async move { profiles::delete_profile(id, core.profiles()).await })
-            .await
+        self.run(move |core| async move {
+            profiles::delete_profile(id.clone(), core.profiles()).await?;
+            core.s3().read().await.invalidate_profile(&id);
+            Ok(())
+        })
+        .await
     }
 
     /// Checks that a profile works without saving it: reads its default
@@ -893,6 +905,7 @@ impl Requests {
                         job.key.clone(),
                         profile_id.clone(),
                         core.profiles(),
+                        core.s3(),
                     ),
                 )
                 .await
@@ -926,6 +939,7 @@ impl Requests {
                             kept,
                             profile_id,
                             core.profiles(),
+                            core.s3(),
                         ),
                     )
                     .await
@@ -953,7 +967,8 @@ impl Requests {
             // later start does not list both. One that kept what it sent
             // goes on under its own id.
             if new_id != id {
-                let _ = transfer::remove_transfer(id, core.transfers()).await;
+                let _ = transfer::remove_transfer(id.clone(), core.transfers()).await;
+                crate::auto_retry::forget(&id);
             }
             Ok(AutoRetry::Queued(new_id))
         })
@@ -980,6 +995,7 @@ impl Requests {
                     None,
                     profile_id,
                     core.profiles(),
+                    core.s3(),
                 ),
             )
             .await
@@ -1032,6 +1048,7 @@ impl Requests {
                 transfer::remove_transfer(id.clone(), core.transfers())
                     .await
                     .map_err(|error| error.to_string())?;
+                crate::auto_retry::forget(&id);
                 removed.push(id);
             }
             Ok((removed, unreleased))
@@ -1042,9 +1059,11 @@ impl Requests {
     pub async fn remove_transfer(&self, id: String) -> Result<bool, String> {
         self.run(move |core| async move {
             release_kept(&core, &id).await?;
-            transfer::remove_transfer(id, core.transfers())
+            let removed = transfer::remove_transfer(id.clone(), core.transfers())
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            crate::auto_retry::forget(&id);
+            Ok(removed)
         })
         .await
     }
@@ -1283,63 +1302,100 @@ impl Requests {
                 prefix,
             } => {
                 self.run(move |core| async move {
-                    let mut found = Vec::new();
-                    for (name, is_folder) in names {
-                        if is_folder {
-                            // A folder exists if anything is under it.
-                            let listed = with_profile(
-                                profile_id.clone(),
-                                objects::list_objects(
-                                    bucket.clone(),
-                                    None,
-                                    Some(format!("{prefix}{name}/")),
-                                    Some("/".into()),
-                                    None,
-                                    Some(1),
-                                    Some(true),
-                                    None,
-                                    None,
-                                    profile_id.clone(),
-                                    core.profiles(),
-                                    core.s3(),
-                                ),
-                            )
+                    const EXISTING_CONCURRENCY: usize = 8;
+                    if names.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let semaphore = Arc::new(tokio::sync::Semaphore::new(EXISTING_CONCURRENCY));
+                    let mut set: tokio::task::JoinSet<Result<(usize, Option<Existing>), String>> =
+                        tokio::task::JoinSet::new();
+                    for (index, (name, is_folder)) in names.into_iter().enumerate() {
+                        let permit = semaphore
+                            .clone()
+                            .acquire_owned()
                             .await
-                            .map_err(|error| error.to_string())?;
-                            if !listed.objects.is_empty() || !listed.common_prefixes.is_empty() {
-                                found.push(Existing {
+                            .map_err(|e| format!("Conflict check interrupted: {e}"))?;
+                        let core = core.clone();
+                        let profile_id = profile_id.clone();
+                        let bucket = bucket.clone();
+                        let prefix = prefix.clone();
+                        set.spawn(async move {
+                            let _permit = permit;
+                            if is_folder {
+                                // A folder exists if anything is under it.
+                                let listed = with_profile(
+                                    profile_id.clone(),
+                                    objects::list_objects(
+                                        bucket,
+                                        None,
+                                        Some(format!("{prefix}{name}/")),
+                                        Some("/".into()),
+                                        None,
+                                        Some(1),
+                                        Some(true),
+                                        None,
+                                        None,
+                                        profile_id,
+                                        core.profiles(),
+                                        core.s3(),
+                                    ),
+                                )
+                                .await
+                                .map_err(|error| error.to_string())?;
+                                let hit = (!listed.objects.is_empty()
+                                    || !listed.common_prefixes.is_empty())
+                                .then_some(Existing {
                                     name,
                                     is_folder: true,
                                     etag: None,
                                     identity: None,
                                 });
+                                return Ok((index, hit));
                             }
-                            continue;
-                        }
-                        let head = with_profile(
-                            profile_id.clone(),
-                            operations::get_object_metadata(
-                                bucket.clone(),
-                                None,
-                                format!("{prefix}{name}"),
+                            let head = with_profile(
                                 profile_id.clone(),
-                                core.profiles(),
-                                core.s3(),
-                            ),
-                        )
-                        .await;
-                        match head {
-                            Ok(metadata) => found.push(Existing {
-                                name,
-                                is_folder: false,
-                                etag: metadata.e_tag,
-                                identity: None,
-                            }),
-                            Err(error) if is_not_found(&error.to_string()) => {}
-                            Err(error) => return Err(error.to_string()),
+                                operations::get_object_metadata(
+                                    bucket,
+                                    None,
+                                    format!("{prefix}{name}"),
+                                    profile_id,
+                                    core.profiles(),
+                                    core.s3(),
+                                ),
+                            )
+                            .await;
+                            match head {
+                                Ok(metadata) => Ok((
+                                    index,
+                                    Some(Existing {
+                                        name,
+                                        is_folder: false,
+                                        etag: metadata.e_tag,
+                                        identity: None,
+                                    }),
+                                )),
+                                Err(error) if is_not_found(&error.to_string()) => Ok((index, None)),
+                                Err(error) => Err(error.to_string()),
+                            }
+                        });
+                    }
+                    let mut indexed: Vec<(usize, Existing)> = Vec::new();
+                    while let Some(joined) = set.join_next().await {
+                        match joined {
+                            Ok(Ok((index, Some(hit)))) => indexed.push((index, hit)),
+                            Ok(Ok((_, None))) => {}
+                            Ok(Err(error)) => {
+                                set.abort_all();
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                set.abort_all();
+                                return Err(format!("The request was interrupted: {error}"));
+                            }
                         }
                     }
-                    Ok(found)
+                    indexed.sort_by_key(|(index, _)| *index);
+                    Ok(indexed.into_iter().map(|(_, hit)| hit).collect())
                 })
                 .await
             }
@@ -1572,7 +1628,13 @@ impl Requests {
             let region = bucket_region(&core, &profile_id, &bucket).await;
             with_profile(
                 profile_id.clone(),
-                bucket_admin::bucket_versioning(bucket, Some(region), profile_id, core.profiles()),
+                bucket_admin::bucket_versioning(
+                    bucket,
+                    Some(region),
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
             )
             .await
             .map_err(|error| error.to_string())
@@ -1597,6 +1659,7 @@ impl Requests {
                     enabled,
                     profile_id,
                     core.profiles(),
+                    core.s3(),
                 ),
             )
             .await
@@ -1620,6 +1683,7 @@ impl Requests {
                     Some(region),
                     profile_id,
                     core.profiles(),
+                    core.s3(),
                 ),
             )
             .await
@@ -1648,6 +1712,7 @@ impl Requests {
                     expected,
                     profile_id,
                     core.profiles(),
+                    core.s3(),
                 ),
             )
             .await
@@ -2122,6 +2187,15 @@ impl Requests {
         .await
     }
 
+    /// Reads one connection's `cache_identity()` directly from memory without
+    /// touching the system keychain or cloning other profiles.
+    pub async fn profile_cache_identity(&self, id: String) -> Result<Option<String>, String> {
+        self.run(
+            move |core| async move { Ok(core.profiles().read().await.profile_cache_identity(&id)) },
+        )
+        .await
+    }
+
     /// Loads one page of a location. `token` continues an earlier page;
     /// `fresh` bypasses the backend's listing cache.
     pub async fn list(
@@ -2135,11 +2209,7 @@ impl Requests {
             Location::Local(_) if self.closing.load(Ordering::Acquire) => Err(CLOSING.to_string()),
             Location::Local(path) => self
                 .runtime
-                .spawn_blocking(move || {
-                    let mut page = list_local(&path)?;
-                    sort_entries(&mut page.entries, sort);
-                    Ok(page)
-                })
+                .spawn_blocking(move || list_local_sorted(&path, sort))
                 .await
                 .map_err(|error| format!("The request was interrupted: {error}"))?,
             Location::Buckets { profile_id } => {
@@ -2160,8 +2230,7 @@ impl Requests {
                         })
                         .collect();
                     // Every bucket arrives at once, so the order the user
-                    // chose can be applied here.
-                    entries.sort_by(display_order);
+                    // chose can be applied in one pass.
                     sort_entries(&mut entries, sort);
                     Ok(Page {
                         entries,
@@ -2262,8 +2331,8 @@ fn object_page(prefix: &str, listed: objects::ListObjectsResult) -> Page {
     }
 }
 
-/// Lists a folder on this computer, folders first.
-fn list_local(path: &Path) -> Result<Page, String> {
+/// Lists a folder on this computer, sorted once in the requested order.
+fn list_local_sorted(path: &Path, sort: Sort) -> Result<Page, String> {
     let read = std::fs::read_dir(path).map_err(|error| error.to_string())?;
     let mut entries = Vec::new();
     for item in read {
@@ -2291,11 +2360,17 @@ fn list_local(path: &Path) -> Result<Page, String> {
             prefix: None,
         });
     }
-    entries.sort_by(display_order);
+    sort_entries(&mut entries, sort);
     Ok(Page {
         entries,
         next_token: None,
     })
+}
+
+/// Lists a folder on this computer, folders first in default name order.
+#[cfg(test)]
+fn list_local(path: &Path) -> Result<Page, String> {
+    list_local_sorted(path, Sort::default())
 }
 
 /// Formats a file time in UTC in the same shape storage services use.
@@ -2437,14 +2512,19 @@ impl crate::moves::MoveBackend for Requests {
             .wait(self.transfer_job(id.to_string()))?
             .ok_or_else(|| "The transfer was removed.".to_string())?;
         Ok(match job.status {
-            TransferStatus::Pending | TransferStatus::InProgress | TransferStatus::Paused => {
-                Transfer::Running
+            TransferStatus::Pending | TransferStatus::InProgress => Transfer::Running,
+            TransferStatus::Paused => Transfer::Paused,
+            TransferStatus::Completed => {
+                crate::auto_retry::forget(id);
+                Transfer::Completed {
+                    result_etag: job.result_etag,
+                }
             }
-            TransferStatus::Completed => Transfer::Completed {
-                result_etag: job.result_etag,
-            },
             TransferStatus::Failed(error) => Transfer::Failed(error),
-            TransferStatus::Cancelled => Transfer::Cancelled,
+            TransferStatus::Cancelled => {
+                crate::auto_retry::forget(id);
+                Transfer::Cancelled
+            }
         })
     }
 
