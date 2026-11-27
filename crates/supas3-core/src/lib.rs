@@ -152,6 +152,7 @@ impl Core {
             scheduler.abort();
             let _ = scheduler.await;
         }
+        commands::jobs::abort_launches(&self.jobs).await;
 
         // Transfers that can go on later are paused, keeping what they sent;
         // the rest are cancelled.
@@ -184,16 +185,22 @@ impl Core {
         // so files and locks are free even while other references to the
         // `Core` are still alive.
         self.app.clear_managed();
+        credentials::keychain::clear_session_secrets(&self.data_dir);
         // The saved-jobs store holds its own file lock; let go of it too, so
         // the data can be reopened while this `Core` value is still alive.
         *self.jobs.lock().await = JobStore::unavailable(
             self.data_dir.join("saved-jobs.json"),
             "The backend has been shut down.".into(),
         );
-        self.instance_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        // Only release the instance lock early when no background transfer is
+        // still winding down and writing to the journal; otherwise keep it
+        // until the process exits or `Core` is dropped.
+        if unfinished == 0 {
+            self.instance_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+        }
         unfinished
     }
 
@@ -234,16 +241,22 @@ impl Core {
 fn lock_data_dir(default_config_dir: &Path) -> error::Result<std::fs::File> {
     let data_dir = credentials::data_dir(default_config_dir.to_path_buf());
     std::fs::create_dir_all(&data_dir)?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(data_dir.join("instance.lock"))?;
-    file.try_lock().map_err(|_| {
-        error::AppError::ConfigError(format!(
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(data_dir.join("instance.lock"))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => error::AppError::ConfigError(format!(
             "supaS3 is already running with the data in {}. Close the other window first.",
             data_dir.display()
-        ))
+        )),
+        std::fs::TryLockError::Error(io_error) => {
+            error::AppError::IoError(format!("Could not lock {}: {io_error}", data_dir.display()))
+        }
     })?;
     Ok(file)
 }

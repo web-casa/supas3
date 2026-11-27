@@ -247,7 +247,10 @@ pub async fn attributes(
             .send()
             .await
             .map_err(|e| AppError::S3Error(s3_error_message(&e)))?;
-        if head.e_tag() != Some(expected) {
+        if !head
+            .e_tag()
+            .is_some_and(|etag| crate::s3::same_etag(etag, expected))
+        {
             return Err(io_error(
                 "Destination changed since preview. Preview again.",
             ));

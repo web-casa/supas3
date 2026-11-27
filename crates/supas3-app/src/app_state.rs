@@ -42,16 +42,22 @@ impl AppBackend {
         cx.try_global::<Self>()?.start_error.clone()
     }
 
-    /// Stops the backend before the process exits.
+    /// Stops the backend synchronously. Kept for tests that tear down a
+    /// backend inside a single test turn.
+    #[cfg(test)]
     pub fn shutdown(cx: &mut App) {
-        if let Some(mut backend) = cx
-            .try_global::<Self>()
+        if let Some(mut backend) = Self::take(cx) {
+            backend.shutdown();
+        }
+    }
+
+    /// Takes ownership of the running backend, leaving `None` so subsequent
+    /// requests and duplicate shutdowns are no-ops.
+    pub fn take(cx: &mut App) -> Option<Backend> {
+        cx.try_global::<Self>()
             .is_some()
             .then(|| cx.global_mut::<Self>().backend.take())
             .flatten()
-        {
-            backend.shutdown();
-        }
     }
 }
 

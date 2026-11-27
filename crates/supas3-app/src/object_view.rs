@@ -35,19 +35,40 @@ pub enum ObjectViewEvent {
     CloseRequested,
 }
 
+/// Compares the editor's rope against the last saved text without allocating
+/// a full copy of the buffer on every check.
+fn rope_equals(rope: &gpui_kit::base::input::Rope, saved: &str) -> bool {
+    if rope.len() != saved.len() {
+        return false;
+    }
+    let mut rest = saved.as_bytes();
+    for chunk in rope.chunks() {
+        let bytes = chunk.as_bytes();
+        if !rest.starts_with(bytes) {
+            return false;
+        }
+        rest = &rest[bytes.len()..];
+    }
+    rest.is_empty()
+}
+
 enum Body {
     Loading,
     Text {
         input: Entity<TextareaState>,
         /// The content as last read or saved; edits are compared with it.
         saved: SharedString,
+        /// Cached comparison against `saved`, updated on edits and saves.
+        dirty: bool,
         /// What the object must still have for a save to go through.
         etag: Option<String>,
         _changes: Subscription,
     },
     Image {
-        image: Arc<Image>,
-        /// Width and height in pixels.
+        /// Decoded bitmap with EXIF orientation applied; explicitly dropped
+        /// when this view closes so its GPU texture does not leak.
+        image: Arc<RenderImage>,
+        /// Width and height in pixels after orientation.
         size: (u32, u32),
     },
     /// Nothing is shown, for a reason that is not an error.
@@ -99,6 +120,12 @@ impl ObjectView {
                 Body::Loading
             }
         };
+        cx.on_release(|view: &mut Self, cx| {
+            if let Body::Image { image, .. } = &view.body {
+                cx.drop_image(image.clone(), None);
+            }
+        })
+        .detach();
         Self {
             file,
             body,
@@ -158,17 +185,22 @@ impl ObjectView {
                             let handle = input.focus_handle(cx);
                             window.focus(&handle, cx);
                         }
-                        let changes = cx.subscribe(&input, |view, _, event: &InputEvent, cx| {
-                            if matches!(event, InputEvent::Change) {
-                                view.save_error = None;
-                                // Typing on means the question is moot.
-                                view.confirming_discard = false;
-                                cx.notify();
-                            }
-                        });
+                        let changes =
+                            cx.subscribe(&input, |view, input, event: &InputEvent, cx| {
+                                if matches!(event, InputEvent::Change) {
+                                    view.save_error = None;
+                                    // Typing on means the question is moot.
+                                    view.confirming_discard = false;
+                                    if let Body::Text { saved, dirty, .. } = &mut view.body {
+                                        *dirty = !rope_equals(input.read(cx).text(), saved);
+                                    }
+                                    cx.notify();
+                                }
+                            });
                         Body::Text {
                             input,
                             saved,
+                            dirty: false,
                             etag: text.etag,
                             _changes: changes,
                         }
@@ -185,43 +217,76 @@ impl ObjectView {
         let Some(requests) = AppBackend::requests(cx) else {
             return;
         };
+        let svg_renderer = cx.svg_renderer();
         cx.spawn_in(window, async move |view, cx| {
             let result = requests.read_image(file).await;
             let body = match result {
                 Ok(bytes) => {
-                    // Look at the header only; decoding happens when drawn.
-                    let dimensions = cx
+                    // Validate container and header dimensions before full
+                    // decoding, then decode off the UI thread so EXIF
+                    // orientation is applied and GPU upload sees real pixels.
+                    enum Decoded {
+                        UnsupportedForm,
+                        TooManyPixels,
+                        Unreadable,
+                        Ready(Arc<RenderImage>, (u32, u32)),
+                    }
+                    let decoded = cx
                         .background_executor()
                         .spawn(async move {
-                            let size = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                            if !image_container_is_supported(kind, &bytes) {
+                                return Decoded::UnsupportedForm;
+                            }
+                            let dimensions = image::ImageReader::new(std::io::Cursor::new(&bytes))
                                 .with_guessed_format()
                                 .ok()
                                 .and_then(|reader| reader.into_dimensions().ok());
-                            (bytes, size)
-                        })
-                        .await;
-                    match dimensions {
-                        (bytes, _) if !image_container_is_supported(kind, &bytes) => {
-                            Body::Note(t!("view.image_form_unsupported").into_owned())
-                        }
-                        (bytes, Some((width, height))) if image_fits(width, height) => {
+                            let Some((header_width, header_height)) = dimensions else {
+                                return Decoded::Unreadable;
+                            };
+                            if !image_fits(header_width, header_height) {
+                                return Decoded::TooManyPixels;
+                            }
                             let format = match kind {
                                 ImageKind::Png => ImageFormat::Png,
                                 ImageKind::Jpeg => ImageFormat::Jpeg,
                                 ImageKind::Webp => ImageFormat::Webp,
                             };
-                            Body::Image {
-                                image: Arc::new(Image::from_bytes(format, bytes)),
-                                size: (width, height),
+                            let raw = Image::from_bytes(format, bytes);
+                            match raw.to_image_data(svg_renderer) {
+                                Ok(render_image) => {
+                                    let frame_size = render_image.size(0);
+                                    let width = u32::try_from(frame_size.width.0).unwrap_or(0);
+                                    let height = u32::try_from(frame_size.height.0).unwrap_or(0);
+                                    let size = if width > 0 && height > 0 {
+                                        (width, height)
+                                    } else {
+                                        (header_width, header_height)
+                                    };
+                                    Decoded::Ready(render_image, size)
+                                }
+                                Err(_) => Decoded::Unreadable,
                             }
+                        })
+                        .await;
+                    match decoded {
+                        Decoded::UnsupportedForm => {
+                            Body::Note(t!("view.image_form_unsupported").into_owned())
                         }
-                        (_, Some(_)) => Body::Note(t!("view.image_too_many_pixels").into_owned()),
-                        (_, None) => Body::Note(t!("view.image_unreadable").into_owned()),
+                        Decoded::TooManyPixels => {
+                            Body::Note(t!("view.image_too_many_pixels").into_owned())
+                        }
+                        Decoded::Unreadable => Body::Note(t!("view.image_unreadable").into_owned()),
+                        Decoded::Ready(image, size) => Body::Image { image, size },
                     }
                 }
                 Err(error) => Body::Failed(error),
             };
             let _ = view.update_in(cx, |view, window, cx| {
+                // Drop any previously held GPU image before replacing `body`.
+                if let Body::Image { image, .. } = &view.body {
+                    cx.drop_image(image.clone(), Some(window));
+                }
                 // The zoom keys work once the picture is there.
                 if matches!(body, Body::Image { .. }) && !view.in_tab {
                     window.focus(&view.focus, cx);
@@ -234,9 +299,9 @@ impl ObjectView {
     }
 
     /// Whether the text has edits that were not saved.
-    pub fn is_dirty(&self, cx: &App) -> bool {
+    pub fn is_dirty(&self, _cx: &App) -> bool {
         match &self.body {
-            Body::Text { input, saved, .. } => input.read(cx).value() != *saved,
+            Body::Text { dirty, .. } => *dirty,
             _ => false,
         }
     }
@@ -257,7 +322,7 @@ impl ObjectView {
             return;
         }
         if let Body::Text { input, .. } = &self.body {
-            if input.read(cx).value().len() as u64 > TEXT_LIMIT {
+            if input.read(cx).text().len() as u64 > TEXT_LIMIT {
                 self.save_error = Some(
                     t!("view.too_large_to_save", limit = format_size(TEXT_LIMIT)).into_owned(),
                 );
@@ -290,9 +355,17 @@ impl ObjectView {
                 view.saving = false;
                 match result {
                     Ok(new_etag) => {
-                        if let Body::Text { saved, etag, .. } = &mut view.body {
+                        if let Body::Text {
+                            input,
+                            saved,
+                            dirty,
+                            etag,
+                            ..
+                        } = &mut view.body
+                        {
                             // Edits typed while saving stay unsaved.
                             *saved = content;
+                            *dirty = !rope_equals(input.read(cx).text(), saved);
                             *etag = new_etag;
                         }
                         cx.emit(ObjectViewEvent::Saved);
@@ -380,7 +453,7 @@ impl ObjectView {
 
     fn render_image(
         &self,
-        image: &Arc<Image>,
+        image: &Arc<RenderImage>,
         size: (u32, u32),
         height: Pixels,
         cx: &mut Context<Self>,
@@ -392,7 +465,7 @@ impl ObjectView {
         // over all of it.
         let picture = match zoom {
             Zoom::Fit => h_flex().size_full().justify_center().child(
-                img(image.clone())
+                img(ImageSource::Render(image.clone()))
                     .max_w_full()
                     .max_h_full()
                     .object_fit(ObjectFit::ScaleDown),
@@ -406,7 +479,7 @@ impl ObjectView {
                     .h(px(height.max(area_height)))
                     .justify_center()
                     .child(
-                        img(image.clone())
+                        img(ImageSource::Render(image.clone()))
                             .flex_shrink_0()
                             .w(px(width))
                             .h(px(height)),
@@ -641,5 +714,23 @@ impl Render for ObjectView {
                         )
                     })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rope_equals;
+    use gpui_kit::base::input::Rope;
+
+    #[test]
+    fn rope_equals_checks_content_across_chunks_and_multibyte_text() {
+        let large = "第一行数据\n".repeat(4000);
+        let rope = Rope::from(large.as_str());
+        assert!(rope_equals(&rope, &large));
+        let mut altered = large.clone();
+        altered.pop();
+        altered.push('!');
+        assert!(!rope_equals(&rope, &altered));
+        assert!(!rope_equals(&rope, &large[..large.len() - 1]));
     }
 }

@@ -85,7 +85,9 @@ pub async fn stage(
             aws_sdk_s3::error::DisplayErrorContext(&e)
         ))
     })?;
-    if output.e_tag() != Some(source.etag.as_str())
+    if !output
+        .e_tag()
+        .is_some_and(|etag| crate::s3::same_etag(etag, &source.etag))
         || output.content_length() != Some(source.size as i64)
         || source
             .version_id

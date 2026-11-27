@@ -1,12 +1,13 @@
 use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use uuid::Uuid;
 
 const PROFILES_FILE: &str = "profiles.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum CredentialType {
     /// Use environment variables (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY)
@@ -31,7 +32,51 @@ pub enum CredentialType {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl fmt::Debug for CredentialType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Environment => f.write_str("Environment"),
+            Self::SharedConfig { profile_name } => f
+                .debug_struct("SharedConfig")
+                .field("profile_name", profile_name)
+                .finish(),
+            Self::Manual {
+                access_key_id,
+                secret_access_key,
+            } => f
+                .debug_struct("Manual")
+                .field("access_key_id", access_key_id)
+                .field(
+                    "secret_access_key",
+                    &if secret_access_key.is_empty() {
+                        ""
+                    } else {
+                        "[redacted]"
+                    },
+                )
+                .finish(),
+            Self::CustomEndpoint {
+                endpoint_url,
+                access_key_id,
+                secret_access_key,
+            } => f
+                .debug_struct("CustomEndpoint")
+                .field("endpoint_url", endpoint_url)
+                .field("access_key_id", access_key_id)
+                .field(
+                    "secret_access_key",
+                    &if secret_access_key.is_empty() {
+                        ""
+                    } else {
+                        "[redacted]"
+                    },
+                )
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
     /// Compatibility settings for custom endpoints; ignored for AWS profiles.
     #[serde(default)]
@@ -57,7 +102,45 @@ pub struct Profile {
     pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile")
+            .field("compat", &self.compat)
+            .field("public_urls", &self.public_urls)
+            .field("id", &self.id)
+            .field("secret_ref", &self.secret_ref)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("name", &self.name)
+            .field("credential_type", &self.credential_type)
+            .field("region", &self.region)
+            .field("is_default", &self.is_default)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 impl Profile {
+    /// Returns a copy with in-memory secret material cleared, matching what is
+    /// persisted on disk and returned by `list_profiles`.
+    pub(crate) fn without_secrets(&self) -> Self {
+        let mut stripped = self.clone();
+        stripped.session_token = None;
+        match &mut stripped.credential_type {
+            CredentialType::Manual {
+                secret_access_key, ..
+            }
+            | CredentialType::CustomEndpoint {
+                secret_access_key, ..
+            } => secret_access_key.clear(),
+            _ => {}
+        }
+        stripped
+    }
+
     pub fn cache_identity(&self) -> String {
         format!(
             "{}:{}",
@@ -330,7 +413,7 @@ impl ProfileManager {
 
         self.data
             .profiles
-            .insert(profile.id.clone(), profile.clone());
+            .insert(profile.id.clone(), profile.without_secrets());
         self.sync_default_flags();
         if let Err(error) = self.commit(previous) {
             self.remove_secret(&profile);
@@ -439,7 +522,9 @@ impl ProfileManager {
         self.store_secret(&profile)?;
 
         self.queue_secret_cleanup(&existing_profile);
-        self.data.profiles.insert(id.to_string(), profile.clone());
+        self.data
+            .profiles
+            .insert(id.to_string(), profile.without_secrets());
         self.sync_default_flags();
         if let Err(error) = self.commit(previous) {
             self.remove_secret(&profile);
@@ -447,7 +532,7 @@ impl ProfileManager {
         }
 
         self.cleanup_pending_secrets();
-        Ok(self.hydrate_profile(profile))
+        Ok(self.hydrate_profile(profile.without_secrets()))
     }
 
     pub async fn delete_profile(&mut self, id: &str) -> Result<()> {
@@ -1140,5 +1225,47 @@ mod tests {
             .to_string()
             .contains("Enter a secret access key"));
         assert!(manager.load_secret(&created).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn profile_debug_and_list_profiles_never_expose_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = ProfileManager::new(dir.path().to_path_buf(), true).unwrap();
+        let mut profile = Profile::new(
+            "Sensitive".into(),
+            CredentialType::CustomEndpoint {
+                endpoint_url: "https://storage.example".into(),
+                access_key_id: "AK-PUBLIC".into(),
+                secret_access_key: "SK-VERY-SECRET".into(),
+            },
+            Some("us-east-1".into()),
+        );
+        profile.session_token = Some("TOK-VERY-SECRET".into());
+
+        let debug = format!("{profile:?}");
+        assert!(debug.contains("AK-PUBLIC"));
+        assert!(!debug.contains("SK-VERY-SECRET"));
+        assert!(!debug.contains("TOK-VERY-SECRET"));
+
+        let added = manager.add_profile(profile).await.unwrap();
+        let listed = manager.list_profiles().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].session_token.is_none());
+        match &listed[0].credential_type {
+            CredentialType::CustomEndpoint {
+                secret_access_key, ..
+            } => assert!(secret_access_key.is_empty()),
+            other => panic!("unexpected credential type: {other:?}"),
+        }
+
+        // Fetching a specific profile still hydrates both the secret and token.
+        let hydrated = manager.get_profile(&added.id).await.unwrap();
+        assert_eq!(hydrated.session_token.as_deref(), Some("TOK-VERY-SECRET"));
+        match &hydrated.credential_type {
+            CredentialType::CustomEndpoint {
+                secret_access_key, ..
+            } => assert_eq!(secret_access_key, "SK-VERY-SECRET"),
+            other => panic!("unexpected credential type: {other:?}"),
+        }
     }
 }

@@ -6,7 +6,7 @@
 
 use crate::tasks::{Task, TaskKind, TaskOrigin, TaskState};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
@@ -38,6 +38,8 @@ pub struct JobContext {
     label: JobLabel,
     created_at: i64,
     cancel: Arc<AtomicBool>,
+    last_processed: AtomicU64,
+    last_total: AtomicU64,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -50,6 +52,8 @@ impl JobContext {
 
     /// Reports how much is done, in whatever unit `total` uses.
     pub fn progress(&self, processed: u64, total: u64) {
+        self.last_processed.store(processed, Ordering::Relaxed);
+        self.last_total.store(total, Ordering::Relaxed);
         self.report(TaskState::Running, processed, total);
     }
 
@@ -70,6 +74,7 @@ impl JobContext {
             pausable: false,
             kept: false,
             origin: TaskOrigin::App,
+            affected: Vec::new(),
             created_at: self.created_at,
         };
         let mut shared = lock(&self.shared);
@@ -116,11 +121,13 @@ impl AppJobs {
             label,
             created_at: now_millis(),
             cancel,
+            last_processed: AtomicU64::new(0),
+            last_total: AtomicU64::new(total),
             shared: self.shared.clone(),
         };
         context.report(TaskState::Queued, 0, total);
         let shared = self.shared.clone();
-        std::thread::Builder::new()
+        let spawn_result = std::thread::Builder::new()
             .name("supas3-job".into())
             .spawn(move || {
                 context.progress(0, total);
@@ -132,17 +139,19 @@ impl AppJobs {
                     Ok(Err(JobError::Failed(message))) => TaskState::Failed(message),
                     Err(_) => TaskState::Failed("The job stopped unexpectedly.".into()),
                 };
-                let (processed, total) = {
-                    let shared = lock(&shared);
-                    shared
-                        .changed
-                        .get(&context.id)
-                        .map_or((0, total), |task| (task.processed, task.total))
-                };
-                context.report(state, processed, total);
+                let processed = context.last_processed.load(Ordering::Relaxed);
+                let final_total = context.last_total.load(Ordering::Relaxed);
+                context.report(state, processed, final_total);
                 lock(&shared).cancels.remove(&context.id);
-            })
-            .expect("a thread can be started");
+            });
+        if let Err(error) = spawn_result {
+            log::error!("could not start background job {id}: {error}");
+            let mut shared = lock(&self.shared);
+            shared.cancels.remove(&id);
+            if let Some(task) = shared.changed.get_mut(&id) {
+                task.state = TaskState::Failed(format!("Could not start job: {error}"));
+            }
+        }
         id
     }
 
@@ -244,5 +253,32 @@ mod tests {
         });
         jobs.cancel(&id);
         assert_eq!(wait(&jobs, &id).state, TaskState::Cancelled);
+    }
+
+    #[test]
+    fn final_progress_survives_a_collect_drain_before_the_job_ends() {
+        use std::sync::{Arc, Barrier};
+        let jobs = AppJobs::default();
+        let reported = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let r = reported.clone();
+        let p = proceed.clone();
+        let id = jobs.start(label(), 0, move |job| {
+            job.progress(42, 100);
+            r.wait();
+            p.wait();
+            Err(JobError::Failed("stopped mid-way".into()))
+        });
+        reported.wait();
+        // Draining `changed` while the job is running must not zero out its
+        // final reported progress.
+        let drained = jobs.collect();
+        assert!(drained
+            .iter()
+            .any(|task| task.id == id && (task.processed, task.total) == (42, 100)));
+        proceed.wait();
+        let ended = wait(&jobs, &id);
+        assert_eq!(ended.state, TaskState::Failed("stopped mid-way".into()));
+        assert_eq!((ended.processed, ended.total), (42, 100));
     }
 }

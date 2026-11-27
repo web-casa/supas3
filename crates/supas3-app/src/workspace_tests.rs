@@ -43,7 +43,7 @@ fn open_with(
             cx.new(|cx| Workspace::new(Settings::default(), events, window, cx))
         })
         .expect("open test window");
-        (window.into(), workspace)
+        (window, workspace)
     })
 }
 
@@ -84,7 +84,7 @@ fn region(
 }
 
 #[gpui_kit::test]
-async fn tab_moves_between_the_sidebar_and_the_panes(cx: &mut TestAppContext) {
+async fn f6_moves_between_regions_and_tab_stays_inside_details_and_tasks(cx: &mut TestAppContext) {
     let (window, workspace) = open(cx);
     cx.update_window(window, |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -102,12 +102,12 @@ async fn tab_moves_between_the_sidebar_and_the_panes(cx: &mut TestAppContext) {
         cx.run_until_parked();
         region(cx, window, &workspace)
     };
-    // Tab goes round: sidebar, left pane, right pane, transfer list.
+    // F6 goes round: sidebar, left pane, right pane, transfer list.
     let forwards: Vec<_> = (1..=4).map(|step| Some((start + step) % 4)).collect();
-    let seen: Vec<_> = (0..4).map(|_| press(cx, "tab")).collect();
+    let seen: Vec<_> = (0..4).map(|_| press(cx, "f6")).collect();
     assert_eq!(seen, forwards);
     let backwards: Vec<_> = (1..=4).map(|step| Some((start + 4 - step) % 4)).collect();
-    let seen: Vec<_> = (0..4).map(|_| press(cx, "shift-tab")).collect();
+    let seen: Vec<_> = (0..4).map(|_| press(cx, "shift-f6")).collect();
     assert_eq!(seen, backwards);
     // With the details panel open, it is on the way too, after the panes.
     cx.update_window(window, |_, window, cx| {
@@ -118,11 +118,21 @@ async fn tab_moves_between_the_sidebar_and_the_panes(cx: &mut TestAppContext) {
     let mut seen = Vec::new();
     while seen.last() != Some(&Some(2)) {
         assert!(seen.len() < 10, "never reached the right pane: {seen:?}");
-        seen.push(press(cx, "tab"));
+        seen.push(press(cx, "f6"));
     }
+    // Tab inside a pane's DataTable still moves to the next region instead of
+    // stepping between table columns.
     assert_eq!(press(cx, "tab"), Some(4));
-    assert_eq!(press(cx, "tab"), Some(3));
-    assert_eq!(press(cx, "shift-tab"), Some(4));
+    // Inside the details panel, Tab is no longer hijacked to jump regions.
+    assert_ne!(press(cx, "tab"), Some(3));
+    // F6 still advances to the transfer list and Shift+F6 steps back.
+    cx.update_window(window, |_, window, cx| {
+        let details = workspace.read(cx).details.read(cx).focus_handle();
+        window.focus(&details, cx);
+    })
+    .unwrap();
+    assert_eq!(press(cx, "f6"), Some(3));
+    assert_eq!(press(cx, "shift-f6"), Some(4));
     cx.update_window(window, |_, window, cx| {
         workspace.update(cx, |workspace, cx| workspace.toggle_details(window, cx))
     })
@@ -133,10 +143,10 @@ async fn tab_moves_between_the_sidebar_and_the_panes(cx: &mut TestAppContext) {
     let mut seen = Vec::new();
     while seen.last() != Some(&Some(1)) {
         assert!(seen.len() < 10, "never reached the left pane: {seen:?}");
-        seen.push(press(cx, "tab"));
+        seen.push(press(cx, "f6"));
     }
     cx.update(|cx| assert_eq!(workspace.read(cx).active, Side::Left));
-    assert_eq!(press(cx, "tab"), Some(2));
+    assert_eq!(press(cx, "f6"), Some(2));
     cx.update(|cx| assert_eq!(workspace.read(cx).active, Side::Right));
 }
 
@@ -229,7 +239,8 @@ async fn on_this_computer_filter_new_folder_and_move_work(cx: &mut TestAppContex
     .unwrap();
     until(cx, "the row menu to close", |cx| !dialog_open(cx));
 
-    // Filter: only the loaded rows whose names match stay.
+    // Filter: only the loaded rows whose names match stay, and Escape returns
+    // focus to the pane's table.
     cx.update(|cx| workspace.update(cx, |workspace, _| workspace.active = Side::Left));
     cx.update_window(window, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
@@ -239,6 +250,14 @@ async fn on_this_computer_filter_new_folder_and_move_work(cx: &mut TestAppContex
     })
     .unwrap();
     until(cx, "the filter", |cx| shown(cx, Side::Left) == (1, 3));
+    cx.update_window(window, |_, window, cx| {
+        window.press("escape", cx);
+    })
+    .unwrap();
+    until(cx, "the filter to clear", |cx| {
+        shown(cx, Side::Left) == (3, 3)
+    });
+    assert_eq!(region(cx, window, &workspace), Some(1));
 
     // New folder, named in its dialog.
     cx.update_window(window, |_, window, cx| {
@@ -298,6 +317,6 @@ async fn on_this_computer_filter_new_folder_and_move_work(cx: &mut TestAppContex
         "alpha.txt"
     );
 
-    cx.update(|cx| AppBackend::shutdown(cx));
+    cx.update(AppBackend::shutdown);
     let _ = std::fs::remove_dir_all(root);
 }

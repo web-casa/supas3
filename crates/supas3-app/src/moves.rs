@@ -348,7 +348,11 @@ fn upload_item(
         let matches = matches!(
             (&result_etag, &stored),
             (Some(written), Ok(Some(found)))
-                if found.etag.as_deref() == Some(written.as_str()) && found.size == before.size
+                if found
+                    .etag
+                    .as_deref()
+                    .is_some_and(|etag| supas3_core::s3::same_etag(etag, written))
+                    && found.size == before.size
         );
         if !matches {
             kept(report, &name, reason::UNVERIFIED, "");
@@ -592,7 +596,11 @@ fn across_item(
             let matches = matches!(
                 (&result_etag, &stored),
                 (Some(written), Ok(Some(found)))
-                    if found.etag.as_deref() == Some(written.as_str()) && found.size == object.size
+                    if found
+                        .etag
+                        .as_deref()
+                        .is_some_and(|etag| supas3_core::s3::same_etag(etag, written))
+                        && found.size == object.size
             );
             if !matches {
                 kept(report, &object.key, reason::UNVERIFIED, "");

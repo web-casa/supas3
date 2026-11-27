@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1
+
+- Transfers no longer run past the configured concurrency limit or stall if a worker stops unexpectedly; clearing finished transfers keeps paused and resumable items.
+- Copying or moving a folder to a destination path without a trailing slash no longer creates misnamed keys, and overwrite checks match ETags consistently regardless of quoting.
+- Image previews follow EXIF orientation and release GPU texture memory when closed or replaced; unsaved-change checks in the text editor no longer copy the entire document on every edit.
+- Quitting the app, saving preferences and bookmarks, dropping files, and checking version downloads no longer block the interface thread.
+- Large batches of transfers coalesce folder refreshes instead of triggering repeated listings.
+- Empty filler rows in the file table can no longer start a drag, and non-ASCII timestamps from custom S3 services no longer crash formatting.
+- `F6` / `Shift+F6` (and `Ctrl+Tab` / `Ctrl+Shift+Tab` on macOS) switch between the sidebar, panes, details panel and transfer list, leaving `Tab` free to move across controls inside the details panel and transfer list.
+- Access keys and session tokens are omitted from debug output and profile listings, session-only secrets are cleared from memory on exit, and the background job scheduler stays idle without polling when no scheduled jobs are enabled.
+
 ## 0.3.0
 
 - Copy the address of files, folders and buckets, or the public web address of files, to the clipboard.

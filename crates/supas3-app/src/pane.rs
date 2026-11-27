@@ -118,6 +118,10 @@ pub struct Pane {
     filter_input: Entity<InputState>,
     /// The filter bar is shown.
     filtering: bool,
+    /// Coalesces automatic reloads during bulk transfers so listings are not
+    /// re-fetched every 200 ms.
+    refresh_timer: Option<Task<()>>,
+    last_auto_refresh: Option<std::time::Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -159,6 +163,8 @@ impl Pane {
             editing_path: false,
             filter_input,
             filtering: false,
+            refresh_timer: None,
+            last_auto_refresh: None,
             _subscriptions: subscriptions,
         };
         for (location, sort) in layout.tabs.into_iter().zip(layout.sorts) {
@@ -631,6 +637,41 @@ impl Pane {
         }
     }
 
+    /// Whether a change in `changed` can affect what `shown` lists (either
+    /// the same folder or a descendant folder created inside it).
+    fn location_touches(shown: &Location, changed: &Location) -> bool {
+        match (shown, changed) {
+            (Location::Local(shown), Location::Local(changed)) => {
+                changed == shown || changed.starts_with(shown)
+            }
+            (
+                Location::Objects {
+                    profile_id: shown_profile,
+                    bucket: shown_bucket,
+                    prefix: shown_prefix,
+                },
+                Location::Objects {
+                    profile_id: changed_profile,
+                    bucket: changed_bucket,
+                    prefix: changed_prefix,
+                },
+            ) => {
+                shown_profile == changed_profile
+                    && shown_bucket == changed_bucket
+                    && (shown_prefix.is_empty() || changed_prefix.starts_with(shown_prefix))
+            }
+            (
+                Location::Buckets {
+                    profile_id: shown_profile,
+                },
+                Location::Buckets {
+                    profile_id: changed_profile,
+                },
+            ) => shown_profile == changed_profile,
+            _ => false,
+        }
+    }
+
     /// Notes that what a location holds has changed, and reloads the tabs
     /// showing it. `location` of `None` means any location may have changed.
     /// A tab that is loading or has marked rows is reloaded later, when that
@@ -648,6 +689,7 @@ impl Pane {
             }
         }
         if now {
+            self.refresh_timer = None;
             let tab = &self.tabs[self.active];
             if tab.stale {
                 let id = tab.id;
@@ -656,6 +698,56 @@ impl Pane {
             }
         }
         self.reload_stale(cx);
+    }
+
+    /// Marks tabs touched by completed transfers as stale and reloads the
+    /// active tab at most once per 1.5 s while a batch is still running, or
+    /// immediately once the batch has settled.
+    pub fn locations_changed(
+        &mut self,
+        locations: Option<&[Location]>,
+        settled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in &mut self.tabs {
+            let matches = match locations {
+                None => true,
+                Some(list) => list
+                    .iter()
+                    .any(|changed| Self::location_touches(tab.history.current(), changed)),
+            };
+            if matches {
+                tab.stale = true;
+            }
+        }
+        let tab = &self.tabs[self.active];
+        let marked = tab.table.read(cx).delegate().marked_count();
+        if !tab.stale || tab.listing.is_busy() || marked > 0 {
+            return;
+        }
+        const COALESCE: std::time::Duration = std::time::Duration::from_millis(1500);
+        let due_now = settled
+            || self
+                .last_auto_refresh
+                .is_none_or(|last| last.elapsed() >= COALESCE);
+        if due_now {
+            self.refresh_timer = None;
+            self.last_auto_refresh = Some(std::time::Instant::now());
+            self.reload_stale(cx);
+        } else if self.refresh_timer.is_none() {
+            let wait = self
+                .last_auto_refresh
+                .map(|last| COALESCE.saturating_sub(last.elapsed()))
+                .unwrap_or(COALESCE);
+            self.refresh_timer = Some(cx.spawn(async move |pane, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = pane.update(cx, |pane, cx| {
+                    pane.refresh_timer = None;
+                    pane.last_auto_refresh = Some(std::time::Instant::now());
+                    pane.reload_stale(cx);
+                });
+            }));
+        }
     }
 
     /// Reloads the active tab if it is stale and reloading is safe.
@@ -914,6 +1006,7 @@ impl Pane {
         match keystroke.key.as_str() {
             "escape" if self.editing_path => {
                 self.editing_path = false;
+                self.focus(window, cx);
                 cx.notify();
             }
             _ if self.editing_path => return,
@@ -1047,6 +1140,7 @@ impl Pane {
         self.filter_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.apply_filter("", cx);
+        self.focus(window, cx);
     }
 
     /// Loads every remaining page, so the filter covers the whole location.
@@ -1114,16 +1208,20 @@ impl Pane {
         &mut self,
         input: &Entity<InputState>,
         event: &InputEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             InputEvent::PressEnter { .. } => {
                 let text = input.read(cx).value();
                 match self.location().resolve_path_text(&text) {
-                    Some(location) => self.open(location, cx),
+                    Some(location) => {
+                        self.open(location, cx);
+                        self.focus(window, cx);
+                    }
                     None => {
                         self.editing_path = false;
+                        self.focus(window, cx);
                         cx.notify();
                     }
                 }
@@ -1407,6 +1505,7 @@ impl Pane {
         let focus = tab.table.focus_handle(cx);
         match tab.listing.state() {
             LoadState::Failed(message) if empty => v_flex()
+                .key_context("DataTable")
                 .track_focus(&focus)
                 .size_full()
                 .items_center()
@@ -1433,6 +1532,7 @@ impl Pane {
                 )
                 .into_any_element(),
             LoadState::Loaded if empty => v_flex()
+                .key_context("DataTable")
                 .track_focus(&focus)
                 .size_full()
                 .items_center()
@@ -1458,6 +1558,7 @@ impl Pane {
                 if empty && tab.listed.as_ref() != Some(tab.history.current()) =>
             {
                 v_flex()
+                    .key_context("DataTable")
                     .track_focus(&focus)
                     .size_full()
                     .items_center()

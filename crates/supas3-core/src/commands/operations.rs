@@ -1002,11 +1002,17 @@ async fn copy_object_with_profile(
         log::info!("Found {} objects to copy in folder", all_keys.len());
         let has_folder_marker = all_keys.iter().any(|key| key == &source_key);
 
+        let destination_folder_key = if destination_key.ends_with('/') {
+            destination_key.clone()
+        } else {
+            format!("{}/", destination_key)
+        };
+
         // Copy each object individually
         for key in &all_keys {
             // Calculate destination key by replacing source prefix with destination prefix
             let relative_path = key.strip_prefix(&source_key).unwrap_or(key);
-            let new_key = format!("{}{}", destination_key, relative_path);
+            let new_key = format!("{}{}", destination_folder_key, relative_path);
 
             // Perform the copy using internal helper (non-recursive single file copy)
             copy_single_object(
@@ -1024,15 +1030,10 @@ async fn copy_object_with_profile(
 
         // Preserve explicitly-created empty folders without duplicating an existing marker.
         if !has_folder_marker {
-            let destination_marker = if destination_key.ends_with('/') {
-                destination_key
-            } else {
-                format!("{}/", destination_key)
-            };
             put_object_with_profile(
                 destination_bucket.clone(),
                 destination_region,
-                destination_marker,
+                destination_folder_key,
                 None,
                 active_profile.clone(),
                 s3_state,
@@ -1627,7 +1628,7 @@ async fn move_object_with_profile(
                 copied.push((key.clone(), etag));
             } else {
                 let relative_path = key.strip_prefix(&source_key).unwrap_or(key);
-                let new_key = format!("{}{}", destination_key, relative_path);
+                let new_key = format!("{}{}", destination_folder_key, relative_path);
 
                 let etag = copy_single_object(
                     &source_bucket,
@@ -1740,7 +1741,10 @@ pub(super) async fn save_object_text(
         .send()
         .await
         .map_err(|error| crate::error::AppError::S3Error(error.to_string()))?;
-    if head.e_tag() != Some(expected_etag) {
+    if !head
+        .e_tag()
+        .is_some_and(|etag| crate::s3::same_etag(etag, expected_etag))
+    {
         return Err(conflict());
     }
     if head.sse_customer_algorithm().is_some() {
@@ -3456,5 +3460,73 @@ mod folder_creation_tests {
         assert!(request.contains("content-length: 0\r\n"));
         assert!(request.contains("signedheaders=content-length;"));
         assert!(!request.contains("transfer-encoding: chunked"));
+    }
+
+    #[tokio::test]
+    async fn folder_copy_normalizes_missing_trailing_slash_on_destination() {
+        let list_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>bucket</Name>
+  <Prefix>src/</Prefix>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>src/nested.txt</Key>
+    <ETag>"abc"</ETag>
+    <Size>5</Size>
+  </Contents>
+</ListBucketResult>"#;
+        let copy_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CopyObjectResult><ETag>"abc"</ETag></CopyObjectResult>"#;
+        let unsupported = response(501, "", "<Error><Code>NotImplemented</Code></Error>");
+        let (endpoint, server) = scripted_endpoint(vec![
+            // 1. list_recursive
+            response(200, "Content-Type: application/xml\r\n", list_xml),
+            // 2. head_object(source)
+            response(200, "ETag: \"abc\"\r\nContent-Type: text/plain\r\n", ""),
+            // 3. get_object_acl(source) -> NotImplemented (ignored)
+            unsupported,
+            // 4. before_write(HEAD dest) -> 404 (not found)
+            response(404, "", ""),
+            // 5. copy_object -> must target /bucket/dest/nested.txt, NOT /bucket/destnested.txt
+            response(200, "Content-Type: application/xml\r\n", copy_xml),
+            // 6. put_object_with_profile for folder marker /bucket/dest/
+            response(200, "ETag: \"d41d8cd98f00b204e9800998ecf8427e\"\r\n", ""),
+        ])
+        .await;
+        let profile = Profile::new(
+            "Test".into(),
+            CredentialType::CustomEndpoint {
+                endpoint_url: endpoint,
+                access_key_id: "TEST".into(),
+                secret_access_key: "test-secret".into(),
+            },
+            Some("us-east-1".into()),
+        );
+        let state = Arc::new(RwLock::new(S3ClientManager::new()));
+        super::copy_object_with_profile(
+            "bucket".into(),
+            None,
+            "src/".into(),
+            "bucket".into(),
+            None,
+            "dest".into(),
+            profile,
+            &state,
+        )
+        .await
+        .unwrap();
+        let requests = server.await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|req| req.starts_with("PUT /bucket/dest/nested.txt")),
+            "expected child copy under dest/, got: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|req| req.starts_with("PUT /bucket/destnested.txt")),
+            "child must not escape dest/ when destination_key lacks trailing slash"
+        );
     }
 }

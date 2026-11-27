@@ -92,6 +92,12 @@ pub struct Workspace {
     notice: Option<String>,
     /// Places could not be saved; said once, not on every navigation.
     places_unsaved: bool,
+    /// Places changed since the last background write completed.
+    places_dirty: bool,
+    /// Debounced background writer for `places.json`.
+    places_save_task: Option<Task<()>>,
+    /// Background writer for `settings.json`.
+    settings_save_task: Option<Task<()>>,
     /// Folder renames running as jobs, by job id: where from and where to.
     pending_renames: std::collections::HashMap<String, (Location, Location)>,
     /// Leaving waits for these saves to finish.
@@ -321,9 +327,11 @@ impl Workspace {
             cx.subscribe(
                 &task_center,
                 |workspace, _, event: &TaskCenterEvent, cx| match event {
-                    TaskCenterEvent::TransfersFinished => {
+                    TaskCenterEvent::TransfersFinished { locations, settled } => {
                         for pane in [workspace.left.clone(), workspace.right.clone()] {
-                            pane.update(cx, |pane, cx| pane.location_changed(None, false, cx));
+                            pane.update(cx, |pane, cx| {
+                                pane.locations_changed(locations.as_deref(), *settled, cx);
+                            });
                         }
                     }
                     TaskCenterEvent::StorageFailed(errors) => {
@@ -338,44 +346,43 @@ impl Workspace {
                             })
                             .collect();
                         workspace.consider_retries(failed, cx);
-                        let moved = ended
+                        // Completed moves already triggered a refresh via
+                        // `TransfersFinished`; only non-completed ones (partial
+                        // moves) need a separate reload here.
+                        let partial_move = ended
                             .iter()
-                            .filter(|(id, _)| workspace.pending_moves.remove(id))
+                            .filter(|(id, state)| {
+                                workspace.pending_moves.remove(id) && *state != TaskState::Completed
+                            })
                             .count();
-                        if moved > 0 {
-                            for pane in [workspace.left.clone(), workspace.right.clone()] {
-                                pane.update(cx, |pane, cx| pane.location_changed(None, false, cx));
-                            }
-                        }
+                        let mut needs_reload = partial_move > 0;
                         for (id, state) in ended {
                             if let Some((from, to)) = workspace.pending_renames.remove(id) {
                                 // Only a completed rename moves the places; a
                                 // partial one leaves the old folder in place.
                                 if *state == TaskState::Completed {
                                     workspace.relocate(&from, &to, cx);
+                                } else {
+                                    // Whatever the outcome, objects may have moved.
+                                    needs_reload = true;
                                 }
-                                // Whatever the outcome, objects may have moved.
-                                for pane in [workspace.left.clone(), workspace.right.clone()] {
-                                    pane.update(cx, |pane, cx| {
-                                        pane.location_changed(None, false, cx);
-                                    });
-                                }
+                            }
+                        }
+                        if needs_reload {
+                            for pane in [workspace.left.clone(), workspace.right.clone()] {
+                                pane.update(cx, |pane, cx| {
+                                    pane.locations_changed(None, true, cx);
+                                });
                             }
                         }
                     }
                 },
             ),
             cx.observe(&connections, |_, _, cx| cx.notify()),
-            // Places are small; they are written whenever they change.
-            cx.observe(&places, |workspace, places, cx| {
-                let saved = workspace.save_places(places.read(cx));
-                if !saved && !workspace.places_unsaved {
-                    workspace.places_unsaved = true;
-                    workspace.notice = Some(t!("places.not_saved").into_owned());
-                } else if saved && workspace.places_unsaved {
-                    workspace.places_unsaved = false;
-                    workspace.notice = None;
-                }
+            // Places are persisted off the UI thread with a short debounce so
+            // navigation never blocks on disk fsync.
+            cx.observe(&places, |workspace, _, cx| {
+                workspace.schedule_places_save(cx);
                 cx.notify();
             }),
             cx.observe_window_appearance(window, |workspace, window, cx| {
@@ -405,6 +412,9 @@ impl Workspace {
                 .map(|error| t!("error.backend_failed", error = error).into_owned()),
             reload_generation: 0,
             places_unsaved: false,
+            places_dirty: false,
+            places_save_task: None,
+            settings_save_task: None,
             pending_renames: Default::default(),
             pending_moves: Default::default(),
             retries: Default::default(),
@@ -1043,15 +1053,90 @@ impl Workspace {
         });
     }
 
-    /// Writes the places; false if that failed.
-    fn save_places(&self, places: &Places) -> bool {
-        let saved = default_config_dir()
-            .map_err(|error| error.to_string())
-            .and_then(|dir| places.save(&dir).map_err(|error| error.to_string()));
-        if let Err(error) = &saved {
-            log::warn!("could not save places: {error}");
+    /// Schedules a debounced background save of `places.json`.
+    fn schedule_places_save(&mut self, cx: &mut Context<Self>) {
+        self.places_dirty = true;
+        self.places_save_task = Some(cx.spawn(async move |workspace, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let snapshot = workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace
+                        .places_dirty
+                        .then(|| workspace.places.read(cx).clone())
+                })
+                .ok()
+                .flatten();
+            let Some(places) = snapshot else {
+                return;
+            };
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = default_config_dir()
+                        .map_err(|error| error.to_string())
+                        .and_then(|dir| places.save(&dir).map_err(|error| error.to_string()));
+                    if let Err(error) = &result {
+                        log::warn!("could not save places: {error}");
+                    }
+                    result.is_ok()
+                })
+                .await;
+            let _ = workspace.update(cx, |workspace, cx| {
+                if saved {
+                    workspace.places_dirty = false;
+                    if workspace.places_unsaved {
+                        workspace.places_unsaved = false;
+                        workspace.notice = None;
+                        cx.notify();
+                    }
+                } else if !workspace.places_unsaved {
+                    workspace.places_unsaved = true;
+                    workspace.notice = Some(t!("places.not_saved").into_owned());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Takes any unsaved places snapshot so shutdown can flush it on a
+    /// background thread before exiting.
+    pub fn take_pending_places(&mut self, cx: &App) -> Option<Places> {
+        self.places_save_task = None;
+        if !self.places_dirty {
+            return None;
         }
-        saved.is_ok()
+        self.places_dirty = false;
+        Some(self.places.read(cx).clone())
+    }
+
+    /// Saves `settings.json` on a background thread and notifies if writing
+    /// fails.
+    fn save_settings_in_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.settings;
+        self.settings_save_task = Some(cx.spawn_in(window, async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    default_config_dir()
+                        .map_err(|error| error.to_string())
+                        .and_then(|dir| settings.save(&dir).map_err(|error| error.to_string()))
+                })
+                .await;
+            if let Err(error) = result {
+                log::warn!("could not save interface preferences: {error}");
+                let _ = cx.update(|window, cx| {
+                    window.push_notification(
+                        (
+                            NotificationType::Warning,
+                            SharedString::from(t!("preferences.not_saved").into_owned()),
+                        ),
+                        cx,
+                    );
+                });
+            }
+        }));
     }
 
     /// Closes tabs, favorites and recent places of connections that no
@@ -1154,11 +1239,25 @@ impl Workspace {
             }
             PaneEvent::FilesDropped(paths) => {
                 let target = self.pane(side).read(cx).location().clone();
-                let paths = paths
-                    .iter()
-                    .map(|path| (path.clone(), path.is_dir()))
-                    .collect();
-                self.start_copy(plan_drop(paths, &target), window, cx);
+                let paths = paths.clone();
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let classified = cx
+                        .background_executor()
+                        .spawn(async move {
+                            paths
+                                .into_iter()
+                                .map(|path| {
+                                    let is_dir = path.is_dir();
+                                    (path, is_dir)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    let _ = workspace.update_in(cx, |workspace, window, cx| {
+                        workspace.start_copy(plan_drop(classified, &target), window, cx);
+                    });
+                })
+                .detach();
             }
             PaneEvent::DeleteRequested(taken) => {
                 self.confirm_delete_rows(&taken.source, &taken.entries, window, cx);
@@ -3524,19 +3623,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         change(&mut self.settings);
-        let saved = default_config_dir()
-            .map_err(|error| error.to_string())
-            .and_then(|dir| self.settings.save(&dir).map_err(|error| error.to_string()));
-        if let Err(error) = saved {
-            log::warn!("could not save interface preferences: {error}");
-            window.push_notification(
-                (
-                    NotificationType::Warning,
-                    SharedString::from(t!("preferences.not_saved").into_owned()),
-                ),
-                cx,
-            );
-        }
+        self.save_settings_in_background(window, cx);
         cx.notify();
     }
 
@@ -3829,20 +3916,7 @@ impl Workspace {
         for pane in [self.left.clone(), self.right.clone()] {
             pane.update(cx, |pane, cx| pane.refresh_labels(cx));
         }
-        let saved = default_config_dir()
-            .map_err(|error| error.to_string())
-            .and_then(|dir| self.settings.save(&dir).map_err(|error| error.to_string()));
-        if let Err(error) = saved {
-            log::warn!("could not save interface preferences: {error}");
-            // The choice is applied; say that it will not survive a restart.
-            window.push_notification(
-                (
-                    NotificationType::Warning,
-                    SharedString::from(t!("preferences.not_saved").into_owned()),
-                ),
-                cx,
-            );
-        }
+        self.save_settings_in_background(window, cx);
         cx.refresh_windows();
     }
 

@@ -481,16 +481,20 @@ impl TableDelegate for EntriesDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
+        let row = div().id(("row", row_ix));
+        // The table renders filler rows below the last entry; they carry no
+        // item and must not start an empty "0 items" drag.
+        if row_ix >= self.entries.len() {
+            return row;
+        }
         let dragged = self.taken(Some(row_ix));
         let label: SharedString = match dragged.entries.as_slice() {
             [only] => only.name.clone().into(),
             many => t!("drag.items", count = many.len()).into_owned().into(),
         };
-        div()
-            .id(("row", row_ix))
-            .on_drag(dragged, move |_, _, _, cx| {
-                cx.new(|_| DragLabel(label.clone()))
-            })
+        row.on_drag(dragged, move |_, _, _, cx| {
+            cx.new(|_| DragLabel(label.clone()))
+        })
     }
 
     fn context_menu(

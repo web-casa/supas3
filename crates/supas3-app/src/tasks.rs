@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The transfers the task center shows, kept up to date from backend events.
 
+use crate::location::Location;
 use rust_i18n::t;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use supas3_core::host::{Event, EventSink};
 use supas3_core::transfer::{TransferEvent, TransferJob, TransferStatus, TransferType};
@@ -105,7 +107,33 @@ pub struct Task {
     /// Whether it kept what it sent: a retry goes on from there.
     pub kept: bool,
     pub origin: TaskOrigin,
+    /// Locations whose listings can change when this task completes. Empty
+    /// means unknown (for example app-managed multi-location jobs).
+    pub affected: Vec<Location>,
     pub created_at: i64,
+}
+
+fn parent_prefix(key: &str) -> String {
+    let trimmed = key.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(slash) => format!("{}/", &trimmed[..slash]),
+        None => String::new(),
+    }
+}
+
+fn affected_locations(job: &TransferJob) -> Vec<Location> {
+    match (&job.remote_source, &job.transfer_type) {
+        (Some(_), _) | (None, TransferType::Upload) => vec![Location::Objects {
+            profile_id: job.profile_id.clone(),
+            bucket: job.bucket.clone(),
+            prefix: parent_prefix(&job.key),
+        }],
+        (None, TransferType::Download) => Path::new(&job.local_path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| vec![Location::Local(parent.to_path_buf())])
+            .unwrap_or_default(),
+    }
 }
 
 impl Task {
@@ -161,6 +189,7 @@ impl Task {
             pausable: supas3_core::transfer::TransferManager::can_pause(job),
             kept: job.resume.is_some(),
             origin: TaskOrigin::Transfer,
+            affected: affected_locations(job),
             created_at: job.created_at,
         }
     }
@@ -306,6 +335,28 @@ impl Tasks {
     /// Tasks that ended since the last call, with how they ended.
     pub fn take_ended(&mut self) -> Vec<(String, TaskState)> {
         std::mem::take(&mut self.ended)
+    }
+
+    /// The locations whose listings may have changed for the completed tasks
+    /// in `ended`. Returns `None` when any completed task has unknown scope
+    /// (such as a multi-location app job), meaning every pane should refresh.
+    pub fn affected_by(&self, ended: &[(String, TaskState)]) -> Option<Vec<Location>> {
+        let mut locations = Vec::new();
+        for (id, state) in ended {
+            if *state != TaskState::Completed {
+                continue;
+            }
+            let task = self.by_id.get(id)?;
+            if task.affected.is_empty() {
+                return None;
+            }
+            for location in &task.affected {
+                if !locations.contains(location) {
+                    locations.push(location.clone());
+                }
+            }
+        }
+        Some(locations)
     }
 
     /// Records a newly queued transfer. Returns whether it ended up finished,
@@ -1075,5 +1126,55 @@ mod tests {
         assert_eq!(format_speed(0.0), "0 B/s");
         assert_eq!(format_speed(1536.0), "1.5 KB/s");
         assert_eq!(format_speed(-5.0), "0 B/s");
+    }
+
+    #[test]
+    fn affected_by_tracks_transfer_targets_and_falls_back_for_app_jobs() {
+        use crate::location::Location;
+        let mut tasks = Tasks::default();
+        let upload = job("u", TransferType::Upload, "dir/sub/file.txt", 1);
+        let download = job("d", TransferType::Download, "a.txt", 2);
+        tasks.add(&upload);
+        tasks.add(&download);
+        let locations = tasks
+            .affected_by(&[
+                ("u".into(), TaskState::Completed),
+                ("d".into(), TaskState::Completed),
+            ])
+            .unwrap();
+        assert_eq!(
+            locations,
+            vec![
+                Location::Objects {
+                    profile_id: "profile".into(),
+                    bucket: "bucket".into(),
+                    prefix: "dir/sub/".into(),
+                },
+                Location::Local(std::path::PathBuf::from("/home/user")),
+            ]
+        );
+        // An app job with empty `affected` triggers a broad refresh (`None`).
+        tasks.upsert_app(Task {
+            id: "app-1".into(),
+            kind: TaskKind::Move,
+            name: "move".into(),
+            source: "/a".into(),
+            target: "/b".into(),
+            state: TaskState::Completed,
+            processed: 1,
+            total: 1,
+            bytes_per_second: 0.0,
+            group: None,
+            group_name: None,
+            retryable: false,
+            pausable: false,
+            kept: false,
+            origin: TaskOrigin::App,
+            affected: Vec::new(),
+            created_at: 3,
+        });
+        assert!(tasks
+            .affected_by(&[("app-1".into(), TaskState::Completed)])
+            .is_none());
     }
 }

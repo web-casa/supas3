@@ -171,7 +171,13 @@ pub async fn validate_restore(
         let latest = current(client, bucket, key).await?;
         if latest.version_id != guard.current_version
             || latest.is_delete_marker != guard.deleted
-            || (!guard.deleted && latest.etag != guard.current_etag)
+            || (!guard.deleted
+                && !match (&latest.etag, &guard.current_etag) {
+                    (Some(current_etag), Some(expected_etag)) => {
+                        crate::s3::same_etag(current_etag, expected_etag)
+                    }
+                    _ => false,
+                })
         {
             return Err(AppError::ConfigError(
                 "Current version changed. Refresh history and confirm the restore again.".into(),

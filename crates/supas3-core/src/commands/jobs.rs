@@ -177,6 +177,8 @@ pub struct JobStore {
     path: PathBuf,
     data: Journal,
     error: Option<String>,
+    notify: Arc<tokio::sync::Notify>,
+    launches: Vec<tokio::task::AbortHandle>,
 }
 pub type JobState = Arc<Mutex<JobStore>>;
 
@@ -190,6 +192,8 @@ impl JobStore {
                 jobs: vec![],
             },
             error: Some(error),
+            notify: Arc::new(tokio::sync::Notify::new()),
+            launches: Vec::new(),
         }
     }
     pub fn open(path: PathBuf, time: i64) -> Result<Self> {
@@ -233,26 +237,33 @@ impl JobStore {
                 return Err(invalid("Duplicate saved job IDs. Scheduling is disabled."));
             }
         }
+        let needs_recovery_write = data.jobs.iter().any(|job| {
+            job.active() || (job.enabled && job.next_run.is_some_and(|due| due <= time))
+        });
         let mut store = Self {
             _lock: Some(lock),
             path,
             data,
             error: None,
+            notify: Arc::new(tokio::sync::Notify::new()),
+            launches: Vec::new(),
         };
-        store.change(|data| {
-            for job in &mut data.jobs {
-                if job.active() {
-                    job.finish(time, "Interrupted", "supaS3 closed during this run. Review Uploads before running again.".into());
-                } else if job.enabled && job.next_run.is_some_and(|due| due <= time) {
-                    // No surprise catch-up writes when the application is reopened.
-                    job.enabled = false;
-                    job.next_run = None;
-                    job.last_run = Some(Run { cancel_requested: false, id: uuid::Uuid::new_v4().to_string(), started_at: time,
-                        finished_at: Some(time), status: "Missed".into(), message: "A run was missed while supaS3 was closed. Resume the schedule or run now.".into(), transfer_ids: vec![] });
+        if needs_recovery_write {
+            store.change(|data| {
+                for job in &mut data.jobs {
+                    if job.active() {
+                        job.finish(time, "Interrupted", "supaS3 closed during this run. Review Uploads before running again.".into());
+                    } else if job.enabled && job.next_run.is_some_and(|due| due <= time) {
+                        // No surprise catch-up writes when the application is reopened.
+                        job.enabled = false;
+                        job.next_run = None;
+                        job.last_run = Some(Run { cancel_requested: false, id: uuid::Uuid::new_v4().to_string(), started_at: time,
+                            finished_at: Some(time), status: "Missed".into(), message: "A run was missed while supaS3 was closed. Resume the schedule or run now.".into(), transfer_ids: vec![] });
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         Ok(store)
     }
     // Commit disk before publishing state. A failed write can never authorize a run.
@@ -268,6 +279,7 @@ impl JobStore {
         }
         crate::credentials::write_private_file(&self.path, &bytes)?;
         self.data = candidate;
+        self.notify.notify_waiters();
         Ok(result)
     }
 }
@@ -348,7 +360,7 @@ pub async fn delete_saved_job(id: String, state: State<'_, JobState>) -> Result<
 }
 pub async fn run_saved_job(id: String, state: State<'_, JobState>, app: AppHandle) -> Result<()> {
     let job = reserve(state.inner(), &id, None).await?;
-    launch(app, state.inner().clone(), job);
+    launch(app, state.inner().clone(), job).await;
     Ok(())
 }
 pub async fn cancel_saved_job(
@@ -378,15 +390,30 @@ async fn reserve(state: &JobState, id: &str, due: Option<i64>) -> Result<SavedJo
     })
 }
 
-fn launch(app: AppHandle, state: JobState, job: SavedJob) {
-    crate::host::async_runtime::spawn(async move {
+/// Aborts any in-flight scheduled job preparation or monitor tasks on shutdown.
+pub(crate) async fn abort_launches(state: &JobState) {
+    let handles = std::mem::take(&mut state.lock().await.launches);
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+async fn launch(app: AppHandle, state: JobState, job: SavedJob) {
+    let state_for_task = state.clone();
+    let handle = crate::host::async_runtime::spawn(async move {
+        let state = state_for_task;
         static PREPARATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let permit = PREPARATIONS
             .acquire()
             .await
             .expect("preparation semaphore remains open");
-        let profiles = app.state::<ProfileState>().inner().clone();
-        let s3 = app.state::<S3State>().inner().clone();
+        let (Some(profiles), Some(s3), Some(transfers)) = (
+            app.try_state::<ProfileState>().map(|s| s.inner().clone()),
+            app.try_state::<S3State>().map(|s| s.inner().clone()),
+            app.try_state::<TransferState>().map(|s| s.inner().clone()),
+        ) else {
+            return;
+        };
         let cancelled = state
             .lock()
             .await
@@ -401,11 +428,10 @@ fn launch(app: AppHandle, state: JobState, job: SavedJob) {
         } else {
             // What earlier sync uploads recorded, so unchanged files are
             // not uploaded again on services without content ETags.
-            let records = app.state::<TransferState>().inner().sync_records().await;
+            let records = transfers.sync_records().await;
             prepare(&job, &profiles, &s3, &records).await
         };
         drop(permit);
-        let transfers = app.state::<TransferState>().inner().clone();
         let mut queued = vec![];
         let result = match result {
             Ok(jobs) => {
@@ -424,8 +450,6 @@ fn launch(app: AppHandle, state: JobState, job: SavedJob) {
                         transfers.set_app_handle(app.clone()).await;
                         transfers.add_jobs(jobs).await;
                         drop(store);
-                        let s3 = app.state::<S3State>().inner().clone();
-                        let profiles = app.state::<ProfileState>().inner().clone();
                         transfers.clone().process_queue(s3, profiles).await;
                         Ok(())
                     }
@@ -465,6 +489,9 @@ fn launch(app: AppHandle, state: JobState, job: SavedJob) {
             }
         }
     });
+    let mut store = state.lock().await;
+    store.launches.retain(|existing| !existing.is_finished());
+    store.launches.push(handle.abort_handle());
 }
 
 async fn prepare(
@@ -596,21 +623,52 @@ pub fn start_scheduler(
 ) -> crate::host::async_runtime::JoinHandle<()> {
     crate::host::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
             let time = now();
-            let due: Vec<_> = state
-                .lock()
-                .await
-                .data
-                .jobs
-                .iter()
-                .filter(|j| j.enabled && !j.active() && j.next_run.is_some_and(|n| n <= time))
-                .map(|j| j.id.clone())
-                .collect();
-            for id in due {
-                match reserve(&state, &id, Some(time)).await {
-                    Ok(job) => launch(app.clone(), state.clone(), job),
-                    Err(error) => log::warn!("Scheduled run not started: {error}"),
+            let (notify, due, next_due) = {
+                let store = state.lock().await;
+                let notify = store.notify.clone();
+                let mut due = Vec::new();
+                let mut next_due: Option<i64> = None;
+                for job in &store.data.jobs {
+                    if !job.enabled || job.active() {
+                        continue;
+                    }
+                    if let Some(run_at) = job.next_run {
+                        if run_at <= time {
+                            due.push(job.id.clone());
+                        } else {
+                            next_due =
+                                Some(next_due.map_or(run_at, |earliest| earliest.min(run_at)));
+                        }
+                    }
+                }
+                (notify, due, next_due)
+            };
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !due.is_empty() {
+                for id in due {
+                    match reserve(&state, &id, Some(time)).await {
+                        Ok(job) => launch(app.clone(), state.clone(), job).await,
+                        Err(error) => log::warn!("Scheduled run not started: {error}"),
+                    }
+                }
+                continue;
+            }
+
+            match next_due {
+                None => {
+                    // Stay asleep with zero polling until a schedule is created or enabled.
+                    notified.await;
+                }
+                Some(run_at) => {
+                    let wait_secs = run_at.saturating_sub(now()).clamp(1, 5) as u64;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                        _ = notified => {}
+                    }
                 }
             }
         }

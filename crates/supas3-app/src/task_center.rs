@@ -4,6 +4,7 @@
 use crate::app_jobs::AppJobs;
 use crate::app_state::AppBackend;
 use crate::listing::format_size;
+use crate::location::Location;
 use crate::tasks::{
     format_speed, EventQueue, Task, TaskFilter, TaskKind, TaskOrigin, TaskState, Tasks,
 };
@@ -27,8 +28,13 @@ const REFRESH: Duration = Duration::from_millis(200);
 const ROWS_PER_STEP: usize = 200;
 
 pub enum TaskCenterEvent {
-    /// Some work completed, so panes can show the result.
-    TransfersFinished,
+    /// Some work completed, so panes showing affected locations can refresh.
+    /// `locations` of `None` means any location may have changed. `settled` is
+    /// true when no active work remains, so refreshes need not wait for coalescing.
+    TransfersFinished {
+        locations: Option<Vec<Location>>,
+        settled: bool,
+    },
     /// Tasks that ended, with how; for work that waits on them.
     Ended(Vec<(String, TaskState)>),
     /// The backend could not write something to disk.
@@ -138,7 +144,9 @@ impl TaskCenter {
             .iter()
             .any(|(_, state)| *state == TaskState::Completed)
         {
-            cx.emit(TaskCenterEvent::TransfersFinished);
+            let locations = self.tasks.affected_by(&ended);
+            let settled = self.tasks.counts().active == 0;
+            cx.emit(TaskCenterEvent::TransfersFinished { locations, settled });
         }
         cx.emit(TaskCenterEvent::Ended(ended));
     }

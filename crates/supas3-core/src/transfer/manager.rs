@@ -10,7 +10,7 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use aws_sdk_s3::Client;
 use aws_smithy_types::byte_stream::Length;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -54,13 +54,15 @@ fn upload_timeout_for(size: u64, rate: u64) -> Duration {
 pub struct TransferManager {
     jobs: Arc<RwLock<HashMap<String, TransferJob>>>,
     queue: Arc<Mutex<VecDeque<String>>>, // List of Job IDs
-    abort_handles: Arc<RwLock<HashMap<String, tokio::task::AbortHandle>>>,
+    abort_handles: Arc<RwLock<HashMap<String, (u64, tokio::task::AbortHandle)>>>,
+    dispatcher_active: Arc<AtomicBool>,
+    next_attempt_id: Arc<AtomicU64>,
     max_concurrency: Arc<AtomicUsize>,
     active_count: Arc<AtomicUsize>,
     slot_notify: Arc<Notify>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
     journal: Mutex<Option<std::path::PathBuf>>,
-    bandwidth_limit: AtomicUsize,
+    bandwidth_limit: AtomicU64,
 }
 
 struct ActiveSlotGuard {
@@ -72,6 +74,43 @@ impl Drop for ActiveSlotGuard {
     fn drop(&mut self) {
         self.active_count.fetch_sub(1, Ordering::AcqRel);
         self.slot_notify.notify_waiters();
+    }
+}
+
+/// Ensures an aborted or panicked worker cleans up its abort handle and never
+/// leaves a job stuck in `InProgress`.
+struct WorkerCleanupGuard {
+    manager: Arc<TransferManager>,
+    job_id: String,
+    attempt_id: u64,
+    finished: bool,
+}
+
+impl Drop for WorkerCleanupGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let manager = self.manager.clone();
+        let job_id = self.job_id.clone();
+        let attempt_id = self.attempt_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                manager.remove_abort_handle(&job_id, attempt_id).await;
+                let stuck = manager
+                    .get_job(&job_id)
+                    .await
+                    .is_some_and(|job| job.status == TransferStatus::InProgress);
+                if stuck {
+                    manager
+                        .update_job_status(
+                            &job_id,
+                            TransferStatus::Failed("Transfer stopped unexpectedly.".into()),
+                        )
+                        .await;
+                }
+            });
+        }
     }
 }
 
@@ -87,12 +126,24 @@ impl TransferManager {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             queue: Arc::new(Mutex::new(VecDeque::new())),
             abort_handles: Arc::new(RwLock::new(HashMap::new())),
+            dispatcher_active: Arc::new(AtomicBool::new(false)),
+            next_attempt_id: Arc::new(AtomicU64::new(1)),
             max_concurrency: Arc::new(AtomicUsize::new(5)),
             active_count: Arc::new(AtomicUsize::new(0)),
             slot_notify: Arc::new(Notify::new()),
             app_handle: Arc::new(RwLock::new(None)),
             journal: Mutex::new(None),
-            bandwidth_limit: AtomicUsize::new(0),
+            bandwidth_limit: AtomicU64::new(0),
+        }
+    }
+
+    async fn remove_abort_handle(&self, id: &str, attempt_id: u64) {
+        let mut handles = self.abort_handles.write().await;
+        if handles
+            .get(id)
+            .is_some_and(|(stored, _)| *stored == attempt_id)
+        {
+            handles.remove(id);
         }
     }
 
@@ -211,9 +262,41 @@ impl TransferManager {
     /// Queues transfers and reports a journal failure to the caller. On
     /// failure nothing is queued and the jobs stay listed as failed.
     pub async fn try_add_jobs(&self, mut added: Vec<TransferJob>) -> crate::error::Result<()> {
+        let missing_sizes: Vec<(usize, String)> = added
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| {
+                matches!(job.transfer_type, TransferType::Upload)
+                    && job.total_bytes == 0
+                    && !job.local_path.is_empty()
+                    && job.remote_source.is_none()
+                    && job.url_import.is_none()
+            })
+            .map(|(index, job)| (index, job.local_path.clone()))
+            .collect();
+        if !missing_sizes.is_empty() {
+            if let Ok(measured) = tokio::task::spawn_blocking(move || {
+                missing_sizes
+                    .into_iter()
+                    .filter_map(|(index, path)| {
+                        std::fs::metadata(&path)
+                            .ok()
+                            .map(|meta| (index, meta.len()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            {
+                for (index, len) in measured {
+                    if let Some(job) = added.get_mut(index) {
+                        job.total_bytes = len;
+                    }
+                }
+            }
+        }
         for job in &mut added {
             job.bandwidth_limit
-                .get_or_insert(self.bandwidth_limit.load(Ordering::Acquire) as u64);
+                .get_or_insert(self.bandwidth_limit.load(Ordering::Acquire));
         }
         {
             let mut jobs = self.jobs.write().await;
@@ -254,7 +337,7 @@ impl TransferManager {
 
     pub fn set_bandwidth_limit(&self, rate: u64) -> crate::error::Result<()> {
         super::controls::validate_bandwidth(rate)?;
-        self.bandwidth_limit.store(rate as usize, Ordering::Release);
+        self.bandwidth_limit.store(rate, Ordering::Release);
         Ok(())
     }
 
@@ -316,7 +399,7 @@ impl TransferManager {
                     // Multipart uploads finish their current bounded part and
                     // abort by upload ID. Other transfers can stop immediately.
                     let mut handles = self.abort_handles.write().await;
-                    if let Some(handle) = handles.remove(id) {
+                    if let Some((_, handle)) = handles.remove(id) {
                         if needs_graceful_cleanup {
                             log::info!(
                                 "Cancellation requested for multipart job {}; waiting for the current part so the server-side upload can be aborted cleanly",
@@ -354,7 +437,7 @@ impl TransferManager {
         }
 
         let mut handles = self.abort_handles.write().await;
-        if let Some(handle) = handles.remove(id) {
+        if let Some((_, handle)) = handles.remove(id) {
             if !needs_graceful_cleanup {
                 handle.abort();
             }
@@ -371,15 +454,15 @@ impl TransferManager {
         removed
     }
 
-    /// Clear all completed/failed/cancelled transfers
+    /// Clear all completed/failed/cancelled transfers that hold no resume data.
     pub async fn clear_completed(&self) -> usize {
         let mut jobs = self.jobs.write().await;
         let initial_count = jobs.len();
         jobs.retain(|_, job| {
             matches!(
                 job.status,
-                TransferStatus::Pending | TransferStatus::InProgress
-            )
+                TransferStatus::Pending | TransferStatus::InProgress | TransferStatus::Paused
+            ) || job.resume.is_some()
         });
         let removed = initial_count - jobs.len();
         drop(jobs);
@@ -475,14 +558,8 @@ impl TransferManager {
     }
 
     fn is_multipart_upload_job(job: &TransferJob) -> bool {
-        if !matches!(job.transfer_type, TransferType::Upload) {
-            return false;
-        }
-
-        job.total_bytes >= MULTIPART_UPLOAD_THRESHOLD
-            || std::fs::metadata(&job.local_path)
-                .map(|metadata| metadata.len() >= MULTIPART_UPLOAD_THRESHOLD)
-                .unwrap_or(false)
+        matches!(job.transfer_type, TransferType::Upload)
+            && job.total_bytes >= MULTIPART_UPLOAD_THRESHOLD
     }
 
     pub(super) async fn ensure_multipart_job_active(&self, id: &str) -> crate::error::Result<()> {
@@ -523,56 +600,100 @@ impl TransferManager {
         }
     }
 
-    // Process the queue using a worker pool that respects max concurrency
+    // Process the queue using a single dispatcher and a worker pool that respects max concurrency
     pub async fn process_queue(
         self: Arc<Self>,
         s3_manager: Arc<RwLock<S3ClientManager>>,
         profile_manager: Arc<RwLock<ProfileManager>>,
     ) {
+        if self
+            .dispatcher_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let manager = self.clone();
 
         tokio::spawn(async move {
+            struct DispatcherGuard(Arc<AtomicBool>);
+            impl Drop for DispatcherGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _dispatcher_guard = DispatcherGuard(manager.dispatcher_active.clone());
+
             loop {
-                // 1. Get next job from queue
-                let next_id = {
-                    let mut queue = manager.queue.lock().await;
-                    if queue.is_empty() {
+                // Check before waiting for a concurrency slot so idle queues release immediately.
+                if manager.queue.lock().await.is_empty() {
+                    manager.dispatcher_active.store(false, Ordering::Release);
+                    if manager.queue.lock().await.is_empty()
+                        || manager
+                            .dispatcher_active
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
                         break;
                     }
-                    queue.pop_front().expect("queue checked above")
-                };
+                    continue;
+                }
 
-                // 2. Wait for a slot in the concurrency limit
+                // 1. Wait for a slot in the concurrency limit before popping,
+                //    so queued jobs are never held outside the queue while paused/resumed.
                 let slot_guard = manager.acquire_slot().await;
 
-                // 3. Spawn the task
+                // 2. Pop the next queued job after capacity is reserved.
+                let Some(next_id) = manager.queue.lock().await.pop_front() else {
+                    drop(slot_guard);
+                    continue;
+                };
+
+                // 3. Atomically claim Pending -> InProgress so no second worker
+                //    can run the same job concurrently.
+                let claimed_job = {
+                    let mut jobs = manager.jobs.write().await;
+                    match jobs.get_mut(&next_id) {
+                        Some(job) if job.status == TransferStatus::Pending => {
+                            job.status = TransferStatus::InProgress;
+                            job.bytes_per_second = 0.0;
+                            Some(job.clone())
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(job) = claimed_job else {
+                    drop(slot_guard);
+                    continue;
+                };
+
+                // 4. Spawn the worker behind a readiness gate so its abort handle
+                //    is always registered before execution or cleanup runs.
                 let manager_inner = manager.clone();
                 let s3_inner = s3_manager.clone();
                 let profiles_inner = profile_manager.clone();
                 let id_inner = next_id.clone();
+                let attempt_id = manager.next_attempt_id.fetch_add(1, Ordering::Relaxed);
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
                 let handle = tokio::spawn(async move {
                     let _slot_guard = slot_guard;
-                    let should_run = matches!(
-                        manager_inner.get_job(&id_inner).await.map(|job| job.status),
-                        Some(TransferStatus::Pending)
-                    );
+                    let mut cleanup = WorkerCleanupGuard {
+                        manager: manager_inner.clone(),
+                        job_id: id_inner.clone(),
+                        attempt_id,
+                        finished: false,
+                    };
+                    let _ = ready_rx.await;
 
-                    if !should_run {
-                        return;
-                    }
+                    manager_inner.persist_or_log().await;
+                    manager_inner.emit_update(&job).await;
 
-                    // Update status to InProgress
-                    manager_inner
-                        .update_job_status(&id_inner, TransferStatus::InProgress)
-                        .await;
-
-                    // Run the job
-                    let job_opt = manager_inner.get_job(&id_inner).await;
-                    if let Some(job) = job_opt {
-                        if job.status != TransferStatus::InProgress {
-                            return;
-                        }
+                    let still_active = manager_inner
+                        .get_job(&id_inner)
+                        .await
+                        .is_some_and(|current| current.status == TransferStatus::InProgress);
+                    if still_active {
                         let profile_result = {
                             let profiles = profiles_inner.read().await;
                             profiles.get_profile(&job.profile_id).await
@@ -602,17 +723,24 @@ impl TransferManager {
                                                 (progress.position, progress.attempt)
                                             };
                                             let rate = speed.sample(std::time::Instant::now(), position, attempt);
-                                            let mut jobs = manager_inner.jobs.write().await;
-                                            if let Some(current) = jobs.get_mut(&job.id) {
-                                                if current.status == TransferStatus::InProgress {
-                                                    current.processed_bytes = if current.total_bytes > 0 {
-                                                        position.min(current.total_bytes)
+                                            let snapshot = {
+                                                let mut jobs = manager_inner.jobs.write().await;
+                                                jobs.get_mut(&job.id).and_then(|current| {
+                                                    if current.status == TransferStatus::InProgress {
+                                                        current.processed_bytes = if current.total_bytes > 0 {
+                                                            position.min(current.total_bytes)
+                                                        } else {
+                                                            position
+                                                        };
+                                                        current.bytes_per_second = rate;
+                                                        Some(current.clone())
                                                     } else {
-                                                        position
-                                                    };
-                                                    current.bytes_per_second = rate;
-                                                    manager_inner.emit_update(current).await;
-                                                }
+                                                        None
+                                                    }
+                                                })
+                                            };
+                                            if let Some(current) = snapshot {
+                                                manager_inner.emit_update(&current).await;
                                             }
                                         }
                                     }
@@ -623,9 +751,12 @@ impl TransferManager {
 
                         match result {
                             Ok(_) => {
-                                // Double check if it was cancelled while we were working
+                                // Double check if it was cancelled or already completed while we were working
                                 if let Some(current_job) = manager_inner.get_job(&id_inner).await {
-                                    if !matches!(current_job.status, TransferStatus::Cancelled) {
+                                    if !matches!(
+                                        current_job.status,
+                                        TransferStatus::Cancelled | TransferStatus::Completed
+                                    ) {
                                         manager_inner
                                             .update_job_status(&id_inner, TransferStatus::Completed)
                                             .await;
@@ -650,58 +781,59 @@ impl TransferManager {
                         }
                     }
 
-                    // Remove abort handle when done
-                    let mut handles = manager_inner.abort_handles.write().await;
-                    handles.remove(&id_inner);
+                    // Remove our abort handle cleanly before disarming the panic guard.
+                    manager_inner
+                        .remove_abort_handle(&id_inner, attempt_id)
+                        .await;
+                    cleanup.finished = true;
                 });
 
-                // 4. Store the abort handle so we can cancel it later
-                let mut handles = manager.abort_handles.write().await;
-                handles.insert(next_id, handle.abort_handle());
+                {
+                    let mut handles = manager.abort_handles.write().await;
+                    handles.insert(next_id, (attempt_id, handle.abort_handle()));
+                }
+                let _ = ready_tx.send(());
             }
         });
     }
 
     async fn update_job_status(&self, id: &str, status: TransferStatus) {
-        {
+        let updated = {
             let mut jobs = self.jobs.write().await;
-            if let Some(job) = jobs.get_mut(id) {
-                if matches!(
-                    job.status,
-                    TransferStatus::Cancelled
-                        | TransferStatus::Completed
-                        | TransferStatus::Failed(_)
-                ) && job.status != status
-                {
-                    return;
-                }
-                // supaS3: the stopped attempt of a paused transfer ends in an
-                // error; the transfer stays paused.
-                if job.status == TransferStatus::Paused
-                    && matches!(
-                        status,
-                        TransferStatus::Failed(_) | TransferStatus::InProgress
-                    )
-                {
-                    return;
-                }
-                job.status = status.clone();
-                job.bytes_per_second = 0.0;
-                // If final status, set finished_at
-                match status {
-                    TransferStatus::Completed
-                    | TransferStatus::Failed(_)
-                    | TransferStatus::Cancelled => {
-                        job.finished_at = Some(chrono::Utc::now().timestamp_millis());
-                    }
-                    _ => {}
-                }
+            let Some(job) = jobs.get_mut(id) else {
+                return;
+            };
+            if matches!(
+                job.status,
+                TransferStatus::Cancelled | TransferStatus::Completed | TransferStatus::Failed(_)
+            ) {
+                return;
             }
-        }
+            // supaS3: the stopped attempt of a paused transfer ends in an
+            // error; the transfer stays paused.
+            if job.status == TransferStatus::Paused
+                && matches!(
+                    status,
+                    TransferStatus::Failed(_) | TransferStatus::InProgress
+                )
+            {
+                return;
+            }
+            job.status = status.clone();
+            job.bytes_per_second = 0.0;
+            // If final status, set finished_at
+            match status {
+                TransferStatus::Completed
+                | TransferStatus::Failed(_)
+                | TransferStatus::Cancelled => {
+                    job.finished_at = Some(chrono::Utc::now().timestamp_millis());
+                }
+                _ => {}
+            }
+            job.clone()
+        };
         self.persist_or_log().await;
-        if let Some(job) = self.get_job(id).await {
-            self.emit_update(&job).await;
-        }
+        self.emit_update(&updated).await;
     }
 
     async fn update_job_total_size(&self, id: &str, size: u64) {
@@ -717,18 +849,23 @@ impl TransferManager {
     }
 
     pub(super) async fn set_job_phase(&self, id: &str, phase: &str, size: u64, position: u64) {
-        let mut jobs = self.jobs.write().await;
-        if let Some(job) = jobs.get_mut(id) {
-            job.phase = Some(phase.into());
-            job.total_bytes = size;
-            job.processed_bytes = position;
-            job.bytes_per_second = 0.0;
-            {
-                let mut progress = job.progress.lock().unwrap();
-                progress.position = position;
-                progress.attempt += 1;
-            }
-            self.emit_update(job).await;
+        let updated = {
+            let mut jobs = self.jobs.write().await;
+            jobs.get_mut(id).map(|job| {
+                job.phase = Some(phase.into());
+                job.total_bytes = size;
+                job.processed_bytes = position;
+                job.bytes_per_second = 0.0;
+                {
+                    let mut progress = job.progress.lock().unwrap();
+                    progress.position = position;
+                    progress.attempt += 1;
+                }
+                job.clone()
+            })
+        };
+        if let Some(job) = updated {
+            self.emit_update(&job).await;
         }
     }
 
@@ -1671,24 +1808,36 @@ impl TransferManager {
                     self.update_job_total_size(&job.id, downloaded).await;
                 }
                 download.finish_writing().await?;
-                let mut jobs = self.jobs.write().await;
-                let current = jobs.get_mut(&job.id).ok_or_else(|| {
-                    crate::error::AppError::IoError("Download was removed".to_string())
-                })?;
-                // supaS3: paused after the last byte arrived: it is done.
-                if !matches!(
-                    current.status,
-                    TransferStatus::InProgress | TransferStatus::Paused
-                ) {
-                    return Err(crate::error::AppError::IoError(
-                        "Download was cancelled".to_string(),
-                    ));
+                {
+                    let jobs = self.jobs.read().await;
+                    let current = jobs.get(&job.id).ok_or_else(|| {
+                        crate::error::AppError::IoError("Download was removed".to_string())
+                    })?;
+                    // supaS3: paused after the last byte arrived: it is done.
+                    if !matches!(
+                        current.status,
+                        TransferStatus::InProgress | TransferStatus::Paused
+                    ) {
+                        return Err(crate::error::AppError::IoError(
+                            "Download was cancelled".to_string(),
+                        ));
+                    }
                 }
-                download.commit()?;
-                current.status = TransferStatus::Completed;
-                current.finished_at = Some(chrono::Utc::now().timestamp_millis());
-                drop(jobs);
+                tokio::task::spawn_blocking(move || download.commit())
+                    .await
+                    .map_err(|error| crate::error::AppError::IoError(error.to_string()))??;
+                let completed = {
+                    let mut jobs = self.jobs.write().await;
+                    let current = jobs.get_mut(&job.id).ok_or_else(|| {
+                        crate::error::AppError::IoError("Download was removed".to_string())
+                    })?;
+                    current.status = TransferStatus::Completed;
+                    current.bytes_per_second = 0.0;
+                    current.finished_at = Some(chrono::Utc::now().timestamp_millis());
+                    current.clone()
+                };
                 self.persist_or_log().await;
+                self.emit_update(&completed).await;
             }
         }
 
@@ -1768,7 +1917,7 @@ impl TransferManager {
             .read()
             .await
             .get(id)
-            .is_some_and(|handle| !handle.is_finished())
+            .is_some_and(|(_, handle)| !handle.is_finished())
         {
             if waited >= 100 {
                 return false;
@@ -1836,14 +1985,17 @@ impl TransferManager {
         let kept = match self.jobs.write().await.get_mut(id) {
             Some(job) if job.status != TransferStatus::Cancelled => {
                 job.resume = Some(state);
-                true
+                Some(job.clone())
             }
-            _ => false,
+            _ => None,
         };
-        if kept {
+        if let Some(job) = kept {
             self.persist_or_log().await;
+            self.emit_update(&job).await;
+            true
+        } else {
+            false
         }
-        kept
     }
 
     /// The parts an earlier attempt kept that can still be used, or `None`
@@ -3282,7 +3434,7 @@ mod tests {
             .abort_handles
             .write()
             .await
-            .insert(job.id.clone(), task.abort_handle());
+            .insert(job.id.clone(), (1, task.abort_handle()));
         assert!(manager.cancel_job(&job.id).await);
         assert!(tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -3317,6 +3469,41 @@ mod tests {
         assert!(jobs.iter().any(|job| job.id == pending.id));
         assert!(jobs.iter().any(|job| job.id == active.id));
         assert_eq!(manager.clear_completed().await, 0);
+    }
+
+    #[tokio::test]
+    async fn clear_completed_preserves_paused_and_resumable_failed_transfers() {
+        let manager = TransferManager::new();
+        let paused = test_job(TransferStatus::Paused);
+        let mut kept_failed = test_job(TransferStatus::Failed("offline".into()));
+        kept_failed.resume = Some(super::super::resume::ResumeState::Upload(
+            super::super::resume::UploadResume {
+                upload_id: "u1".into(),
+                part_size: 8 * 1024 * 1024,
+                parts: vec![],
+                file: crate::fsutil::FileIdentity {
+                    size: 1,
+                    modified_nanos: 1,
+                    changed_nanos: 1,
+                    volume: 1,
+                    index: 1,
+                },
+            },
+        ));
+        let plain_failed = test_job(TransferStatus::Failed("offline".into()));
+        for job in [paused.clone(), kept_failed.clone(), plain_failed] {
+            manager.add_job(job).await;
+        }
+        assert_eq!(manager.clear_completed().await, 1);
+        let remaining: Vec<_> = manager
+            .list_jobs()
+            .await
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&paused.id));
+        assert!(remaining.contains(&kept_failed.id));
     }
 
     #[tokio::test]

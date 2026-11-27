@@ -2,7 +2,9 @@ use crate::error::{AppError, Result};
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 const SERVICE_NAME: &str = "supas3-credentials";
 
@@ -13,6 +15,15 @@ const SERVICE_NAME: &str = "supas3-credentials";
 /// until the application exits and are never written to disk.
 static SESSION_SECRETS: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, SecretsData>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Removes and zeroes any session-only secrets held for `config_dir`.
+pub(crate) fn clear_session_secrets(config_dir: &Path) {
+    let removed = SESSION_SECRETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(config_dir);
+    drop(removed);
+}
 
 /// Where a stored secret lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,10 +39,17 @@ pub enum SecretState {
     Missing,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone)]
 struct SecretsData {
-    #[serde(default)]
-    secrets: HashMap<String, String>,
+    secrets: HashMap<String, Zeroizing<String>>,
+}
+
+impl fmt::Debug for SecretsData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretsData")
+            .field("count", &self.secrets.len())
+            .finish()
+    }
 }
 
 /// Secure credential storage using OS keychain
@@ -68,29 +86,17 @@ impl KeychainStorage {
         Ok(Entry::new_with_credential(Box::new(credential)))
     }
 
-    fn read_fallback_secrets(&self) -> Result<SecretsData> {
-        Ok(SESSION_SECRETS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&self.session_key)
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    fn write_fallback_secrets(&self, data: &SecretsData) -> Result<()> {
+    fn has_fallback_secret(&self, key: &str) -> bool {
         SESSION_SECRETS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(self.session_key.clone(), data.clone());
-        Ok(())
+            .get(&self.session_key)
+            .is_some_and(|data| data.secrets.contains_key(key))
     }
 
     /// Whether a secret is saved for good, held for this run, or absent.
     pub fn state(&self, key: &str) -> SecretState {
-        if self
-            .read_fallback_secrets()
-            .is_ok_and(|data| data.secrets.contains_key(key))
-        {
+        if self.has_fallback_secret(key) {
             return SecretState::SessionOnly;
         }
         if self.force_fallback {
@@ -107,23 +113,42 @@ impl KeychainStorage {
     }
 
     fn store_fallback(&self, key: &str, secret: &str) -> Result<()> {
-        let mut data = self.read_fallback_secrets()?;
-        data.secrets.insert(key.to_string(), secret.to_string());
-        self.write_fallback_secrets(&data)
+        let mut sessions = SESSION_SECRETS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions
+            .entry(self.session_key.clone())
+            .or_default()
+            .secrets
+            .insert(key.to_string(), Zeroizing::new(secret.to_string()));
+        Ok(())
     }
 
     fn get_fallback(&self, key: &str) -> Result<String> {
-        let data = self.read_fallback_secrets()?;
-        data.secrets
-            .get(key)
-            .cloned()
+        SESSION_SECRETS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&self.session_key)
+            .and_then(|data| data.secrets.get(key))
+            .map(|secret| secret.as_str().to_string())
             .ok_or_else(|| AppError::KeychainError("Secret not found for this session".to_string()))
     }
 
-    fn delete_fallback(&self, key: &str) -> Result<()> {
-        let mut data = self.read_fallback_secrets()?;
-        data.secrets.remove(key);
-        self.write_fallback_secrets(&data)
+    fn delete_fallback(&self, key: &str) -> Result<bool> {
+        let mut sessions = SESSION_SECRETS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = sessions
+            .get_mut(&self.session_key)
+            .and_then(|data| data.secrets.remove(key))
+            .is_some();
+        if sessions
+            .get(&self.session_key)
+            .is_some_and(|data| data.secrets.is_empty())
+        {
+            sessions.remove(&self.session_key);
+        }
+        Ok(removed)
     }
 
     /// Store a secret in the OS keychain
@@ -135,7 +160,7 @@ impl KeychainStorage {
         let entry = self.get_entry(key)?;
         match entry.set_password(secret) {
             Ok(()) => {
-                self.delete_fallback(key)?;
+                let _ = self.delete_fallback(key)?;
                 Ok(())
             }
             Err(err) => {
@@ -156,8 +181,8 @@ impl KeychainStorage {
         }
 
         // Fallback writes supersede native values left behind by a failed write.
-        if let Some(secret) = self.read_fallback_secrets()?.secrets.get(key) {
-            return Ok(secret.clone());
+        if let Ok(secret) = self.get_fallback(key) {
+            return Ok(secret);
         }
         let entry = self.get_entry(key)?;
         match entry.get_password() {
@@ -195,26 +220,43 @@ impl KeychainStorage {
 
     /// Delete a secret from the OS keychain
     pub fn delete(&self, key: &str) -> Result<()> {
+        // Always remove any in-memory session copy first so a native keychain
+        // failure can never leave a deleted secret alive in memory.
+        let removed_fallback = self.delete_fallback(key)?;
         if self.force_fallback {
-            return self.delete_fallback(key);
+            return Ok(());
         }
 
         let entry = self.get_entry(key)?;
         if let Err(err) = entry.delete_credential() {
             if !matches!(err, keyring::Error::NoEntry) {
-                return Err(AppError::KeychainError(err.to_string()));
+                if removed_fallback
+                    && matches!(
+                        err,
+                        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
+                    )
+                {
+                    log::warn!(
+                        "Native keychain unavailable while deleting session-only secret '{}': {}",
+                        key,
+                        err
+                    );
+                } else {
+                    return Err(AppError::KeychainError(err.to_string()));
+                }
+            } else {
+                log::warn!(
+                    "Native keychain delete found no entry for '{}', cleared any session copy: {}",
+                    key,
+                    err
+                );
             }
-            log::warn!(
-                "Native keychain delete failed for '{}', clearing the session copy if present: {}",
-                key,
-                err
-            );
         }
         #[cfg(target_os = "linux")]
         if let Ok(legacy_entry) = self.get_legacy_linux_entry(key) {
             let _ = legacy_entry.delete_credential();
         }
-        self.delete_fallback(key)
+        Ok(())
     }
 
     /// Check if a secret exists in the keychain
@@ -272,6 +314,32 @@ mod tests {
         assert_eq!(reopened.get("profile").unwrap(), "secret");
         assert_eq!(reopened.state("profile"), SecretState::SessionOnly);
         assert_eq!(reopened.state("unknown"), SecretState::Missing);
+
+        super::clear_session_secrets(directory.path());
+        assert_eq!(reopened.state("profile"), SecretState::Missing);
+    }
+
+    #[test]
+    fn delete_clears_session_secret_and_debug_hides_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = KeychainStorage::new("isolated-delete-test", directory.path(), false);
+        storage.store_fallback("k", "super-secret-value").unwrap();
+        let debug = format!(
+            "{:?}",
+            super::SecretsData {
+                secrets: [(
+                    "k".into(),
+                    zeroize::Zeroizing::new("super-secret-value".into())
+                )]
+                .into_iter()
+                .collect()
+            }
+        );
+        assert!(!debug.contains("super-secret-value"));
+        // Even if the native keychain is unavailable, delete must clear the
+        // session copy so it never stays alive in memory.
+        let _ = storage.delete("k");
+        assert!(storage.get_fallback("k").is_err());
     }
 
     #[test]

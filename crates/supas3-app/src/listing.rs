@@ -261,8 +261,22 @@ pub fn format_size(bytes: u64) -> String {
 /// Anything else is shown as it is.
 pub fn format_modified(timestamp: &str) -> String {
     let bytes = timestamp.as_bytes();
-    let looks_iso = bytes.len() >= 16 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[13] == b':';
-    if looks_iso && (bytes[10] == b'T' || bytes[10] == b' ') {
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|slice| slice.iter().all(u8::is_ascii_digit))
+    };
+    let looks_iso = bytes.len() >= 16
+        && digits(0..4)
+        && bytes[4] == b'-'
+        && digits(5..7)
+        && bytes[7] == b'-'
+        && digits(8..10)
+        && (bytes[10] == b'T' || bytes[10] == b' ')
+        && digits(11..13)
+        && bytes[13] == b':'
+        && digits(14..16);
+    if looks_iso {
         format!("{} {}", &timestamp[..10], &timestamp[11..16])
     } else {
         timestamp.to_string()
@@ -459,5 +473,8 @@ mod tests {
         assert_eq!(format_modified("2026-10-12 08:30:15"), "2026-10-12 08:30");
         assert_eq!(format_modified("yesterday"), "yesterday");
         assert_eq!(format_modified(""), "");
+        // Malformed timestamps with multibyte UTF-8 characters must not panic.
+        assert_eq!(format_modified("2026-10-12T08:中文"), "2026-10-12T08:中文");
+        assert_eq!(format_modified("2026-10-12T中文:00"), "2026-10-12T中文:00");
     }
 }

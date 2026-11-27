@@ -95,6 +95,38 @@ struct MainWorkspace(WeakEntity<Workspace>);
 
 impl Global for MainWorkspace {}
 
+/// Guards against triggering concurrent asynchronous shutdowns.
+struct Quitting(bool);
+
+impl Global for Quitting {}
+
+fn take_pending_places(cx: &mut App) -> Option<places::Places> {
+    let workspace = cx
+        .try_global::<MainWorkspace>()
+        .and_then(|main| main.0.upgrade())?;
+    workspace.update(cx, |workspace, cx| workspace.take_pending_places(cx))
+}
+
+fn shutdown_work(cx: &mut App) -> Task<()> {
+    let pending_places = take_pending_places(cx);
+    let backend = AppBackend::take(cx);
+    if pending_places.is_none() && backend.is_none() {
+        return Task::ready(());
+    }
+    cx.background_executor().spawn(async move {
+        if let Some(places) = pending_places {
+            if let Ok(dir) = backend::default_config_dir() {
+                if let Err(error) = places.save(&dir) {
+                    log::warn!("could not flush places during shutdown: {error}");
+                }
+            }
+        }
+        if let Some(mut backend) = backend {
+            backend.shutdown();
+        }
+    })
+}
+
 /// Runs `action` on the main window's workspace, if it is open.
 fn with_workspace(
     cx: &mut App,
@@ -125,10 +157,19 @@ fn leave_workspace(cx: &mut App, how: workspace::Leave) -> bool {
     open
 }
 
-/// Stops the backend, then ends the program. Every way of quitting ends here.
+/// Stops the backend on a background thread, then ends the program without
+/// freezing the UI while active transfers pause or cancel.
 pub(crate) fn quit(cx: &mut App) {
-    AppBackend::shutdown(cx);
-    cx.quit();
+    if cx.try_global::<Quitting>().is_some_and(|state| state.0) {
+        return;
+    }
+    cx.set_global(Quitting(true));
+    let shutdown = shutdown_work(cx);
+    cx.spawn(async move |cx| {
+        shutdown.await;
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
 }
 
 /// Whether a dialog is open in any window. A dialog may hold unsaved edits
@@ -270,11 +311,12 @@ fn main() {
             });
         });
         // Quitting from the Dock or when the session ends does not go
-        // through the Quit action; stop the backend there too. Stopping it
-        // twice does nothing.
+        // through the Quit action; stop the backend off the UI thread there too.
         cx.on_app_quit(|cx| {
-            AppBackend::shutdown(cx);
-            async {}
+            let shutdown = shutdown_work(cx);
+            async move {
+                shutdown.await;
+            }
         })
         .detach();
         cx.on_action(|_: &About, cx| with_front_window(cx, Workspace::show_about));
@@ -368,14 +410,15 @@ fn bind_keys(cx: &mut App) {
             MoveToOther,
             Some("Workspace && !Input"),
         ),
-        KeyBinding::new("tab", workspace::FocusNextRegion, Some("Workspace")),
+        KeyBinding::new("f6", workspace::FocusNextRegion, Some("Workspace")),
         KeyBinding::new(
-            "shift-tab",
+            "shift-f6",
             workspace::FocusPreviousRegion,
             Some("Workspace"),
         ),
-        // Tables would take Tab to move between columns; in a pane it
-        // leaves the pane instead.
+        // Tables would take Tab to move between columns; in a pane it leaves
+        // the table for the next region instead, while Tab inside the details
+        // panel and transfer strip stays free to reach their controls.
         KeyBinding::new(
             "tab",
             workspace::FocusNextRegion,
@@ -388,7 +431,15 @@ fn bind_keys(cx: &mut App) {
         ),
     ]);
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-m", Minimize, None)]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("ctrl-tab", workspace::FocusNextRegion, Some("Workspace")),
+        KeyBinding::new(
+            "ctrl-shift-tab",
+            workspace::FocusPreviousRegion,
+            Some("Workspace"),
+        ),
+    ]);
 }
 
 fn open_main_window(settings: Settings, events: std::sync::Arc<tasks::EventQueue>, cx: &mut App) {

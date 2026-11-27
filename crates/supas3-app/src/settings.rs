@@ -173,6 +173,10 @@ impl Settings {
     }
 
     pub fn save(&self, config_dir: &Path) -> std::io::Result<()> {
+        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::fs::create_dir_all(config_dir)?;
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         // Write beside the file and rename over it, so an interrupted write

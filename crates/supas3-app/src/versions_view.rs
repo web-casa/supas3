@@ -239,9 +239,15 @@ impl VersionsView {
                 .take(8)
                 .collect();
             let name = format!("{} ({tag}){}", &name[range.clone()], &name[range.end..]);
-            let name = crate::file_ops::unique_name(&name, false, |candidate| {
-                std::fs::symlink_metadata(folder.join(candidate)).is_ok()
-            });
+            let folder_for_check = folder.clone();
+            let name = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::file_ops::unique_name(&name, false, |candidate| {
+                        std::fs::symlink_metadata(folder_for_check.join(candidate)).is_ok()
+                    })
+                })
+                .await;
             let result = requests
                 .download_version(
                     object,
