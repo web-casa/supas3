@@ -244,6 +244,47 @@ impl Workspace {
         });
     }
 
+    /// Removes all cached remote preview files in the app-private preview
+    /// cache directory and reports the outcome.
+    pub(super) fn clear_preview_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = supas3_core::commands::preview::default_preview_cache_dir()
+                        .map_err(|error| error.to_string())?;
+                    supas3_core::commands::preview::clear_preview_cache(&dir)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(0) => Self::notify(
+                    NotificationType::Info,
+                    t!("preferences.preview_cache_empty").into_owned(),
+                    window,
+                    cx,
+                ),
+                Ok(count) => Self::notify(
+                    NotificationType::Success,
+                    t!("preferences.preview_cache_cleared", count = count).into_owned(),
+                    window,
+                    cx,
+                ),
+                Err(error) => Self::notify(
+                    NotificationType::Error,
+                    t!(
+                        "view.external_failed",
+                        detail = crate::object_actions::brief_error(&error)
+                    )
+                    .into_owned(),
+                    window,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     pub fn show_about(window: &mut Window, cx: &mut App) {
         const SOURCE: &str = env!("CARGO_PKG_REPOSITORY");
         const UPSTREAM: &str = "https://github.com/rgcsekaraa/brows3";

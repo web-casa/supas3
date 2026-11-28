@@ -549,6 +549,11 @@ impl DetailsPanel {
                         .map(|source| DetailsEvent::Row(action, source, entry.clone()))
                 };
                 menu.item(
+                    PopupMenuItem::new(t!("action.open_external").into_owned())
+                        .on_click(emit(row(RowAction::OpenExternal))),
+                )
+                .separator()
+                .item(
                     PopupMenuItem::new(t!("action.share_ellipsis").into_owned())
                         .on_click(emit(row(RowAction::Share))),
                 )

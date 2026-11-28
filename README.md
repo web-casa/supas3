@@ -4,19 +4,19 @@ A native desktop application for browsing object storage and moving files betwee
 
 [简体中文](README.zh-CN.md)
 
-> **Status:** version 0.5.5. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
+> **Status:** version 0.6.0. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
 
 ## What it does
 
-- Two panes side by side, each with its own tabs. Either pane shows a folder on this computer or a location in any connection.
-- Upload (via drag-and-drop, pane copy, or the bucket Upload button), download (with concurrent multi-range fetching for large objects of 32 MiB or more), copy within a connection, and copy between two connections. Cross-connection copies stream directly through memory under a bounded 64 MiB budget whenever supported, and fall back to a configurable staging directory only when needed.
-- Move items to the other pane, from the menu or by dragging with Command held on macOS or Shift on Windows and Linux. Each original is removed only after its copy has been checked; anything that cannot be checked keeps its original.
+- Two panes side by side, each with its own tabs, breadcrumb navigation with an expandable ellipsis menu for deep paths, and standard desktop multi-selection (`Cmd/Ctrl+Click`, `Shift+Click`, `Shift+Up/Down`, `Cmd/Ctrl+A`) that preserves selection across refreshes, sorts, filters, and pagination.
+- Upload (via drag-and-drop onto panes or directly onto folder/bucket rows, pane copy, or the bucket Upload button), download (with concurrent multi-range fetching for large objects of 32 MiB or more), copy within a connection, and copy between two connections. Cross-connection copies stream directly through memory under a bounded 64 MiB budget whenever supported, and fall back to a configurable staging directory only when needed.
+- Move items to the other pane or directly into a folder or bucket row, from the menu or by dragging with Command held on macOS or Shift on Windows and Linux. Each original is removed only after its copy has been checked; anything that cannot be checked keeps its original.
 - New folder and rename, in storage and on this computer. A folder in storage is renamed object by object, in the background.
-- A transfer list with progress, cancel and retry. Uploads, downloads and copies cut off by the network are retried on their own, up to three times; an upload only while its target is still as it was.
+- A resizable bottom transfer panel with progress, cancel and retry. Uploads, downloads and copies cut off by the network are retried on their own, up to three times; an upload only while its target is still as it was.
 - Pause and continue downloads and large uploads. One cut off by the network, paused, or stopped by quitting goes on from where it stopped, while the local file and the object are unchanged.
 - Delete files and folders, after a confirmation. On this computer they go to the recycle bin.
 - Sort by name, size or date, filter the rows shown, and search names below a location in a bucket.
-- Open text files of up to 8 MiB in a tab to read or edit them, and view PNG, JPEG and simple WebP images with zoom. Quitting or closing the window asks about unsaved edits.
+- Open text files of up to 8 MiB in a tab to read or edit them; inspect `.svg` files in dual `Preview / Source` mode; view PNG, JPEG, WebP, GIF (with frame/pixel caps), BMP, and ICO images with zoom; view lightweight PDF, audio, and video metadata cards via bounded 64 KiB head/tail range reads; or open local and remote files (up to 64 MiB via a private read-only preview cache) with the system's default application. Quitting or closing the window asks about unsaved edits.
 - Change an object's Content-Type and user metadata, and see or change whether it is private or public, from the details panel; make everything in a folder private or public at once.
 - Import files into a bucket from web addresses.
 - Copy the address of files, folders and buckets, or the public web address of files.

@@ -28,6 +28,28 @@ const REFRESH: Duration = Duration::from_millis(200);
 /// user asks; every task stays reachable.
 const ROWS_PER_STEP: usize = 200;
 
+/// Default total logical pixel height of the expanded bottom transfer panel
+/// (6 px drag handle + header bar + task list).
+pub const DEFAULT_TASK_PANEL_HEIGHT: f32 = 236.0;
+
+/// Clamps the expanded transfer panel's total height safely for any window
+/// height (including small windows where `window_height * 0.55 < 140`).
+pub fn clamp_task_panel_height(desired: f32, window_height: f32) -> f32 {
+    let window_h = if window_height.is_finite() && window_height > 0.0 {
+        window_height
+    } else {
+        760.0
+    };
+    let max_h = (window_h * 0.55).max(80.0).min(window_h);
+    let min_h = 140.0_f32.min(max_h);
+    let desired = if desired.is_finite() {
+        desired
+    } else {
+        DEFAULT_TASK_PANEL_HEIGHT
+    };
+    desired.clamp(min_h, max_h)
+}
+
 pub enum TaskCenterEvent {
     /// Some work completed, so panes showing affected locations can refresh.
     /// `locations` of `None` means any location may have changed. `settled` is
@@ -44,6 +66,9 @@ pub enum TaskCenterEvent {
     JobsUpdated {
         finished: Vec<supas3_core::commands::jobs::SavedJob>,
     },
+    /// The user finished dragging the top resize handle; emitted once on
+    /// release so settings persist without writing on every mouse move.
+    HeightCommitted(u32),
 }
 
 struct TaskCache {
@@ -54,12 +79,24 @@ struct TaskCache {
     ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ResizeDrag {
+    start_y: f32,
+    start_height: f32,
+    changed: bool,
+}
+
 pub struct TaskCenter {
     /// Taken when Tab moves through the window's regions.
     focus: FocusHandle,
     tasks: Tasks,
     filter: TaskFilter,
     expanded: bool,
+    /// Preferred total logical height when expanded (clamped against the live
+    /// window height on every render).
+    panel_height: f32,
+    /// Active drag state while the user drags the top resize handle.
+    resizing: Option<ResizeDrag>,
     /// How many rows of the current filter are drawn.
     row_limit: usize,
     /// The last request that failed, shown until the next action.
@@ -68,12 +105,18 @@ pub struct TaskCenter {
     /// so repaints avoid repeated full-map scans and sorts while preserving
     /// variable-height multi-line error rows.
     cache: Option<TaskCache>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<TaskCenterEvent> for TaskCenter {}
 
 impl TaskCenter {
-    pub fn new(queue: Arc<EventQueue>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        queue: Arc<EventQueue>,
+        initial_height: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Transfers journaled by an earlier run are listed from the start.
         if let Some(requests) = AppBackend::requests(cx) {
             cx.spawn(async move |center, cx| {
@@ -146,15 +189,76 @@ impl TaskCenter {
             }
         })
         .detach();
+        let subscriptions = vec![
+            cx.observe_window_activation(window, |center, window, cx| {
+                if !window.is_window_active() {
+                    center.finish_resize(window, cx);
+                }
+            }),
+            cx.observe_window_bounds(window, |center, _, cx| {
+                if center.expanded {
+                    cx.notify();
+                }
+            }),
+        ];
         Self {
             focus: cx.focus_handle(),
             tasks: Tasks::default(),
             filter: TaskFilter::default(),
             expanded: false,
+            panel_height: initial_height
+                .map(|height| height as f32)
+                .unwrap_or(DEFAULT_TASK_PANEL_HEIGHT),
+            resizing: None,
             row_limit: ROWS_PER_STEP,
             error: None,
             cache: None,
+            _subscriptions: subscriptions,
         }
+    }
+
+    fn begin_resize(&mut self, y: Pixels, window: &Window, cx: &mut Context<Self>) {
+        if !self.expanded {
+            return;
+        }
+        let current =
+            clamp_task_panel_height(self.panel_height, f32::from(window.viewport_size().height));
+        self.panel_height = current;
+        self.resizing = Some(ResizeDrag {
+            start_y: f32::from(y),
+            start_height: current,
+            changed: false,
+        });
+        cx.notify();
+    }
+
+    fn update_resize(&mut self, y: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.resizing else {
+            return;
+        };
+        let delta = drag.start_y - f32::from(y);
+        let next = clamp_task_panel_height(
+            drag.start_height + delta,
+            f32::from(window.viewport_size().height),
+        );
+        if (next - self.panel_height).abs() >= 0.5 {
+            self.panel_height = next;
+            drag.changed = true;
+            cx.notify();
+        }
+    }
+
+    fn finish_resize(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.resizing.take() else {
+            return;
+        };
+        let final_height =
+            clamp_task_panel_height(self.panel_height, f32::from(window.viewport_size().height));
+        self.panel_height = final_height;
+        if drag.changed {
+            cx.emit(TaskCenterEvent::HeightCommitted(final_height.round() as u32));
+        }
+        cx.notify();
     }
 
     fn ensure_cache(&mut self) -> &TaskCache {
@@ -476,10 +580,12 @@ impl TaskCenter {
         h_flex()
             .w_full()
             .h_8()
+            .flex_shrink_0()
             .px_2()
             .gap_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
+            .when(!self.expanded, |this| {
+                this.border_t_1().border_color(cx.theme().border)
+            })
             .child(
                 Button::new("toggle-tasks")
                     .ghost()
@@ -750,6 +856,57 @@ impl Render for TaskCenter {
             (Vec::new(), 0)
         };
         let empty = rows.is_empty();
+        let effective_height =
+            clamp_task_panel_height(self.panel_height, f32::from(window.viewport_size().height));
+        let dragging = self.resizing.is_some();
+        let weak_center = cx.weak_entity();
+        let drag_tracker = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let view_move = weak_center.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let active = view_move
+                        .update(cx, |center, cx| {
+                            if center.resizing.is_none() {
+                                return false;
+                            }
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                center.finish_resize(window, cx);
+                            } else {
+                                center.update_resize(event.position.y, window, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if active {
+                        cx.stop_propagation();
+                    }
+                });
+                let view_up = weak_center.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let active = view_up
+                        .update(cx, |center, cx| {
+                            if center.resizing.is_some() {
+                                center.finish_resize(window, cx);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if active {
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .size_0();
 
         v_flex()
             .track_focus(&self.focus)
@@ -762,18 +919,58 @@ impl Render for TaskCenter {
                     && matches!(keystroke.key.as_str(), "enter" | "space")
                 {
                     center.expanded = !center.expanded;
+                    if !center.expanded {
+                        center.finish_resize(window, cx);
+                    }
                     cx.notify();
                 }
             }))
             .w_full()
+            .when(self.expanded, |this| this.h(px(effective_height)))
             .bg(cx.theme().background)
             .when(self.focus.is_focused(window), |this| {
                 this.border_t_1().border_color(cx.theme().ring)
+            })
+            .when(self.expanded, |this| {
+                this.child(drag_tracker).child(
+                    h_flex()
+                        .id("task-resize-handle")
+                        .w_full()
+                        .h(px(6.))
+                        .flex_shrink_0()
+                        .cursor_ns_resize()
+                        .items_center()
+                        .justify_center()
+                        .border_t_1()
+                        .border_color(if dragging {
+                            cx.theme().drag_border
+                        } else {
+                            cx.theme().border
+                        })
+                        .when(dragging, |this| this.bg(cx.theme().secondary.opacity(0.45)))
+                        .hover(|this| {
+                            this.border_color(cx.theme().drag_border)
+                                .bg(cx.theme().secondary.opacity(0.35))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|center, event: &MouseDownEvent, window, cx| {
+                                center.begin_resize(event.position.y, window, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(div().w_8().h(px(2.)).rounded_full().bg(if dragging {
+                            cx.theme().drag_border
+                        } else {
+                            cx.theme().border
+                        })),
+                )
             })
             .child(self.render_header(counts, active_progress, cx))
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
+                        .flex_shrink_0()
                         .px_3()
                         .py_1()
                         .text_xs()
@@ -785,7 +982,8 @@ impl Render for TaskCenter {
                 this.child(
                     div()
                         .id("task-list")
-                        .h_48()
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .border_t_1()
                         .border_color(cx.theme().border)
@@ -822,5 +1020,200 @@ impl Render for TaskCenter {
                         }),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_task_panel_height, TaskCenter, TaskCenterEvent, DEFAULT_TASK_PANEL_HEIGHT};
+    use crate::tasks::EventQueue;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        div, point, px, size, AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Point,
+        Render, Styled as _, Subscription, TestAppContext, Window, WindowBounds, WindowOptions,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    #[test]
+    fn clamp_handles_normal_tiny_and_non_finite_windows_safely() {
+        // Normal 760px window: range is [140, 418].
+        assert_eq!(clamp_task_panel_height(50.0, 760.0), 140.0);
+        assert_eq!(clamp_task_panel_height(300.0, 760.0), 300.0);
+        assert_eq!(clamp_task_panel_height(600.0, 760.0), 418.0);
+
+        // Small 200px window: max_h = 110 < 140, so min_h collapses to 110 without panic.
+        assert_eq!(clamp_task_panel_height(250.0, 200.0), 110.0);
+        assert_eq!(clamp_task_panel_height(80.0, 200.0), 110.0);
+
+        // Tiny 100px window: max_h floors at 80, min_h = 80.
+        assert_eq!(clamp_task_panel_height(200.0, 100.0), 80.0);
+
+        // Extremely small 60px window: panel height never exceeds the window itself.
+        assert_eq!(clamp_task_panel_height(200.0, 60.0), 60.0);
+
+        // Non-finite inputs fall back safely.
+        assert_eq!(
+            clamp_task_panel_height(f32::NAN, 760.0),
+            DEFAULT_TASK_PANEL_HEIGHT
+        );
+        assert_eq!(clamp_task_panel_height(250.0, f32::NAN), 250.0);
+    }
+
+    struct Host {
+        center: Entity<TaskCenter>,
+        _sub: Subscription,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0())
+                .child(self.center.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn dragging_resize_handle_updates_height_and_commits_once_on_release(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let committed: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+        let committed_sub = committed.clone();
+        let (window, host) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(800.), px(600.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    let center = cx.new(|cx| {
+                        TaskCenter::new(Arc::new(EventQueue::default()), Some(220), window, cx)
+                    });
+                    let sub = cx.subscribe(&center, move |_, _, event: &TaskCenterEvent, _| {
+                        if let TaskCenterEvent::HeightCommitted(h) = event {
+                            committed_sub.borrow_mut().push(*h);
+                        }
+                    });
+                    Host { center, _sub: sub }
+                })
+            })
+            .expect("open resize test window")
+        });
+
+        // Expand the task panel.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("toggle-tasks", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Grab the 6px top handle at the top of the 220px bottom panel (y = 600 - 220 + 3 = 383)
+        // and drag upward by 60px.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let handle_pt = point(px(120.), px(600. - 220. + 3.));
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: handle_pt,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            // Move halfway up (no commit yet during drag).
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(120.), handle_pt.y - px(30.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+            // Move further up (60px total: 220 + 60 = 280).
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(120.), handle_pt.y - px(60.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            committed.borrow().is_empty(),
+            "height must not persist until mouse release"
+        );
+
+        // Release mouse -> commits height ONCE (280).
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: point(px(120.), px(600. - 220. + 3. - 60.)),
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(committed.borrow().as_slice(), [280]);
+
+        // Start a second drag on the newly positioned 280px panel's top handle
+        // (y = 600 - 280 + 3 = 323) and simulate releasing outside the window
+        // (re-entering MouseMove with pressed_button: None) -> finishes cleanly and commits once.
+        committed.borrow_mut().clear();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let handle_pt = point(px(120.), px(600. - 280. + 3.));
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: handle_pt,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            // Drag way up past 55% of 600px (= 330px).
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(120.), px(10.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+            // Re-enter with no button pressed (released outside window).
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(MouseMoveEvent {
+                    position: point(px(120.), px(20.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(committed.borrow().as_slice(), [330]);
+        let _ = host;
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "supas3-app"
-version = "0.5.5"
+version = "0.6.0"
 description = "supaS3 desktop application"
 edition.workspace = true
 license.workspace = true
@@ -21,8 +21,8 @@ gpui-kit = "=0.7.1"
 anyhow = "1"
 dirs = "5"
 env_logger = "0.11"
-# Reads an image's dimensions before it is decoded. Same crate GPUI decodes with.
-image = { version = "0.25", default-features = false }
+# Reads an image's dimensions and safely decodes bounded GIF/BMP/ICO/PNG/JPEG/WebP frames.
+image = { version = "0.25", default-features = false, features = ["gif", "bmp", "ico", "png", "jpeg", "webp"] }
 # Moves deleted files on this computer to the system's recycle bin.
 trash = "5.2"
 log = "0.4"

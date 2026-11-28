@@ -159,27 +159,39 @@ impl Location {
 }
 
 /// What a breadcrumb shows for a path: every step while there are few, and
-/// otherwise a gap followed by the last steps, so the current folder and its
-/// parent always stay visible in a narrow pane. The top of the path is still
-/// one click away through the gap's neighbours and the Up button, and the
-/// connection is named in the sidebar and the tab.
+/// otherwise the root step, a collapsed middle gap holding the hidden ancestor
+/// steps, and the last steps so both the top of the path and the current folder
+/// stay reachable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrumbSlot {
     Step(Crumb),
-    /// The steps left out at the start.
-    Gap,
+    /// The hidden ancestor steps collapsed into an ellipsis menu, in order from
+    /// shallowest to deepest.
+    Gap(Vec<Crumb>),
 }
 
 /// Collapses `crumbs` to at most `limit` slots (at least two), counting the gap.
-pub fn collapse(crumbs: Vec<Crumb>, limit: usize) -> Vec<CrumbSlot> {
+/// When `limit >= 3`, preserves the first step and the last `limit - 2` steps
+/// with hidden ancestors stored inside [`CrumbSlot::Gap`]. When `limit == 2`,
+/// stores all preceding ancestors in [`CrumbSlot::Gap`] before the last step.
+pub fn collapse(mut crumbs: Vec<Crumb>, limit: usize) -> Vec<CrumbSlot> {
     let limit = limit.max(2);
     if crumbs.len() <= limit {
         return crumbs.into_iter().map(CrumbSlot::Step).collect();
     }
-    let skipped = crumbs.len() - (limit - 1);
-    std::iter::once(CrumbSlot::Gap)
-        .chain(crumbs.into_iter().skip(skipped).map(CrumbSlot::Step))
-        .collect()
+    if limit == 2 {
+        let last = crumbs.pop().expect("crumbs.len() > 2");
+        return vec![CrumbSlot::Gap(crumbs), CrumbSlot::Step(last)];
+    }
+    let first = crumbs.remove(0);
+    let tail_len = limit - 2;
+    let split_at = crumbs.len() - tail_len;
+    let tail = crumbs.split_off(split_at);
+    let mut slots = Vec::with_capacity(limit);
+    slots.push(CrumbSlot::Step(first));
+    slots.push(CrumbSlot::Gap(crumbs));
+    slots.extend(tail.into_iter().map(CrumbSlot::Step));
+    slots
 }
 
 /// One step of a breadcrumb.
@@ -372,26 +384,55 @@ mod tests {
     }
 
     #[test]
-    fn long_paths_keep_their_last_steps() {
+    fn long_paths_keep_first_last_and_hidden_middle_steps() {
         use super::{collapse, CrumbSlot};
-        let labels = |slots: Vec<CrumbSlot>| -> Vec<String> {
+        let labels = |slots: &[CrumbSlot]| -> Vec<String> {
             slots
-                .into_iter()
+                .iter()
                 .map(|slot| match slot {
-                    CrumbSlot::Step(crumb) => crumb.label,
-                    CrumbSlot::Gap => "…".into(),
+                    CrumbSlot::Step(crumb) => crumb.label.clone(),
+                    CrumbSlot::Gap(_) => "…".into(),
                 })
                 .collect()
         };
+        let hidden = |slots: &[CrumbSlot]| -> Vec<String> {
+            slots
+                .iter()
+                .find_map(|slot| match slot {
+                    CrumbSlot::Gap(crumbs) => Some(
+                        crumbs
+                            .iter()
+                            .map(|crumb| crumb.label.clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                    CrumbSlot::Step(_) => None,
+                })
+                .unwrap_or_default()
+        };
         let deep = objects("a/b/c/d/").crumbs();
-        assert_eq!(labels(collapse(deep.clone(), 3)), ["…", "c", "d"]);
-        assert_eq!(
-            labels(collapse(deep.clone(), 6)),
-            ["", "bucket", "a", "b", "c", "d"]
-        );
-        // A limit too small to be useful is raised to two.
-        assert_eq!(labels(collapse(deep, 0)), ["…", "d"]);
-        assert_eq!(labels(collapse(objects("").crumbs(), 3)), ["", "bucket"]);
+        // limit = 4 keeps root + ellipsis + parent + current.
+        let s4 = collapse(deep.clone(), 4);
+        assert_eq!(labels(&s4), ["", "…", "c", "d"]);
+        assert_eq!(hidden(&s4), ["bucket", "a", "b"]);
+
+        // limit = 3 keeps root + ellipsis + current.
+        let s3 = collapse(deep.clone(), 3);
+        assert_eq!(labels(&s3), ["", "…", "d"]);
+        assert_eq!(hidden(&s3), ["bucket", "a", "b", "c"]);
+
+        // limit >= len keeps every step without a gap.
+        let s6 = collapse(deep.clone(), 6);
+        assert_eq!(labels(&s6), ["", "bucket", "a", "b", "c", "d"]);
+        assert!(hidden(&s6).is_empty());
+
+        // A limit <= 2 is raised to 2 and still preserves all hidden ancestors in Gap.
+        let s0 = collapse(deep, 0);
+        assert_eq!(labels(&s0), ["…", "d"]);
+        assert_eq!(hidden(&s0), ["", "bucket", "a", "b", "c"]);
+
+        let short = collapse(objects("").crumbs(), 4);
+        assert_eq!(labels(&short), ["", "bucket"]);
+        assert!(hidden(&short).is_empty());
     }
 
     #[test]

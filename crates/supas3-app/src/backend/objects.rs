@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::{bucket_region, Requests, CLOSING};
-use crate::object_actions::{Access, FileRef, ObjectRef, IMAGE_LIMIT, TEXT_LIMIT};
+use crate::object_actions::{
+    Access, FileRef, ObjectRef, EXTERNAL_OPEN_LIMIT, IMAGE_LIMIT, TEXT_LIMIT,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use supas3_core::commands::operations::{ObjectMetadata, ObjectPermissions, SeenProperties};
+use supas3_core::commands::preview::{ObjectSlice, MAX_HEAD_TAIL_WINDOW};
 use supas3_core::commands::{objects, operations, preview, urls, versions};
 use supas3_core::credentials::with_profile;
 use supas3_core::s3::versions::{Cursor, History};
@@ -32,6 +35,64 @@ fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
         return Err(format!("The file is larger than {limit} bytes."));
     }
     Ok(bytes)
+}
+
+/// Reads at most `window` bytes from the start and at most `window` bytes from
+/// the end of a local regular file, checking file length consistency.
+fn read_local_head_tail(path: &Path, window: u64) -> Result<ObjectSlice, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    let size = meta.len();
+    let window = window.clamp(1, MAX_HEAD_TAIL_WINDOW);
+    if size == 0 {
+        return Ok(ObjectSlice {
+            size: 0,
+            content_type: None,
+            etag: None,
+            head: Vec::new(),
+            tail: Vec::new(),
+            tail_offset: 0,
+            partial_unavailable: false,
+        });
+    }
+    let head_len = window.min(size) as usize;
+    let mut head = vec![0u8; head_len];
+    file.read_exact(&mut head)
+        .map_err(|error| error.to_string())?;
+    let (tail, tail_offset) = if size > window {
+        let tail_start = size.saturating_sub(window).max(head.len() as u64);
+        let tail_len = (size - tail_start) as usize;
+        file.seek(SeekFrom::Start(tail_start))
+            .map_err(|error| error.to_string())?;
+        let mut tail = vec![0u8; tail_len];
+        file.read_exact(&mut tail)
+            .map_err(|error| error.to_string())?;
+        (tail, tail_start)
+    } else {
+        (Vec::new(), size)
+    };
+    let end_size = file.metadata().map(|m| m.len()).unwrap_or(size);
+    if end_size != size {
+        return Ok(ObjectSlice {
+            size: end_size,
+            content_type: None,
+            etag: None,
+            head: Vec::new(),
+            tail: Vec::new(),
+            tail_offset: 0,
+            partial_unavailable: true,
+        });
+    }
+    Ok(ObjectSlice {
+        size,
+        content_type: None,
+        etag: None,
+        head,
+        tail,
+        tail_offset,
+        partial_unavailable: false,
+    })
 }
 
 impl Requests {
@@ -347,6 +408,99 @@ impl Requests {
                             None,
                             key,
                             IMAGE_LIMIT,
+                            profile_id,
+                            core.profiles(),
+                            core.s3(),
+                        ),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                })
+                .await
+            }
+        }
+    }
+
+    /// Reads at most 64 KiB from the head and 64 KiB from the tail of a file or
+    /// object for lightweight best-effort metadata inspection.
+    pub async fn read_head_tail(&self, file: FileRef) -> Result<ObjectSlice, String> {
+        match file {
+            FileRef::Local(_) if self.closing.load(Ordering::Acquire) => Err(CLOSING.to_string()),
+            FileRef::Local(path) => self
+                .runtime
+                .spawn_blocking(move || read_local_head_tail(&path, MAX_HEAD_TAIL_WINDOW))
+                .await
+                .map_err(|error| format!("The request was interrupted: {error}"))?,
+            FileRef::Remote(object) => {
+                self.run(move |core| async move {
+                    let ObjectRef {
+                        profile_id,
+                        bucket,
+                        key,
+                    } = object;
+                    with_profile(
+                        profile_id.clone(),
+                        preview::get_object_head_tail(
+                            bucket,
+                            None,
+                            key,
+                            MAX_HEAD_TAIL_WINDOW,
+                            profile_id,
+                            core.profiles(),
+                            core.s3(),
+                        ),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                })
+                .await
+            }
+        }
+    }
+
+    /// Prepares a file to open in the system's default application. Local files
+    /// are returned directly after verifying they exist; remote objects are
+    /// streamed into the app-private read-only preview cache (up to 64 MiB).
+    pub async fn prepare_external_open(
+        &self,
+        file: FileRef,
+        name_hint: String,
+    ) -> Result<PathBuf, String> {
+        match file {
+            FileRef::Local(_) if self.closing.load(Ordering::Acquire) => Err(CLOSING.to_string()),
+            FileRef::Local(path) => self
+                .runtime
+                .spawn_blocking(move || {
+                    let meta =
+                        std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(
+                            "Only regular local files (not symlinks) can be opened directly."
+                                .to_string(),
+                        );
+                    }
+                    Ok(path)
+                })
+                .await
+                .map_err(|error| format!("The request was interrupted: {error}"))?,
+            FileRef::Remote(object) => {
+                let cache_dir =
+                    preview::default_preview_cache_dir().map_err(|error| error.to_string())?;
+                self.run(move |core| async move {
+                    let ObjectRef {
+                        profile_id,
+                        bucket,
+                        key,
+                    } = object;
+                    with_profile(
+                        profile_id.clone(),
+                        preview::download_object_to_preview_cache(
+                            bucket,
+                            None,
+                            key,
+                            name_hint,
+                            cache_dir,
+                            EXTERNAL_OPEN_LIMIT,
                             profile_id,
                             core.profiles(),
                             core.s3(),

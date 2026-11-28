@@ -206,7 +206,8 @@ impl Workspace {
                 cx,
             )
         });
-        let task_center = cx.new(|cx| TaskCenter::new(events, cx));
+        let task_center =
+            cx.new(|cx| TaskCenter::new(events, settings.task_panel_height, window, cx));
         let details = cx.new(DetailsPanel::new);
         let subscriptions = vec![
             cx.subscribe_in(&details, window, |workspace, _, event, window, cx| {
@@ -277,6 +278,13 @@ impl Workspace {
                             };
                             Self::notify(kind, message, window, cx);
                         }
+                    }
+                    TaskCenterEvent::HeightCommitted(height) => {
+                        workspace.store_settings(
+                            |settings| settings.task_panel_height = Some(*height),
+                            window,
+                            cx,
+                        );
                     }
                     TaskCenterEvent::Ended(ended) => {
                         for (id, state) in ended {
@@ -491,11 +499,14 @@ impl Workspace {
                 let planned = plan(&taken.source, &taken.entries, &target);
                 self.start_move(planned, &taken.source, window, cx);
             }
-            PaneEvent::EntriesDropped(dragged, moving) => {
-                let target = self.pane(side).read(cx).location().clone();
+            PaneEvent::EntriesDropped {
+                dragged,
+                target,
+                moving,
+            } => {
                 // Dropping rows back where they came from does nothing.
-                if dragged.source != target {
-                    let planned = plan(&dragged.source, &dragged.entries, &target);
+                if dragged.source != *target {
+                    let planned = plan(&dragged.source, &dragged.entries, target);
                     if *moving {
                         self.start_move(planned, &dragged.source, window, cx);
                     } else {
@@ -503,8 +514,8 @@ impl Workspace {
                     }
                 }
             }
-            PaneEvent::FilesDropped(paths) => {
-                let target = self.pane(side).read(cx).location().clone();
+            PaneEvent::FilesDropped { paths, target } => {
+                let target = target.clone();
                 let paths = paths.clone();
                 cx.spawn_in(window, async move |workspace, cx| {
                     let classified = cx

@@ -34,6 +34,7 @@ mod object_actions;
 mod object_view;
 mod pane;
 mod places;
+mod preview_meta;
 mod search_view;
 mod settings;
 mod share_view;
@@ -338,6 +339,20 @@ fn main() {
     if let Ok(backend) = &started {
         backend.apply_transfer_limits(settings.transfers.clone());
     }
+    // Sweep stale (>24h) cached remote files opened with external system apps
+    // on startup off the UI thread. Active preview files are never deleted on
+    // app exit because external apps may still hold them open.
+    std::thread::spawn(|| {
+        if let Ok(cache_dir) = supas3_core::commands::preview::default_preview_cache_dir() {
+            let removed = supas3_core::commands::preview::sweep_stale_preview_cache(
+                &cache_dir,
+                supas3_core::commands::preview::PREVIEW_CACHE_MAX_AGE,
+            );
+            if removed > 0 {
+                log::info!("swept {removed} stale preview cache file(s)");
+            }
+        }
+    });
 
     let application = gpui_kit::application().with_assets(AppAssets);
     // macOS keeps a program in the Dock while it is ending. If its icon is

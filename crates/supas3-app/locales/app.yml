@@ -306,6 +306,12 @@ nav.refresh:
 nav.go_to:
   en: Go to…
   zh-CN: 前往…
+nav.hidden_folders:
+  en: Show hidden parent folders
+  zh-CN: 显示隐藏的上级路径
+tasks.resize_handle:
+  en: Drag to resize transfer panel
+  zh-CN: 拖拽调整传输面板高度
 
 column.name:
   en: Name
@@ -1738,6 +1744,81 @@ versions.download_queued:
 view.too_large_to_save:
   en: "The text is larger than %{limit} and is not saved; it could not be opened here again."
   zh-CN: "文本超过 %{limit}，未保存；超过此大小后在这里无法再次打开。"
+view.svg_preview:
+  en: Preview
+  zh-CN: 预览
+view.svg_source:
+  en: Source
+  zh-CN: 源码
+view.svg_preview_too_large:
+  en: "This SVG is larger than %{limit}, so it opened in Source mode to keep rendering responsive."
+  zh-CN: "此 SVG 超过 %{limit}，已默认以源码模式打开以保持界面流畅。"
+view.svg_preview_failed:
+  en: "Couldn’t render this SVG as a vector preview; switched to Source mode."
+  zh-CN: "无法渲染此 SVG 的矢量预览，已切换至源码模式。"
+view.gif_static_fallback:
+  en: "This GIF exceeds the animation limit (%{frames} frames or %{pixels} total pixels), so only the first frame is shown."
+  zh-CN: "此 GIF 超过动图帧数或总像素上限（%{frames} 帧 / %{pixels} 像素），已仅静态显示首帧。"
+action.open_external:
+  en: Open with system app
+  zh-CN: 用系统默认应用打开
+view.opening_external:
+  en: Preparing file for system app…
+  zh-CN: 正在准备用系统应用打开…
+view.external_too_large:
+  en: "This remote file is larger than %{limit}. Download it first to open it with a system app."
+  zh-CN: "此远程文件超过 %{limit}，请先下载到本机再用系统应用打开。"
+view.external_failed:
+  en: "Couldn’t open with system app: %{detail}"
+  zh-CN: "无法用系统默认应用打开：%{detail}"
+view.meta_format:
+  en: Format
+  zh-CN: 格式
+view.meta_size:
+  en: Size
+  zh-CN: 大小
+view.meta_duration:
+  en: Duration
+  zh-CN: 时长
+view.meta_dimensions:
+  en: Dimensions
+  zh-CN: 分辨率
+view.meta_pages:
+  en: Pages
+  zh-CN: 页数
+view.meta_title:
+  en: Title
+  zh-CN: 标题
+view.meta_author:
+  en: Author
+  zh-CN: 作者
+view.meta_audio:
+  en: Audio
+  zh-CN: 音频
+view.meta_bitrate:
+  en: Bitrate
+  zh-CN: 比特率
+view.meta_content_type:
+  en: Content-Type
+  zh-CN: 内容类型
+view.meta_unknown:
+  en: Unknown
+  zh-CN: 未知
+view.meta_note:
+  en: Only the first and last 64 KiB are inspected. Open with a system app to view or play the full file.
+  zh-CN: 仅读取文件首尾各 64 KiB 解析基础信息。如需查看或播放完整文件，请使用系统默认应用打开。
+view.meta_partial_unavailable:
+  en: The storage service did not return a bounded byte range (or the object changed during inspection), so metadata could not be read without downloading the full file.
+  zh-CN: 存储服务未返回受限分段范围（或对象在读取期间发生变化），因此未下载完整文件，部分信息显示为未知。
+preferences.clear_preview_cache:
+  en: Clear preview cache
+  zh-CN: 清除预览缓存
+preferences.preview_cache_cleared:
+  en: "Cleared %{count} cached preview files."
+  zh-CN: "已清除 %{count} 个预览缓存文件。"
+preferences.preview_cache_empty:
+  en: Preview cache is already empty.
+  zh-CN: 预览缓存已为空。
 leave.title:
   en: "Unsaved edits in %{count} open files"
   zh-CN: "%{count} 个打开的文件有未保存的修改"

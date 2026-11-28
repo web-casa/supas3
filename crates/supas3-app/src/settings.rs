@@ -132,6 +132,26 @@ pub struct Settings {
     /// A malformed window block resets only window placement, not preferences.
     #[serde(deserialize_with = "window_or_default")]
     pub window: WindowPlacement,
+    /// Saved logical pixel height of the expanded bottom transfer panel.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "task_panel_height_or_none"
+    )]
+    pub task_panel_height: Option<u32>,
+}
+
+/// Allowed range for a persisted expanded transfer panel height (in logical px).
+const TASK_PANEL_HEIGHT_RANGE: std::ops::RangeInclusive<u32> = 80..=2000;
+
+fn task_panel_height_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| TASK_PANEL_HEIGHT_RANGE.contains(v)))
 }
 
 fn transfers_or_default<'de, D: serde::Deserializer<'de>>(
@@ -301,6 +321,9 @@ impl Settings {
             .map(|settings| Self {
                 transfers: settings.transfers.sanitized(),
                 window: settings.window.sanitized(),
+                task_panel_height: settings
+                    .task_panel_height
+                    .filter(|h| TASK_PANEL_HEIGHT_RANGE.contains(h)),
                 ..settings
             })
             .unwrap_or_default()
@@ -375,6 +398,7 @@ mod tests {
                 height: 900,
                 maximized: true,
             },
+            task_panel_height: Some(260),
         };
         settings.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), settings);
@@ -533,5 +557,37 @@ mod tests {
         assert_eq!(Settings::load(&dir).language, Language::SimplifiedChinese);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn task_panel_height_persists_and_sanitizes_malformed_values() {
+        let dir = test_dir("task-panel-height");
+        let saved = Settings {
+            task_panel_height: Some(312),
+            ..Settings::default()
+        };
+        saved.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).task_panel_height, Some(312));
+
+        // Malformed type resets only task_panel_height, keeping other fields.
+        std::fs::write(
+            dir.join("interface.json"),
+            r#"{"appearance":"dark","task_panel_height":"tall"}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&dir);
+        assert_eq!(loaded.appearance, Appearance::Dark);
+        assert_eq!(loaded.task_panel_height, None);
+
+        // Out-of-range values sanitize to None.
+        std::fs::write(
+            dir.join("interface.json"),
+            r#"{"appearance":"light","task_panel_height":99999}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&dir);
+        assert_eq!(loaded.appearance, Appearance::Light);
+        assert_eq!(loaded.task_panel_height, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

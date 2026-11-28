@@ -698,6 +698,17 @@ impl Workspace {
                         }),
                     )
                     .item(
+                        PopupMenuItem::new(t!("preferences.clear_preview_cache").into_owned())
+                            .on_click({
+                                let workspace = workspace.clone();
+                                move |_, window, cx| {
+                                    let _ = workspace.update(cx, |workspace, cx| {
+                                        workspace.clear_preview_cache(window, cx)
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
                         PopupMenuItem::new(t!("about.menu").into_owned())
                             .on_click(|_, window, cx| Self::show_about(window, cx)),
                     )

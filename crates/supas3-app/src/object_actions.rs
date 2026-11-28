@@ -11,8 +11,24 @@ use supas3_core::credentials::{CredentialType, Profile};
 /// The largest text that is opened for viewing or editing.
 pub const TEXT_LIMIT: u64 = 8 * 1024 * 1024;
 
+/// The largest SVG that renders vector preview by default; larger SVGs (up to
+/// `TEXT_LIMIT`) open in Source mode with a note.
+pub const SVG_PREVIEW_LIMIT: u64 = 2 * 1024 * 1024;
+
 /// The largest image that is fetched and decoded.
 pub const IMAGE_LIMIT: u64 = 20 * 1024 * 1024;
+
+/// Maximum animated GIF frames decoded; larger animations fall back to a
+/// static first-frame preview with a note.
+pub const GIF_MAX_FRAMES: usize = 120;
+
+/// Maximum cumulative decoded pixels across all frames of an animated GIF
+/// (~256 MiB BGRA cap).
+pub const GIF_MAX_CUMULATIVE_PIXELS: u64 = 64_000_000;
+
+/// The largest remote object downloaded into the preview cache when opening
+/// with the system default application (64 MiB).
+pub const EXTERNAL_OPEN_LIMIT: u64 = supas3_core::commands::preview::MAX_PREVIEW_BYTES;
 
 /// One object in a bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,18 +114,31 @@ pub enum ImageKind {
     Png,
     Jpeg,
     Webp,
+    Gif,
+    Bmp,
+    Ico,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Pdf,
+    Audio,
+    Video,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentKind {
     Text,
+    Svg,
     Image(ImageKind),
+    Media(MediaKind),
     /// Not something this application shows.
     Other,
 }
 
-/// File name endings shown as text. Anything else that is not an image is
-/// left alone: the name is the only hint available before downloading.
+/// File name endings shown as text. Anything else that is not an image, SVG, or
+/// inspected media type is left alone: the name is the only hint available
+/// before downloading.
 const TEXT_ENDINGS: &[&str] = &[
     "txt",
     "md",
@@ -158,7 +187,6 @@ const TEXT_ENDINGS: &[&str] = &[
     "gitignore",
     "dockerfile",
     "makefile",
-    "svg",
 ];
 
 /// Names without an ending that are text by convention.
@@ -172,9 +200,18 @@ pub fn content_kind(name: &str) -> ContentKind {
         None => return ContentKind::Other,
     };
     match ending {
+        "svg" => ContentKind::Svg,
         "png" => ContentKind::Image(ImageKind::Png),
         "jpg" | "jpeg" => ContentKind::Image(ImageKind::Jpeg),
         "webp" => ContentKind::Image(ImageKind::Webp),
+        "gif" => ContentKind::Image(ImageKind::Gif),
+        "bmp" => ContentKind::Image(ImageKind::Bmp),
+        "ico" => ContentKind::Image(ImageKind::Ico),
+        "pdf" => ContentKind::Media(MediaKind::Pdf),
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "oga" | "opus" => {
+            ContentKind::Media(MediaKind::Audio)
+        }
+        "mp4" | "mov" | "m4v" | "mkv" | "webm" => ContentKind::Media(MediaKind::Video),
         _ if TEXT_ENDINGS.contains(&ending) => ContentKind::Text,
         _ => ContentKind::Other,
     }
@@ -184,18 +221,23 @@ pub fn content_kind(name: &str) -> ContentKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Opening {
     Text,
+    Svg,
     Image(ImageKind),
+    Media(MediaKind),
     /// Too large to show; the limit that applies, in bytes.
     TooLarge(u64),
     Unsupported,
 }
 
 /// Decides before anything is fetched. An unknown size passes: the backend
-/// enforces the same limits while reading.
+/// enforces the same limits while reading. Media metadata cards use strictly
+/// bounded 64 KiB head/tail range reads, so they have no full-file size gate.
 pub fn opening(name: &str, size: Option<u64>) -> Opening {
     let (opening, limit) = match content_kind(name) {
         ContentKind::Text => (Opening::Text, TEXT_LIMIT),
+        ContentKind::Svg => (Opening::Svg, TEXT_LIMIT),
         ContentKind::Image(kind) => (Opening::Image(kind), IMAGE_LIMIT),
+        ContentKind::Media(kind) => return Opening::Media(kind),
         ContentKind::Other => return Opening::Unsupported,
     };
     if size.is_some_and(|size| size > limit) {
@@ -722,6 +764,9 @@ pub fn image_container_is_supported(kind: ImageKind, bytes: &[u8]) -> bool {
                 && &bytes[8..12] == b"WEBP"
                 && matches!(&bytes[12..16], b"VP8 " | b"VP8L")
         }
+        ImageKind::Gif => bytes.len() >= 6 && matches!(&bytes[0..6], b"GIF87a" | b"GIF89a"),
+        ImageKind::Bmp => bytes.len() >= 2 && &bytes[0..2] == b"BM",
+        ImageKind::Ico => bytes.len() >= 4 && bytes[0..4] == [0x00, 0x00, 0x01, 0x00],
     }
 }
 
@@ -953,6 +998,42 @@ mod tests {
         );
         assert_eq!(opening("a.txt", None), Opening::Text);
         assert_eq!(opening("a.bin", Some(1)), Opening::Unsupported);
+        assert_eq!(opening("logo.svg", Some(1024)), Opening::Svg);
+        assert_eq!(
+            opening("logo.svg", Some(TEXT_LIMIT + 1)),
+            Opening::TooLarge(TEXT_LIMIT)
+        );
+        assert_eq!(
+            opening("anim.gif", Some(1024)),
+            Opening::Image(ImageKind::Gif)
+        );
+        assert_eq!(
+            opening("pic.bmp", Some(1024)),
+            Opening::Image(ImageKind::Bmp)
+        );
+        assert_eq!(
+            opening("favicon.ico", Some(1024)),
+            Opening::Image(ImageKind::Ico)
+        );
+        assert_eq!(
+            opening("book.pdf", Some(500 * 1024 * 1024)),
+            Opening::Media(MediaKind::Pdf)
+        );
+        assert_eq!(
+            opening("movie.mp4", Some(4 * 1024 * 1024 * 1024)),
+            Opening::Media(MediaKind::Video)
+        );
+        assert_eq!(
+            opening("song.flac", Some(100 * 1024 * 1024)),
+            Opening::Media(MediaKind::Audio)
+        );
+        assert!(image_container_is_supported(ImageKind::Gif, b"GIF89a\0\0"));
+        assert!(!image_container_is_supported(ImageKind::Gif, b"NOTGIF"));
+        assert!(image_container_is_supported(ImageKind::Bmp, b"BM\0\0"));
+        assert!(image_container_is_supported(
+            ImageKind::Ico,
+            &[0x00, 0x00, 0x01, 0x00, 0x01, 0x00]
+        ));
     }
 
     #[test]

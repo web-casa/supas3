@@ -8,7 +8,6 @@ use crate::listing::Entry;
 use crate::listing::{is_expired_listing, is_too_large_to_sort, Listing, LoadState, Page, Sort};
 use crate::location::{collapse, CrumbSlot, History, Location};
 use crate::places::{is_memorable, PaneLayout, Places};
-use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -16,19 +15,30 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-    WindowExt as _,
+    StyledExt as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
+use std::collections::VecDeque;
+
+/// Programmatic `TableState` selection events initiated by `Pane` itself so
+/// the `TableEvent` subscriber ignores them without disturbing user selection
+/// or pending reload restoration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedTableEvent {
+    SelectRow(usize),
+    ClearSelection,
+}
 
 /// Whether folders can be created here: on this computer or in a bucket.
 pub fn can_hold_folders(location: &Location) -> bool {
     matches!(location, Location::Local(_) | Location::Objects { .. })
 }
 
-/// How many breadcrumb steps a pane shows before collapsing the middle.
-const MAX_CRUMBS: usize = 3;
+/// How many breadcrumb slots a pane shows before collapsing middle ancestors
+/// into a dropdown menu (root + ellipsis + parent + current).
+const MAX_CRUMBS: usize = 4;
 
 /// What a pane asks the workspace to do. Copying needs the other pane, and
 /// deleting needs a confirmation, so neither is carried out here.
@@ -42,10 +52,18 @@ pub enum PaneEvent {
     /// Put these rows' addresses on the clipboard, or their plain web
     /// addresses when `public`.
     AddressesRequested { rows: DraggedEntries, public: bool },
-    /// Files were dragged in from outside the application.
-    FilesDropped(Vec<std::path::PathBuf>),
-    /// Rows were dragged in from a pane; `true` when they are to be moved.
-    EntriesDropped(DraggedEntries, bool),
+    /// Files were dragged in from outside the application onto `target`.
+    FilesDropped {
+        paths: Vec<std::path::PathBuf>,
+        target: Location,
+    },
+    /// Rows were dragged in from a pane onto `target`; `moving` is `true` when
+    /// they are to be moved.
+    EntriesDropped {
+        dragged: DraggedEntries,
+        target: Location,
+        moving: bool,
+    },
     /// Move these rows, read from the given location, to the other pane.
     MoveRequested(DraggedEntries),
     /// Do something with this one row of the given location.
@@ -92,6 +110,9 @@ struct PaneTab {
     /// place instead of showing the first-load spinner.
     listed: Option<Location>,
     table: Entity<TableState<EntriesDelegate>>,
+    /// FIFO queue of programmatic `TableState` selection updates to ignore in
+    /// the `TableEvent` subscriber.
+    pending_sync_events: VecDeque<ExpectedTableEvent>,
     _table_events: Subscription,
 }
 
@@ -281,17 +302,10 @@ impl Pane {
         let mut delegate = delegate;
         delegate.set_sort(sort);
         let table = cx.new(|cx| TableState::new(delegate, window, cx));
-        let table_events = cx.subscribe_in(
-            &table,
-            window,
-            move |pane, _, event: &TableEvent, _, cx| match event {
-                TableEvent::DoubleClickedRow(row) => pane.open_row(id, *row, cx),
-                TableEvent::SelectRow(_) | TableEvent::ClearSelection => {
-                    cx.emit(PaneEvent::SelectionChanged)
-                }
-                _ => {}
-            },
-        );
+        let table_events =
+            cx.subscribe_in(&table, window, move |pane, _, event: &TableEvent, _, cx| {
+                pane.on_table_event(id, event, cx);
+            });
         self.tabs.push(PaneTab {
             id,
             history: History::new(location),
@@ -301,6 +315,7 @@ impl Pane {
             load_all: false,
             listed: None,
             table,
+            pending_sync_events: VecDeque::new(),
             _table_events: table_events,
         });
         self.active = self.tabs.len() - 1;
@@ -426,11 +441,145 @@ impl Pane {
         SharedString::from(format!("{}-{name}", self.side)).into()
     }
 
+    fn consume_sync_event(&mut self, index: usize, event: ExpectedTableEvent) -> bool {
+        let queue = &mut self.tabs[index].pending_sync_events;
+        if queue.front().copied() == Some(event) {
+            queue.pop_front();
+            true
+        } else {
+            queue.clear();
+            false
+        }
+    }
+
+    /// Synchronizes `TableState`'s focused row without re-triggering user
+    /// selection transitions inside [`Self::on_table_event`].
+    fn sync_table_focus(&mut self, index: usize, focus: Option<usize>, cx: &mut Context<Self>) {
+        let table = self.tabs[index].table.clone();
+        let current = table.read(cx).selected_row();
+        if current == focus {
+            return;
+        }
+        let expected = match focus {
+            Some(row) => ExpectedTableEvent::SelectRow(row),
+            None => ExpectedTableEvent::ClearSelection,
+        };
+        self.tabs[index].pending_sync_events.push_back(expected);
+        table.update(cx, |table, cx| {
+            match focus {
+                Some(row) => table.set_selected_row(row, cx),
+                None => table.clear_selection(cx),
+            }
+            cx.notify();
+        });
+    }
+
+    fn on_table_event(&mut self, tab_id: u64, event: &TableEvent, cx: &mut Context<Self>) {
+        let Some(index) = self.tab_index(tab_id) else {
+            return;
+        };
+        match event {
+            TableEvent::DoubleClickedRow(row) => self.open_row(tab_id, *row, cx),
+            TableEvent::RightClickedRow(Some(row)) => {
+                let row = *row;
+                let table = self.tabs[index].table.clone();
+                let switch_focus = table.update(cx, |table, cx| {
+                    let result = table.delegate_mut().ensure_right_click_selection(row);
+                    cx.notify();
+                    result
+                });
+                if let Some(focus) = switch_focus {
+                    self.sync_table_focus(index, focus, cx);
+                    self.reload_stale(cx);
+                    cx.emit(PaneEvent::SelectionChanged);
+                    cx.notify();
+                }
+            }
+            TableEvent::SelectRow(row) => {
+                let row = *row;
+                if self.consume_sync_event(index, ExpectedTableEvent::SelectRow(row)) {
+                    return;
+                }
+                let table = self.tabs[index].table.clone();
+                let desired = table.update(cx, |table, cx| {
+                    let pending = table.delegate_mut().take_pending_row_click(row);
+                    let prev_focus = table.delegate().cursor();
+                    let desired = match pending {
+                        Some(click) if click.click_count >= 2 => {
+                            table.delegate_mut().select_only(row)
+                        }
+                        Some(click) if click.modifiers.shift => table
+                            .delegate_mut()
+                            .select_range_to(row, click.modifiers.secondary(), prev_focus),
+                        Some(click) if click.modifiers.secondary() => {
+                            table.delegate_mut().toggle_select(row, prev_focus)
+                        }
+                        _ => table.delegate_mut().select_only(row),
+                    };
+                    cx.notify();
+                    desired
+                });
+                if desired != Some(row) {
+                    self.sync_table_focus(index, desired, cx);
+                }
+                self.reload_stale(cx);
+                cx.emit(PaneEvent::SelectionChanged);
+                cx.notify();
+            }
+            TableEvent::ClearSelection => {
+                if self.consume_sync_event(index, ExpectedTableEvent::ClearSelection) {
+                    return;
+                }
+                let table = self.tabs[index].table.clone();
+                table.update(cx, |table, cx| {
+                    table.delegate_mut().clear_all_selection();
+                    cx.notify();
+                });
+                self.reload_stale(cx);
+                cx.emit(PaneEvent::SelectionChanged);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     fn on_row_command(&mut self, tab_id: u64, command: RowCommand, cx: &mut Context<Self>) {
         match command {
             RowCommand::LoadMore => self.load_more(tab_id, cx),
             RowCommand::Sort(sort) => self.set_sort(tab_id, sort, cx),
-            RowCommand::MarksChanged => {
+            RowCommand::ToggleMark(row) => {
+                let Some(index) = self.tab_index(tab_id) else {
+                    return;
+                };
+                let table = self.tabs[index].table.clone();
+                let desired = table.update(cx, |table, cx| {
+                    let current = table.selected_row();
+                    let next = table.delegate_mut().toggle_select(row, current);
+                    cx.notify();
+                    next
+                });
+                self.sync_table_focus(index, desired, cx);
+                self.reload_stale(cx);
+                cx.emit(PaneEvent::SelectionChanged);
+                cx.notify();
+            }
+            RowCommand::SelectAllVisible(select_all) => {
+                let Some(index) = self.tab_index(tab_id) else {
+                    return;
+                };
+                let table = self.tabs[index].table.clone();
+                let desired = table.update(cx, |table, cx| {
+                    let next = if select_all {
+                        let current = table.selected_row();
+                        table.delegate_mut().select_all_visible(current)
+                    } else {
+                        table.delegate_mut().clear_all_selection();
+                        None
+                    };
+                    cx.notify();
+                    next
+                });
+                self.sync_table_focus(index, desired, cx);
                 self.reload_stale(cx);
                 cx.emit(PaneEvent::SelectionChanged);
                 cx.notify();
@@ -440,6 +589,22 @@ impl Pane {
             RowCommand::Delete(rows) => cx.emit(PaneEvent::DeleteRequested(rows)),
             RowCommand::CopyAddresses { rows, public } => {
                 cx.emit(PaneEvent::AddressesRequested { rows, public })
+            }
+            RowCommand::EntriesDroppedInto {
+                dragged,
+                target,
+                moving,
+            } => {
+                cx.emit(PaneEvent::Activated);
+                cx.emit(PaneEvent::EntriesDropped {
+                    dragged,
+                    target,
+                    moving,
+                });
+            }
+            RowCommand::FilesDroppedInto { paths, target } => {
+                cx.emit(PaneEvent::Activated);
+                cx.emit(PaneEvent::FilesDropped { paths, target });
             }
             RowCommand::One(action, location, entry) => {
                 cx.emit(PaneEvent::RowActionRequested(action, location, entry));
@@ -493,12 +658,24 @@ impl Pane {
             return;
         }
         self.editing_path = false;
-        let table = self.tabs[self.active].table.clone();
-        table.update(cx, |table, cx| {
-            if table.selected_row().is_none() && table.delegate().shown_count().0 > 0 {
-                table.set_selected_row(0, cx);
+        let active = self.active;
+        let table = self.tabs[active].table.clone();
+        let desired = table.update(cx, |table, cx| {
+            if table.selected_row().is_some() || table.delegate().shown_count().0 == 0 {
+                return None;
             }
+            let next = if let Some(&first) = table.delegate().selected_indices().iter().next() {
+                Some(first)
+            } else {
+                table.delegate_mut().select_only(0)
+            };
+            cx.notify();
+            next
         });
+        if let Some(row) = desired {
+            self.sync_table_focus(active, Some(row), cx);
+            cx.emit(PaneEvent::SelectionChanged);
+        }
         let handle = table.focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -754,8 +931,10 @@ impl Pane {
             }
         }
         let tab = &self.tabs[self.active];
-        let marked = tab.table.read(cx).delegate().marked_count();
-        if !tab.stale || tab.listing.is_busy() || marked > 0 {
+        // A single selected row is restored by EntryId across reloads; only an
+        // active multi-row selection defers background refreshes.
+        let multi_selected = tab.table.read(cx).delegate().marked_count() > 1;
+        if !tab.stale || tab.listing.is_busy() || multi_selected {
             return;
         }
         const COALESCE: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -786,8 +965,8 @@ impl Pane {
     /// Reloads the active tab if it is stale and reloading is safe.
     fn reload_stale(&mut self, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
-        let marked = tab.table.read(cx).delegate().marked_count();
-        if tab.stale && !tab.listing.is_busy() && marked == 0 {
+        let multi_selected = tab.table.read(cx).delegate().marked_count() > 1;
+        if tab.stale && !tab.listing.is_busy() && !multi_selected {
             let id = tab.id;
             self.load(id, true, cx);
         }
@@ -833,21 +1012,11 @@ impl Pane {
         let Some(entry) = tab.table.read(cx).delegate().entry(row).cloned() else {
             return;
         };
-        if !entry.opens_a_location() {
+        let Some(target) = crate::entries_table::row_target_location(current, &entry) else {
             // A file: show it.
             let event = PaneEvent::RowActionRequested(RowAction::Open, current.clone(), entry);
             cx.emit(event);
             return;
-        }
-        let target = match (&entry.prefix, current) {
-            // A remote folder opens at the exact prefix the service gave.
-            (
-                Some(prefix),
-                Location::Objects {
-                    profile_id, bucket, ..
-                },
-            ) => Location::objects(profile_id, bucket, prefix),
-            _ => current.child(&entry.name),
         };
         self.active = index;
         self.open(target, cx);
@@ -863,20 +1032,27 @@ impl Pane {
         };
         let location = self.tabs[index].history.current().clone();
         // A new location starts unfiltered, and the table drops the filter
-        // too; reloading the same one keeps it.
+        // too; reloading or re-sorting the same one keeps it and preserves the
+        // current selection by EntryId.
         let moved = self.tabs[index].table.read(cx).delegate().location() != &location;
         if moved && index == self.active {
             self.filtering = false;
         }
+        let snapshot = if moved {
+            None
+        } else {
+            let table = self.tabs[index].table.read(cx);
+            table.delegate().snapshot(table.selected_row())
+        };
         // Loading every page was asked for the location as it was.
         self.tabs[index].load_all = false;
         let generation = self.tabs[index].listing.begin();
         self.tabs[index].stale = false;
         self.tabs[index].table.update(cx, |table, cx| {
-            // The rows and their selection belong to what is being replaced.
-            table.delegate_mut().clear(location);
-            table.clear_selection(cx);
+            table.delegate_mut().clear_with_restore(location, snapshot);
+            cx.notify();
         });
+        self.sync_table_focus(index, None, cx);
         self.sync_state(index, cx);
         self.request(tab_id, generation, None, fresh, cx);
         cx.emit(PaneEvent::SelectionChanged);
@@ -955,9 +1131,24 @@ impl Pane {
             return;
         };
         self.tabs[index].listed = Some(self.tabs[index].history.current().clone());
-        self.tabs[index]
-            .table
-            .update(cx, |table, _| table.delegate_mut().append(rows));
+        let has_more = self.tabs[index].listing.has_more();
+        let (outcome, fallback_focus) = self.tabs[index].table.update(cx, |table, cx| {
+            let outcome = table.delegate_mut().append(rows);
+            let fallback = if has_more {
+                None
+            } else {
+                table.delegate_mut().finish_restore()
+            };
+            cx.notify();
+            (outcome, fallback)
+        });
+        if let Some(focus) = outcome.focused_row {
+            self.sync_table_focus(index, Some(focus), cx);
+        } else if let Some(fallback) = fallback_focus {
+            if self.tabs[index].table.read(cx).selected_row().is_none() {
+                self.sync_table_focus(index, Some(fallback), cx);
+            }
+        }
         self.sync_state(index, cx);
         cx.emit(PaneEvent::SelectionChanged);
         if self.tabs[index].load_all {
@@ -1041,6 +1232,66 @@ impl Pane {
         });
     }
 
+    /// Whether the active location's table (rather than a text input or open
+    /// editor tab) currently owns keyboard shortcuts like Cmd/Ctrl+A or Space.
+    fn table_owns_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.rows_in_front()
+            && !self
+                .path_input
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+            && !self
+                .filter_input
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+    }
+
+    fn select_all_visible(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !self.table_owns_keyboard(window, cx) {
+            return false;
+        }
+        let active = self.active;
+        let table = self.tabs[active].table.clone();
+        let desired = table.update(cx, |table, cx| {
+            let current = table.selected_row();
+            let next = table.delegate_mut().select_all_visible(current);
+            cx.notify();
+            next
+        });
+        self.sync_table_focus(active, desired, cx);
+        cx.emit(PaneEvent::SelectionChanged);
+        cx.notify();
+        true
+    }
+
+    fn extend_selection_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let active = self.active;
+        let table = self.tabs[active].table.clone();
+        let desired = table.update(cx, |table, cx| {
+            let shown = table.delegate().shown_count().0;
+            if shown == 0 {
+                return None;
+            }
+            let current = table.selected_row().or_else(|| table.delegate().cursor());
+            let target = match current {
+                Some(row) => {
+                    if delta < 0 {
+                        row.saturating_sub(delta.unsigned_abs())
+                    } else {
+                        row.saturating_add(delta as usize).min(shown - 1)
+                    }
+                }
+                None => 0,
+            };
+            let next = table.delegate_mut().select_range_to(target, false, current);
+            cx.notify();
+            next
+        });
+        self.sync_table_focus(active, desired, cx);
+        cx.emit(PaneEvent::SelectionChanged);
+        cx.notify();
+    }
+
     /// Keyboard navigation for the pane. Keys reach here only when the focused
     /// control (the table, a button) did not use them itself.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1050,6 +1301,14 @@ impl Pane {
         }
         let keystroke = &event.keystroke;
         let plain = !keystroke.modifiers.modified();
+        let shift_only = keystroke.modifiers.shift
+            && !keystroke.modifiers.secondary()
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.control;
+        let filter_focused = self
+            .filter_input
+            .focus_handle(cx)
+            .contains_focused(window, cx);
         match keystroke.key.as_str() {
             "escape" if self.editing_path => {
                 self.editing_path = false;
@@ -1057,6 +1316,21 @@ impl Pane {
                 cx.notify();
             }
             _ if self.editing_path => return,
+            "a" if keystroke.modifiers.secondary()
+                && !keystroke.modifiers.shift
+                && !keystroke.modifiers.alt
+                && !filter_focused =>
+            {
+                if !self.select_all_visible(window, cx) {
+                    return;
+                }
+            }
+            "up" if shift_only && !filter_focused => {
+                self.extend_selection_by(-1, cx);
+            }
+            "down" if shift_only && !filter_focused => {
+                self.extend_selection_by(1, cx);
+            }
             "enter" if plain => {
                 let tab = &self.tabs[self.active];
                 if let Some(row) = tab.table.read(cx).selected_row() {
@@ -1081,14 +1355,20 @@ impl Pane {
                 self.show_row_menu(window, cx)
             }
             "menu" | "contextmenu" if plain => self.show_row_menu(window, cx),
-            "space" if plain => {
-                let table = self.tabs[self.active].table.clone();
-                table.update(cx, |table, cx| {
-                    if let Some(row) = table.selected_row() {
-                        table.delegate_mut().toggle_mark(row);
-                        cx.notify();
-                    }
+            "space" if plain && !filter_focused => {
+                let active = self.active;
+                let table = self.tabs[active].table.clone();
+                let desired = table.update(cx, |table, cx| {
+                    let current = table.selected_row();
+                    let target = current.or_else(|| table.delegate().cursor());
+                    let next = target
+                        .map(|row| table.delegate_mut().toggle_select(row, current))
+                        .unwrap_or(None);
+                    cx.notify();
+                    next
                 });
+                self.sync_table_focus(active, desired, cx);
+                self.reload_stale(cx);
                 cx.emit(PaneEvent::SelectionChanged);
                 cx.notify();
             }
@@ -1188,12 +1468,16 @@ impl Pane {
     }
 
     fn apply_filter(&mut self, text: &str, cx: &mut Context<Self>) {
-        let table = self.tabs[self.active].table.clone();
-        table.update(cx, |table, cx| {
-            table.delegate_mut().set_filter(text);
-            table.clear_selection(cx);
+        let active = self.active;
+        let table = self.tabs[active].table.clone();
+        let next_focus = table.update(cx, |table, cx| {
+            let current = table.selected_row();
+            let next = table.delegate_mut().set_filter_preserving(text, current);
             cx.notify();
+            next
         });
+        self.sync_table_focus(active, next_focus, cx);
+        self.reload_stale(cx);
         cx.emit(PaneEvent::SelectionChanged);
         cx.notify();
     }
@@ -1500,33 +1784,91 @@ impl Pane {
             Input::new(&self.path_input).small().into_any_element()
         } else {
             let current = location.clone();
-            Breadcrumb::new()
-                .children(
-                    collapse(location.crumbs(), MAX_CRUMBS)
-                        .into_iter()
-                        .map(|slot| {
-                            let crumb = match slot {
-                                CrumbSlot::Step(crumb) => crumb,
-                                CrumbSlot::Gap => return BreadcrumbItem::new("…").disabled(true),
-                            };
-                            let label: SharedString = match &crumb.location {
-                                Location::Buckets { profile_id } => {
-                                    self.connections.read(cx).name_of(profile_id).into()
-                                }
-                                _ => crumb.label.clone().into(),
-                            };
-                            let item = BreadcrumbItem::new(label);
-                            if crumb.location == current {
-                                item
-                            } else {
-                                let target = crumb.location.clone();
-                                item.on_click(cx.listener(move |pane, _, _, cx| {
-                                    pane.open(target.clone(), cx);
-                                }))
-                            }
-                        }),
-                )
-                .into_any_element()
+            let crumb_label = |crumb: &crate::location::Crumb| -> SharedString {
+                match &crumb.location {
+                    Location::Buckets { profile_id } => {
+                        self.connections.read(cx).name_of(profile_id).into()
+                    }
+                    _ => crumb.label.clone().into(),
+                }
+            };
+            let slots = collapse(location.crumbs(), MAX_CRUMBS);
+            let last_index = slots.len().saturating_sub(1);
+            let mut bar = h_flex().w_full().min_w_0().items_center().gap_0p5();
+            for (idx, slot) in slots.into_iter().enumerate() {
+                if idx > 0 {
+                    bar = bar.child(
+                        Icon::new(IconName::ChevronRight)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .text_color(cx.theme().muted_foreground),
+                    );
+                }
+                match slot {
+                    CrumbSlot::Gap(hidden) => {
+                        let pane = cx.weak_entity();
+                        let items: Vec<(SharedString, Location)> = hidden
+                            .into_iter()
+                            .map(|crumb| (crumb_label(&crumb), crumb.location))
+                            .collect();
+                        bar = bar.child(
+                            Button::new(self.id("crumbs-gap"))
+                                .ghost()
+                                .small()
+                                .label("…")
+                                .tooltip(t!("nav.hidden_folders").into_owned())
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for (label, target) in items.iter().cloned() {
+                                        let pane = pane.clone();
+                                        menu = menu.item(PopupMenuItem::new(label).on_click(
+                                            move |_, _, cx| {
+                                                let _ = pane.update(cx, |pane, cx| {
+                                                    pane.open(target.clone(), cx);
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        );
+                    }
+                    CrumbSlot::Step(crumb) => {
+                        let label = crumb_label(&crumb);
+                        let is_current = idx == last_index && crumb.location == current;
+                        if is_current {
+                            bar = bar.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_1()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(label),
+                            );
+                        } else {
+                            let target = crumb.location.clone();
+                            bar = bar.child(
+                                Button::new((
+                                    SharedString::from(format!("{}-crumb", self.side)),
+                                    idx,
+                                ))
+                                .ghost()
+                                .small()
+                                .max_w(rems(10.))
+                                .label(label)
+                                .on_click(cx.listener(
+                                    move |pane, _, _, cx| {
+                                        pane.open(target.clone(), cx);
+                                    },
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+            bar.into_any_element()
         };
 
         h_flex()
@@ -1777,24 +2119,26 @@ impl Pane {
         let has_selection = !self.selection(cx).entries.is_empty();
         let (shown, loaded) = tab.table.read(cx).delegate().shown_count();
         let filtered = !tab.table.read(cx).delegate().filter().is_empty();
-        let (text, show_failed) = if marked > 0 {
-            (
-                t!("status.marked", marked = marked, count = count).into_owned(),
-                false,
-            )
-        } else if filtered && tab.listing.has_more() {
-            (
-                t!("filter.partial", shown = shown, loaded = loaded).into_owned(),
-                false,
-            )
-        } else if filtered {
-            (
-                t!("filter.complete", shown = shown, loaded = loaded).into_owned(),
-                false,
-            )
-        } else {
-            (text, failed)
-        };
+        let (text, show_failed) =
+            if marked > 1 || (marked == 1 && !failed && !tab.listing.is_busy()) {
+                let total = if filtered { shown } else { count };
+                (
+                    t!("status.marked", marked = marked, count = total).into_owned(),
+                    false,
+                )
+            } else if filtered && tab.listing.has_more() {
+                (
+                    t!("filter.partial", shown = shown, loaded = loaded).into_owned(),
+                    false,
+                )
+            } else if filtered {
+                (
+                    t!("filter.complete", shown = shown, loaded = loaded).into_owned(),
+                    false,
+                )
+            } else {
+                (text, failed)
+            };
         let is_local = matches!(tab.history.current(), Location::Local(_));
         let narrow = self.status_narrow.get();
         let bucket_list = match tab.history.current() {
@@ -2086,17 +2430,33 @@ impl Render for Pane {
                 cx.listener(|_, _, _, cx| cx.emit(PaneEvent::Activated)),
             )
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(
+                |pane, _: &gpui_kit::component::input::SelectAll, window, cx| {
+                    if !pane.select_all_visible(window, cx) {
+                        cx.propagate();
+                    }
+                },
+            ))
             // Dropping onto a pane copies into the location it shows.
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
             .drag_over::<DraggedEntries>(|style, _, _, cx| style.bg(cx.theme().drop_target))
-            .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
+            .on_drop(cx.listener(|pane, paths: &ExternalPaths, _, cx| {
+                let target = pane.location().clone();
                 cx.emit(PaneEvent::Activated);
-                cx.emit(PaneEvent::FilesDropped(paths.paths().to_vec()));
+                cx.emit(PaneEvent::FilesDropped {
+                    paths: paths.paths().to_vec(),
+                    target,
+                });
             }))
-            .on_drop(cx.listener(|_, dragged: &DraggedEntries, window, cx| {
+            .on_drop(cx.listener(|pane, dragged: &DraggedEntries, window, cx| {
+                let target = pane.location().clone();
                 let moving = crate::entries_table::drag_moves(&window.modifiers());
                 cx.emit(PaneEvent::Activated);
-                cx.emit(PaneEvent::EntriesDropped(dragged.clone(), moving));
+                cx.emit(PaneEvent::EntriesDropped {
+                    dragged: dragged.clone(),
+                    target,
+                    moving,
+                });
             }))
             .child(self.render_tabs(cx))
             .map(|this| {
@@ -2112,5 +2472,620 @@ impl Render for Pane {
                         .child(self.render_status(cx)),
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pane, PaneEvent};
+    use crate::app_state::Connections;
+    use crate::entries_table::RowAction;
+    use crate::listing::{Entry, EntryKind, Page};
+    use crate::location::Location;
+    use crate::places::{PaneLayout, Places};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, MouseButton,
+        MouseDownEvent, MouseUpEvent, Point, TestAppContext, WindowBounds, WindowOptions,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn entry(name: &str, kind: EntryKind) -> Entry {
+        Entry {
+            name: name.into(),
+            kind,
+            size: (kind == EntryKind::File).then_some(42),
+            modified: None,
+            prefix: (kind == EntryKind::Folder).then(|| format!("{name}/")),
+        }
+    }
+
+    fn open_pane_with_rows(
+        cx: &mut TestAppContext,
+        location: Location,
+        rows: Vec<Entry>,
+    ) -> (AnyWindowHandle, Entity<Pane>, Rc<RefCell<Vec<String>>>) {
+        cx.update(gpui_kit::init);
+        let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let log_sub = log.clone();
+        let (window, pane) = cx.update(|cx| {
+            let connections = cx.new(|_| Connections::default());
+            let places = cx.new(|_| Places::default());
+            let layout = PaneLayout {
+                tabs: vec![location.clone()],
+                active: 0,
+                sorts: vec![Default::default()],
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(720.), px(460.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                let pane = cx.new(|cx| Pane::new("left", layout, connections, places, window, cx));
+                cx.subscribe(&pane, move |_, event: &PaneEvent, _| {
+                    if let PaneEvent::RowActionRequested(RowAction::Open, _, entry) = event {
+                        log_sub.borrow_mut().push(format!("open:{}", entry.name));
+                    }
+                })
+                .detach();
+                pane
+            })
+            .expect("open pane window")
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                let tab = &mut pane.tabs[0];
+                let generation = tab.listing.begin();
+                let tab_id = tab.id;
+                pane.finish(
+                    tab_id,
+                    generation,
+                    Ok(Page {
+                        entries: rows,
+                        next_token: None,
+                    }),
+                    cx,
+                );
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (window, pane, log)
+    }
+
+    fn click_row_with_modifiers(
+        window: &mut gpui_kit::Window,
+        row: usize,
+        modifiers: Modifiers,
+        cx: &mut gpui_kit::App,
+    ) {
+        let pos = window.find(("row", row)).bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: pos,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+    }
+
+    fn selected_names(cx: &mut TestAppContext, pane: &Entity<Pane>) -> Vec<String> {
+        cx.update(|cx| {
+            pane.read(cx)
+                .selection(cx)
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        })
+    }
+
+    fn focused_row(cx: &mut TestAppContext, pane: &Entity<Pane>) -> Option<usize> {
+        cx.update(|cx| pane.read(cx).tabs[0].table.read(cx).selected_row())
+    }
+
+    #[gpui_kit::test]
+    async fn desktop_multi_selection_interaction_matrix(cx: &mut TestAppContext) {
+        let loc = Location::objects("p1", "bucket", "");
+        let rows = vec![
+            entry("a.txt", EntryKind::File),
+            entry("b.txt", EntryKind::File),
+            entry("c.txt", EntryKind::File),
+            entry("d.txt", EntryKind::File),
+            entry("e.txt", EntryKind::File),
+        ];
+        let (window, pane, log) = open_pane_with_rows(cx, loc, rows);
+
+        let secondary = Modifiers::secondary_key();
+
+        // 1. Plain click selects only row 1.
+        cx.update_window(window, |_, window, cx| {
+            click_row_with_modifiers(window, 1, Modifiers::none(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["b.txt"]);
+        assert_eq!(focused_row(cx, &pane), Some(1));
+
+        // 2. Cmd/Ctrl+Click adds row 3.
+        cx.update_window(window, |_, window, cx| {
+            click_row_with_modifiers(window, 3, secondary, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["b.txt", "d.txt"]);
+        assert_eq!(focused_row(cx, &pane), Some(3));
+
+        // 3. Cmd/Ctrl+Click on currently focused row 3 removes it and relocates focus to row 1.
+        cx.update_window(window, |_, window, cx| {
+            click_row_with_modifiers(window, 3, secondary, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["b.txt"]);
+        assert_eq!(focused_row(cx, &pane), Some(1));
+
+        // 4. Shift+Click extends from anchor 1 to 4, then shrinks to 2.
+        cx.update_window(window, |_, window, cx| {
+            click_row_with_modifiers(window, 4, Modifiers::shift(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            selected_names(cx, &pane),
+            ["b.txt", "c.txt", "d.txt", "e.txt"]
+        );
+        assert_eq!(focused_row(cx, &pane), Some(4));
+
+        cx.update_window(window, |_, window, cx| {
+            click_row_with_modifiers(window, 2, Modifiers::shift(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["b.txt", "c.txt"]);
+        assert_eq!(focused_row(cx, &pane), Some(2));
+
+        // 5. Right-click on already-selected row 1 preserves multi-selection {1, 2}.
+        cx.update_window(window, |_, window, cx| {
+            window.right_click(("row", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["b.txt", "c.txt"]);
+
+        // Dismiss the context menu before right-clicking another row.
+        cx.update_window(window, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 6. Right-click on unselected row 4 switches selection to {4}.
+        cx.update_window(window, |_, window, cx| {
+            window.right_click(("row", 4usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["e.txt"]);
+        assert_eq!(focused_row(cx, &pane), Some(4));
+
+        // Dismiss the context menu before keyboard tests.
+        cx.update_window(window, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 7. Shift+Up / Shift+Down extends and shrinks keyboard range from anchor 4.
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| pane.focus(window, cx));
+            window.press("shift-up", cx);
+            window.press("shift-up", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["c.txt", "d.txt", "e.txt"]);
+        assert_eq!(focused_row(cx, &pane), Some(2));
+
+        cx.update_window(window, |_, window, cx| {
+            window.press("shift-down", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["d.txt", "e.txt"]);
+        assert_eq!(focused_row(cx, &pane), Some(3));
+
+        // 8. Space toggles focused row 3 off cleanly (focus moves to remaining row 4).
+        cx.update_window(window, |_, window, cx| {
+            window.press("space", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["e.txt"]);
+        assert_eq!(focused_row(cx, &pane), Some(4));
+
+        // 9. MARK checkbox toggles row 0 without clearing row 4.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("mark", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["a.txt", "e.txt"]);
+
+        // 10. Cmd/Ctrl+A selects visible rows only when filtered, and never
+        //     intercepts Cmd/Ctrl+A while editing the filter input.
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| pane.apply_filter("a", cx));
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            pane.update(cx, |pane, cx| pane.focus(window, cx));
+            window.press("secondary-a", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["a.txt"]);
+
+        // Clear filter and verify Cmd/Ctrl+A selects all 5 visible rows.
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| pane.apply_filter("", cx));
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            pane.update(cx, |pane, cx| pane.focus(window, cx));
+            window.press("secondary-a", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            selected_names(cx, &pane),
+            ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        );
+
+        // When filter input is focused, secondary-a stays inside the Input
+        // and does not change the table's selection.
+        cx.update_window(window, |_, window, cx| {
+            click_row_with_modifiers(window, 0, Modifiers::none(), cx);
+            pane.update(cx, |pane, cx| pane.open_filter(window, cx));
+            window.render_frame(cx);
+            window.press("secondary-a", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(selected_names(cx, &pane), ["a.txt"]);
+
+        // 11. Double-clicking a file row opens it cleanly.
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| pane.close_filter(window, cx));
+            window.render_frame(cx);
+            window.double_click(("row", 2usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(log.borrow().as_slice(), ["open:c.txt"]);
+    }
+
+    #[gpui_kit::test]
+    async fn row_level_drop_targets_folders_and_buckets_without_double_firing_parent(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{ExternalPaths, FileDropEvent};
+        use std::path::PathBuf;
+
+        let root_loc = Location::objects("p1", "bucket-a", "dir/");
+        let rows = vec![
+            Entry {
+                name: "sub".into(),
+                kind: EntryKind::Folder,
+                size: None,
+                modified: None,
+                prefix: Some("dir/sub/".into()),
+            },
+            entry("readme.txt", EntryKind::File),
+        ];
+
+        cx.update(gpui_kit::init);
+        let drops: Rc<RefCell<Vec<(String, Location)>>> = Rc::new(RefCell::new(Vec::new()));
+        let drops_sub = drops.clone();
+        let (window, pane) = cx.update(|cx| {
+            let connections = cx.new(|_| Connections::default());
+            let places = cx.new(|_| Places::default());
+            let layout = PaneLayout {
+                tabs: vec![root_loc.clone()],
+                active: 0,
+                sorts: vec![Default::default()],
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(720.), px(460.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                let pane = cx.new(|cx| Pane::new("left", layout, connections, places, window, cx));
+                cx.subscribe(&pane, move |_, event: &PaneEvent, _| match event {
+                    PaneEvent::EntriesDropped {
+                        dragged, target, ..
+                    } => {
+                        let names = dragged
+                            .entries
+                            .iter()
+                            .map(|e| e.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        drops_sub
+                            .borrow_mut()
+                            .push((format!("entries:{names}"), target.clone()));
+                    }
+                    PaneEvent::FilesDropped { paths, target } => {
+                        let names = paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        drops_sub
+                            .borrow_mut()
+                            .push((format!("files:{names}"), target.clone()));
+                    }
+                    _ => {}
+                })
+                .detach();
+                pane
+            })
+            .expect("open pane window")
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                let tab = &mut pane.tabs[0];
+                let generation = tab.listing.begin();
+                let tab_id = tab.id;
+                pane.finish(
+                    tab_id,
+                    generation,
+                    Ok(Page {
+                        entries: rows,
+                        next_token: None,
+                    }),
+                    cx,
+                );
+            });
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        // 1. Internal DraggedEntries dragged from file row (1) onto folder row (0):
+        //    must emit EntriesDropped ONCE targeting dir/sub/, NOT parent dir/.
+        cx.update_window(window, |_, window, cx| {
+            window.drag_to(("row", 1usize), ("row", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            drops.borrow().as_slice(),
+            [(
+                "entries:readme.txt".to_string(),
+                Location::objects("p1", "bucket-a", "dir/sub/"),
+            )],
+            "dropping onto folder row must fire once for the folder, never also parent Pane"
+        );
+        drops.borrow_mut().clear();
+
+        // 2. ExternalPaths dropped onto folder row (0):
+        //    must emit FilesDropped ONCE targeting dir/sub/.
+        cx.update_window(window, |_, window, cx| {
+            let folder_pos = window.find(("row", 0usize)).bounds().center();
+            let paths = ExternalPaths([PathBuf::from("/tmp/hello.txt")].into_iter().collect());
+            window.dispatch_event(
+                gpui_kit::PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: folder_pos,
+                    paths,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::FileDrop(FileDropEvent::Submit {
+                    position: folder_pos,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            drops.borrow().as_slice(),
+            [(
+                "files:/tmp/hello.txt".to_string(),
+                Location::objects("p1", "bucket-a", "dir/sub/"),
+            )],
+            "OS file drop onto folder row must fire once for the folder, never also parent Pane"
+        );
+        drops.borrow_mut().clear();
+
+        // 3. ExternalPaths dropped onto plain file row (1):
+        //    plain files are NOT drop targets, so drop falls through to parent Pane (dir/).
+        cx.update_window(window, |_, window, cx| {
+            let file_pos = window.find(("row", 1usize)).bounds().center();
+            let paths = ExternalPaths([PathBuf::from("/tmp/plain.txt")].into_iter().collect());
+            window.dispatch_event(
+                gpui_kit::PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: file_pos,
+                    paths,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::FileDrop(FileDropEvent::Submit { position: file_pos }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            drops.borrow().as_slice(),
+            [(
+                "files:/tmp/plain.txt".to_string(),
+                Location::objects("p1", "bucket-a", "dir/"),
+            )],
+            "dropping onto plain file row must bubble once to parent Pane"
+        );
+        drops.borrow_mut().clear();
+
+        // 4. Bucket row drop target: switch pane to Buckets list and drop OS file onto bucket row.
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.open(
+                    Location::Buckets {
+                        profile_id: "p2".into(),
+                    },
+                    cx,
+                );
+                let tab = &mut pane.tabs[0];
+                let generation = tab.listing.begin();
+                let tab_id = tab.id;
+                pane.finish(
+                    tab_id,
+                    generation,
+                    Ok(Page {
+                        entries: vec![Entry {
+                            name: "archive-bucket".into(),
+                            kind: EntryKind::Bucket,
+                            size: None,
+                            modified: None,
+                            prefix: None,
+                        }],
+                        next_token: None,
+                    }),
+                    cx,
+                );
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let bucket_pos = window.find(("row", 0usize)).bounds().center();
+            let paths = ExternalPaths([PathBuf::from("/tmp/up.bin")].into_iter().collect());
+            window.dispatch_event(
+                gpui_kit::PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: bucket_pos,
+                    paths,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::FileDrop(FileDropEvent::Submit {
+                    position: bucket_pos,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            drops.borrow().as_slice(),
+            [(
+                "files:/tmp/up.bin".to_string(),
+                Location::objects("p2", "archive-bucket", ""),
+            )],
+            "dropping onto bucket row must target bucket root once"
+        );
+    }
+
+    #[test]
+    fn row_target_location_plans_cross_profile_cross_bucket_and_refuses_into_itself() {
+        use crate::entries_table::row_target_location;
+        use crate::transfer_plan::{plan, Plan, Refusal};
+
+        let src_dir = Location::objects("p1", "b1", "a/");
+        let sub_entry = Entry {
+            name: "sub".into(),
+            kind: EntryKind::Folder,
+            size: None,
+            modified: None,
+            prefix: Some("a/sub/".into()),
+        };
+        let file_entry = entry("doc.txt", EntryKind::File);
+        assert_eq!(row_target_location(&src_dir, &file_entry), None);
+        let sub_target = row_target_location(&src_dir, &sub_entry).unwrap();
+        assert_eq!(sub_target, Location::objects("p1", "b1", "a/sub/"));
+
+        // Dropping folder `sub` onto itself -> Refusal::IntoItself.
+        assert_eq!(
+            plan(&src_dir, std::slice::from_ref(&sub_entry), &sub_target),
+            Err(Refusal::IntoItself)
+        );
+        // Dropping file onto subfolder -> Plan::CopyWithin.
+        assert!(matches!(
+            plan(&src_dir, std::slice::from_ref(&file_entry), &sub_target),
+            Ok(Plan::CopyWithin { .. })
+        ));
+        // Dropping onto bucket row in another connection -> Plan::CopyAcross.
+        let other_buckets = Location::Buckets {
+            profile_id: "p2".into(),
+        };
+        let bucket_row = Entry {
+            name: "b2".into(),
+            kind: EntryKind::Bucket,
+            size: None,
+            modified: None,
+            prefix: None,
+        };
+        let bucket_target = row_target_location(&other_buckets, &bucket_row).unwrap();
+        assert_eq!(bucket_target, Location::objects("p2", "b2", ""));
+        assert!(matches!(
+            plan(&src_dir, &[file_entry], &bucket_target),
+            Ok(Plan::CopyAcross { .. })
+        ));
+    }
+
+    #[gpui_kit::test]
+    async fn breadcrumb_ellipsis_dropdown_navigates_to_hidden_ancestors(cx: &mut TestAppContext) {
+        let deep = Location::objects("p1", "archive", "2024/q1/reports/final/");
+        let (window, pane, _) = open_pane_with_rows(cx, deep, vec![]);
+
+        // Deep path (6 crumbs: root, archive, 2024, q1, reports, final) renders
+        // root + ellipsis gap + parent ("reports") + current ("final").
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("left-crumbs-gap");
+            // Open the ellipsis dropdown menu and navigate to hidden ancestor "2024"
+            // (second item in hidden list: [archive, 2024, q1]).
+            window.click("left-crumbs-gap", cx);
+            window.render_frame(cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let now = cx.update(|cx| pane.read(cx).location().clone());
+        assert_eq!(
+            now,
+            Location::objects("p1", "archive", "2024/"),
+            "selecting hidden ancestor from ellipsis dropdown must navigate directly to it"
+        );
     }
 }

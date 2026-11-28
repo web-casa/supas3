@@ -37,6 +37,10 @@ impl Workspace {
         let Some(file) = file_of(source, entry) else {
             return;
         };
+        if action == RowAction::OpenExternal {
+            self.open_with_system_app(file, entry.name.clone(), entry.size, window, cx);
+            return;
+        }
         let name: SharedString = entry.name.clone().into();
         let Some(object) = file.remote().cloned() else {
             // A local file: nothing to ask the backend first.
@@ -103,11 +107,11 @@ impl Workspace {
     ) {
         let name: SharedString = entry.name.clone().into();
         let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
-        // Text opens in a tab of the pane it was opened from; images and
-        // notes in a dialog.
+        // Text and SVG open in a tab of the pane they were opened from; images,
+        // media metadata cards and notes open in a dialog.
         let in_tab = matches!(
             crate::object_actions::opening(&entry.name, entry.size),
-            crate::object_actions::Opening::Text
+            crate::object_actions::Opening::Text | crate::object_actions::Opening::Svg
         );
         let view = cx
             .new(|cx| ObjectView::new(file, &entry.name, entry.size, guarded, in_tab, window, cx));
@@ -152,6 +156,56 @@ impl Workspace {
                 .on_ok(|_, _, _| false)
                 .child(view.clone())
         });
+    }
+
+    /// Opens a local file directly or streams a remote object (up to 64 MiB)
+    /// into the app-private read-only preview cache and launches the OS default
+    /// application via `cx.open_with_system`.
+    pub(super) fn open_with_system_app(
+        &mut self,
+        file: FileRef,
+        name: String,
+        size: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::listing::format_size;
+        use crate::object_actions::EXTERNAL_OPEN_LIMIT;
+
+        if matches!(file, FileRef::Remote(_)) && size.is_some_and(|s| s > EXTERNAL_OPEN_LIMIT) {
+            let message = t!(
+                "view.external_too_large",
+                limit = format_size(EXTERNAL_OPEN_LIMIT)
+            )
+            .into_owned();
+            Self::notify(NotificationType::Info, message, window, cx);
+            return;
+        }
+        let Some(requests) = AppBackend::requests(cx) else {
+            let message = t!("error.backend_stopped").into_owned();
+            Self::notify(NotificationType::Error, message, window, cx);
+            return;
+        };
+        if matches!(file, FileRef::Remote(_)) {
+            Self::notify(
+                NotificationType::Info,
+                t!("view.opening_external").into_owned(),
+                window,
+                cx,
+            );
+        }
+        cx.spawn_in(window, async move |_, cx| {
+            let result = requests.prepare_external_open(file, name).await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(path) => cx.open_with_system(&path),
+                Err(error) => {
+                    let message =
+                        t!("view.external_failed", detail = brief_error(&error)).into_owned();
+                    Self::notify(NotificationType::Error, message, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens the dialog that syncs a local folder to what the other pane
