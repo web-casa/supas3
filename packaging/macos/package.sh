@@ -71,11 +71,25 @@ fi
 if [ "${MACOS_NOTARIZE:-}" = 1 ]; then
   [ -n "$identity" ] || { echo "notarization needs MACOS_SIGN_IDENTITY" >&2; exit 2; }
   : "${APPLE_ID:?}" "${APPLE_PASSWORD:?}" "${APPLE_TEAM_ID:?}"
-  # The password is read from the environment, not passed on the command
-  # line, so it does not appear in the process list or the log.
-  xcrun notarytool submit "$out/$name.dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
-    --password "@env:APPLE_PASSWORD" --wait --timeout 30m | tee "$work/notary.log"
-  grep -q "status: Accepted" "$work/notary.log" || { echo "Apple did not accept the disk image" >&2; exit 1; }
+  apple_id=$(printf '%s' "$APPLE_ID" | tr -d '[:space:]')
+  apple_password=$(printf '%s' "$APPLE_PASSWORD" | tr -d '[:space:]')
+  apple_team_id=$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')
+  if [ -z "$apple_id" ] || [ -z "$apple_password" ] || [ -z "$apple_team_id" ]; then
+    echo "notarization credentials must not be blank" >&2
+    exit 2
+  fi
+  # notarytool does not support altool's @env: syntax; pass the trimmed secret directly.
+  xcrun notarytool submit "$out/$name.dmg" --apple-id "$apple_id" --team-id "$apple_team_id" \
+    --password "$apple_password" --wait --timeout 30m | tee "$work/notary.log"
+  if ! grep -q "status: Accepted" "$work/notary.log"; then
+    submission_id=$(sed -n 's/^[[:space:]]*id:[[:space:]]*\([^[:space:]]*\).*/\1/p' "$work/notary.log" | head -1)
+    if [ -n "$submission_id" ]; then
+      xcrun notarytool log "$submission_id" --apple-id "$apple_id" --team-id "$apple_team_id" \
+        --password "$apple_password" >&2 || true
+    fi
+    echo "Apple did not accept the disk image" >&2
+    exit 1
+  fi
   xcrun stapler staple "$out/$name.dmg"
   xcrun stapler validate "$out/$name.dmg"
   spctl --assess --type open --context context:primary-signature --verbose "$out/$name.dmg"
