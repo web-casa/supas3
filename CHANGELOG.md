@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0
+## 0.5.3
 
 - Dedicated **MinIO** service preset (`Provider::Minio` / `Service::Minio`) with path-style addressing, optional region (defaulting to `us-east-1`), dotted bucket name support, and write-guard behavior calibrated against MinIO `RELEASE.2025-04-22T22-12-26Z`.
 - **AWS SSO / IAM Identity Center** support in the connection workflow: local `~/.aws/config` SSO profiles (including role profiles chaining through `source_profile`) are now selectable with `(SSO)` badges, can sign in via AWS CLI v2 directly from the connection form, sidebar connection menu, or expired-session pane error banner with live verification URL / device code display and immediate cancellation, and invalidate all matching cached S3 clients (including chained `source_profile` and shared `sso_session` profiles) on completion.

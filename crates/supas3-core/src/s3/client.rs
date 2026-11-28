@@ -196,12 +196,22 @@ pub(crate) async fn load_sdk_config(
             ensure_region(loader.load().await)
         }
         CredentialType::SharedConfig { profile_name } => {
-            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .profile_name(profile_name.as_deref().unwrap_or("default"));
-            if let Some(region) = explicit_region {
-                loader = loader.region(Region::new(region));
-            }
-            ensure_region(loader.load().await)
+            let name = profile_name.as_deref().unwrap_or("default");
+            let region_provider = aws_config::meta::region::RegionProviderChain::first_try(
+                explicit_region.map(Region::new),
+            )
+            .or_else(aws_config::environment::region::EnvironmentVariableRegionProvider::new())
+            .or_else(
+                aws_config::profile::region::ProfileFileRegionProvider::builder()
+                    .profile_name(name)
+                    .build(),
+            )
+            .or_else(Region::new("us-east-1"));
+            aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .profile_name(name)
+                .region(region_provider)
+                .load()
+                .await
         }
         CredentialType::Manual {
             access_key_id,
@@ -1234,6 +1244,7 @@ mod tests {
             "AWS_SHARED_CREDENTIALS_FILE",
             "AWS_REGION",
             "AWS_DEFAULT_REGION",
+            "AWS_EC2_METADATA_DISABLED",
         ];
         let _restore = RestoreEnv(keys.iter().map(|&k| (k, std::env::var_os(k))).collect());
 
@@ -1249,6 +1260,7 @@ mod tests {
 
         std::env::set_var("AWS_CONFIG_FILE", &config_path);
         std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", &creds_path);
+        std::env::set_var("AWS_EC2_METADATA_DISABLED", "true");
         std::env::remove_var("AWS_REGION");
         std::env::remove_var("AWS_DEFAULT_REGION");
 
