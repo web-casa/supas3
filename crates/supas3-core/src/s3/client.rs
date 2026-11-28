@@ -254,6 +254,17 @@ impl S3ClientManager {
         self.get_client_for_region(profile, &region).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_client(&self, profile: &Profile, region: &str, client: Client) {
+        let key = (profile.cache_identity(), region.to_string());
+        let mut cache = self
+            .clients
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.clients.insert(key.clone(), client);
+        cache.owners.insert(key, profile.id.clone());
+    }
+
     /// Get or create an S3 client for the given profile and specific region.
     /// Fast path holds only a short read lock; misses build off-lock using
     /// per-`(identity, region, generation)` single-flight coalescing.

@@ -53,6 +53,32 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Checks Cargo.lock against the RustSec advisory database. Fails on any
+  # known security vulnerability or advisory-db fetch failure, and blocks
+  # draft release creation.
+  audit:
+    name: Security audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: audit
+          cache-bin: true
+
+      - name: Install cargo-audit
+        run: |
+          if ! cargo audit --version 2>/dev/null | grep -q 'cargo-audit 0.22.2'; then
+            cargo install --locked --force cargo-audit@0.22.2
+          fi
+
+      - name: Audit dependencies
+        run: cargo audit
+
   build:
     name: ${{ matrix.name }}
     needs: licenses
@@ -101,6 +127,15 @@ jobs:
         run: rustc --version --verbose
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: runner.os == 'Linux'
+        with:
+          key: ubuntu-22.04-${{ matrix.target }}
+          workspaces: |
+            . -> target
+            . -> target-compat
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: runner.os != 'Linux'
         with:
           key: ${{ matrix.target }}
 
@@ -108,11 +143,44 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo fmt --all --check
 
+      - name: Lint (clippy)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Test
         run: cargo test --workspace --locked
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+
       - name: Build release
+        if: runner.os != 'Linux'
         run: cargo build --release --locked -p supas3-app
+
+      # Builds and packages Linux artifacts inside an Ubuntu 22.04 container
+      # with an isolated target-compat directory so shipped binaries stay on
+      # the glibc 2.35+ ABI baseline while runners remain on Ubuntu 24.04.
+      - name: Build release and package (Linux, glibc 2.35 compat)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" \
+            "$RUNNER_TEMP/cargo-compat" "$RUNNER_TEMP/rustup-compat"
+          docker run --rm \
+            -v "$PWD:/work" \
+            -v "$RUNNER_TEMP/cargo-compat:/cargo" \
+            -v "$HOME/.cargo/registry:/cargo/registry" \
+            -v "$HOME/.cargo/git:/cargo/git" \
+            -v "$RUNNER_TEMP/rustup-compat:/rustup" \
+            -e CARGO_HOME=/cargo \
+            -e RUSTUP_HOME=/rustup \
+            -e CARGO_TARGET_DIR=/work/target-compat \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_TERM_COLOR=always \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -w /work \
+            ubuntu:22.04 /work/packaging/linux/build-compat.sh THIRD_PARTY_LICENSES.txt dist
 
       # Runs the real binary on a virtual display and waits until its window
       # exists and has drawn content, which a process that hangs during
@@ -127,7 +195,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
             # The app closes its own window five seconds after it opens; it
             # must then end by itself, the way it does when a person closes it.
-            SUPAS3_EXIT_AFTER_LAUNCH=close target/release/supas3 &
+            SUPAS3_EXIT_AFTER_LAUNCH=close target-compat/release/supas3 &
             pid=$!
             for attempt in $(seq 1 30); do
               if ! kill -0 "$pid" 2>/dev/null; then
@@ -217,29 +285,46 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "the app ended with code $($process.ExitCode)" }
           if (-not (Test-Path $env:SUPAS3_LAUNCH_REPORT)) { throw "the window never drew a frame" }
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: third-party-licenses
-
-      - name: Package (Linux)
+      - name: Verify packages (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get install -y --no-install-recommends rpm
-          packaging/linux/package.sh target/release/supas3 THIRD_PARTY_LICENSES.txt dist
-          # The package must install with its declared dependencies and put
-          # the program on the path.
+          # The .deb must install with its declared dependencies on Ubuntu 24.04.
           sudo apt-get install -y --no-install-recommends ./dist/*.deb
           test -x /usr/bin/supas3
           test -f /usr/share/doc/supas3/THIRD_PARTY_LICENSES.txt
           grep -q 'Lucide Icons and Contributors' /usr/share/doc/supas3/LICENSES/Lucide-ISC.txt
+          # The .deb installs and the AppImage launches and renders on Ubuntu 22.04 (glibc 2.35).
+          docker run --rm -v "$PWD/dist:/dist:ro" ubuntu:22.04 bash -euo pipefail -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              -o DPkg::Options::="--path-include=/usr/share/doc/supas3/*" \
+              /dist/*.deb mesa-vulkan-drivers xvfb xauth fonts-dejavu-core
+            test -x /usr/bin/supas3
+            test -f /usr/share/doc/supas3/THIRD_PARTY_LICENSES.txt
+            grep -q "Lucide Icons and Contributors" /usr/share/doc/supas3/LICENSES/Lucide-ISC.txt
+            cp /dist/*.AppImage /tmp/supas3.AppImage
+            chmod +x /tmp/supas3.AppImage
+            mkdir -p /tmp/appimage-check
+            (cd /tmp/appimage-check \
+              && APPIMAGE_EXTRACT_AND_RUN=1 /tmp/supas3.AppImage --appimage-extract > /dev/null \
+              && test -x squashfs-root/AppRun && test -x squashfs-root/usr/bin/supas3 \
+              && test -f squashfs-root/usr/share/doc/supas3/THIRD_PARTY_LICENSES.txt)
+            shopt -s nullglob
+            icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+            test "${#icds[@]}" -ge 1
+            icd="${icds[0]}"
+            VK_ICD_FILENAMES="$icd" \
+              XDG_CONFIG_HOME=/tmp/config \
+              APPIMAGE_EXTRACT_AND_RUN=1 \
+              SUPAS3_EXIT_AFTER_LAUNCH=close \
+              SUPAS3_LAUNCH_REPORT=/tmp/launch-report \
+              timeout 60 xvfb-run -a -s "-screen 0 1280x800x24" /tmp/supas3.AppImage
+            test -f /tmp/launch-report
+          '
           # The RPM installs on Fedora with the dependencies it declares.
           docker run --rm -v "$PWD/dist:/dist:ro" fedora:42 sh -euc \
             'dnf install -y -q --setopt=install_weak_deps=False /dist/*.rpm; test -x /usr/bin/supas3; test -f /usr/share/doc/supas3/THIRD_PARTY_LICENSES.txt'
-          # The AppImage holds the program, its launcher and the licenses.
-          (mkdir -p appimage-check && cd appimage-check \
-            && APPIMAGE_EXTRACT_AND_RUN=1 ../dist/*.AppImage --appimage-extract > /dev/null \
-            && test -x squashfs-root/AppRun && test -x squashfs-root/usr/bin/supas3 \
-            && test -f squashfs-root/usr/share/doc/supas3/THIRD_PARTY_LICENSES.txt)
 
       # With a Developer ID certificate in the repository's secrets the app
       # is signed with it, and a version tag is also notarized. Without one
@@ -254,16 +339,25 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
+          keychain=""
+          cert_file="$RUNNER_TEMP/certificate.p12"
+          cleanup_signing() {
+            rm -f "$cert_file"
+            if [ -n "$keychain" ]; then
+              security delete-keychain "$keychain" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_signing EXIT
           if [ -n "$APPLE_CERTIFICATE" ]; then
             keychain=$RUNNER_TEMP/signing.keychain-db
             keychain_password=$(uuidgen)
-            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert_file"
             security create-keychain -p "$keychain_password" "$keychain"
             security set-keychain-settings -lut 3600 "$keychain"
             security unlock-keychain -p "$keychain_password" "$keychain"
-            security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            security import "$cert_file" -k "$keychain" \
               -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-            rm "$RUNNER_TEMP/certificate.p12"
+            rm -f "$cert_file"
             security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
             security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
             MACOS_SIGN_IDENTITY=$(security find-identity -v -p codesigning "$keychain" \
@@ -275,7 +369,6 @@ jobs:
             echo "No signing certificate is configured; the package is signed ad hoc."
           fi
           packaging/macos/package.sh target/release/supas3 THIRD_PARTY_LICENSES.txt dist
-          if [ -n "$APPLE_CERTIFICATE" ]; then security delete-keychain "$keychain"; fi
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -302,7 +395,7 @@ jobs:
   release:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, audit]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

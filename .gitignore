@@ -1,4 +1,5 @@
 target/
+target-compat/
 .DS_Store
 *.local
 .env

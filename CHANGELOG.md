@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+- Linux release packages (`.deb`, `.rpm`, `.AppImage`, and `.tar.gz`) now target the `glibc 2.35+` ABI baseline (built inside an isolated Ubuntu 22.04 container with automated `.gnu.version_r` ABI ceiling checks and multi-distro container verification), extending support to Ubuntu 22.04 LTS, Debian 12, and other glibc 2.35+ distributions.
+- Removed the legacy duplicate TLS/HTTP stack (`hyper 0.14`, `h2 0.3`, `rustls 0.21`, `rustls-webpki 0.101`) along with unused `sigv4a`, `anyhow`, and excess `tokio` features in the storage backend, and applied targeted security patch updates (`rustls 0.23.46`, `rustls-webpki 0.103.17`, `webpki-roots 1.0.12`, `url 2.5.9`, `ctutils 0.4.8`), resolving all known `cargo audit` vulnerabilities.
+- Strengthened CI and packaging hygiene: added `cargo clippy --workspace --all-targets --locked -- -D warnings` and a release-blocking `cargo-audit` security check, ensured macOS temporary signing keychains and certificates are always cleaned up on exit, and removed the redundant loose `supas3.ico` from Windows portable `.zip` archives.
+- Refactored the four largest source modules (`transfer/manager`, `commands/operations`, `backend`, and `workspace`) into cohesive submodule directories with zero behavioral regressions and added region-discovery client-reuse regression coverage.
+
 ## 0.5.0
 
 - Scheduled one-way sync jobs: create, edit, pause/resume, run on demand, cancel, and delete saved local-to-storage sync jobs from the new "Scheduled jobs…" manager in the sidebar or directly via "Save as scheduled job…" in folder sync preview. Destinations and replacement policies require explicit user approval bound to the reviewed connection identity, active runs cannot be edited or deleted, cancelling an active run pauses its schedule, and missed schedules while the app was closed stay paused until resumed.

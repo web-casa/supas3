@@ -60,7 +60,7 @@ pub enum RowAction {
 }
 
 /// Carries a row command to the owning pane.
-type Commands = Rc<dyn Fn(RowCommand, &mut Window, &mut App)>;
+pub type Commands = Rc<dyn Fn(RowCommand, &mut Window, &mut App)>;
 
 /// Rows taken from a pane, with the location they were in.
 #[derive(Debug, Clone)]
@@ -387,7 +387,7 @@ impl EntriesDelegate {
     }
 
     /// Where the menu's commands go, to run one as the menu would.
-    pub fn commands(&self) -> Rc<dyn Fn(RowCommand, &mut Window, &mut App)> {
+    pub fn commands(&self) -> Commands {
         self.commands.clone()
     }
 }

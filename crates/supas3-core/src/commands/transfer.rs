@@ -564,9 +564,36 @@ pub async fn retry_transfer(
     Ok(new_id)
 }
 
+pub async fn remove_transfer(
+    job_id: String,
+    transfer_state: State<'_, TransferState>,
+) -> Result<bool> {
+    Ok(transfer_state.remove_job(&job_id).await)
+}
+
+pub async fn clear_completed_transfers(transfer_state: State<'_, TransferState>) -> Result<usize> {
+    Ok(transfer_state.clear_completed().await)
+}
+
+pub async fn set_transfer_concurrency(
+    max_concurrency: u32,
+    transfer_state: State<'_, TransferState>,
+) -> Result<()> {
+    transfer_state.set_max_concurrency(max_concurrency as usize);
+    Ok(())
+}
+
+pub async fn set_transfer_bandwidth(
+    bytes_per_second: u64,
+    transfer_state: State<'_, TransferState>,
+) -> Result<()> {
+    transfer_state.set_bandwidth_limit(bytes_per_second)
+}
+
 #[cfg(test)]
 mod tests {
     use super::safe_relative_download_path;
+    use std::path::PathBuf;
 
     #[test]
     fn missing_upload_folder_fails_instead_of_queuing_zero_files() {
@@ -594,7 +621,6 @@ mod tests {
         }
         assert!(safe_relative_download_path("a/b.txt").is_ok());
     }
-    use std::path::PathBuf;
 
     #[test]
     fn folder_download_path_accepts_nested_object_keys() {
@@ -617,30 +643,4 @@ mod tests {
         assert!(safe_relative_download_path("C:\\temp\\escaped.txt").is_err());
         assert!(safe_relative_download_path("safe/C:\\temp\\escaped.txt").is_err());
     }
-}
-
-pub async fn remove_transfer(
-    job_id: String,
-    transfer_state: State<'_, TransferState>,
-) -> Result<bool> {
-    Ok(transfer_state.remove_job(&job_id).await)
-}
-
-pub async fn clear_completed_transfers(transfer_state: State<'_, TransferState>) -> Result<usize> {
-    Ok(transfer_state.clear_completed().await)
-}
-
-pub async fn set_transfer_concurrency(
-    max_concurrency: u32,
-    transfer_state: State<'_, TransferState>,
-) -> Result<()> {
-    transfer_state.set_max_concurrency(max_concurrency as usize);
-    Ok(())
-}
-
-pub async fn set_transfer_bandwidth(
-    bytes_per_second: u64,
-    transfer_state: State<'_, TransferState>,
-) -> Result<()> {
-    transfer_state.set_bandwidth_limit(bytes_per_second)
 }

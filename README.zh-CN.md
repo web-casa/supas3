@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-> **状态：** 版本 0.5.0。已在下表所列服务的真实存储桶上测试，但它仍是新软件：不能丢失的数据请另留副本。
+> **状态：** 版本 0.5.1。已在下表所列服务的真实存储桶上测试，但它仍是新软件：不能丢失的数据请另留副本。
 
 ## 功能
 
@@ -59,7 +59,7 @@
 
 - **macOS：** 打开磁盘映像，把 supaS3 拖到“应用程序”。首次打开会被系统阻止；请在“系统设置 → 隐私与安全性”中选择“仍要打开”，或运行 `xattr -dr com.apple.quarantine /Applications/supaS3.app`。
 - **Windows：** SmartScreen 可能提示无法识别的应用；选择“更多信息 → 仍要运行”。安装程序只为当前用户安装，不需要管理员权限。
-- **Linux：** Debian、Ubuntu 用 `sudo apt install ./supas3_<版本>_<架构>.deb`；Fedora 等用 `sudo dnf install ./supas3-<版本>-1.<架构>.rpm`；AppImage 加上执行权限后直接运行（`chmod +x supas3-*.AppImage`）。各种包都需要 glibc 2.39 或更新（例如 Ubuntu 24.04、Debian 13、Fedora 40 及以后）。应用需要可用的 Vulkan 驱动；没有显卡的机器可以安装 `mesa-vulkan-drivers`。
+- **Linux：** Debian、Ubuntu 用 `sudo apt install ./supas3_<版本>_<架构>.deb`；Fedora 等用 `sudo dnf install ./supas3-<版本>-1.<架构>.rpm`；AppImage 加上执行权限后直接运行（`chmod +x supas3-*.AppImage`）。各种包都需要 glibc 2.35 或更新（例如 Ubuntu 22.04、Debian 12、Fedora 40 及以后）。应用需要可用的 Vulkan 驱动；没有显卡的机器可以安装 `mesa-vulkan-drivers`。
 
 访问密钥保存在系统的凭据存储中（钥匙串、凭据管理器，或 Linux 上的 Secret Service）。没有可用的凭据存储时，密钥只保留到应用关闭。
 

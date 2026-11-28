@@ -13,6 +13,9 @@
 #ifndef OutputDir
   #error OutputDir is not defined
 #endif
+#ifndef IconFile
+  #error IconFile is not defined
+#endif
 
 [Setup]
 AppId={{6F0B3C0E-7E57-4C7B-9C55-5B1F1D3A52E1}
@@ -27,7 +30,7 @@ DisableProgramGroupPage=yes
 LicenseFile={#SourceDir}\LICENSE.txt
 OutputDir={#OutputDir}
 OutputBaseFilename=supas3-{#AppVersion}-windows-{#Arch}-setup
-SetupIconFile={#SourceDir}\supas3.ico
+SetupIconFile={#IconFile}
 UninstallDisplayIcon={app}\supas3.exe
 Compression=lzma2
 SolidCompression=yes

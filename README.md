@@ -4,7 +4,7 @@ A native desktop application for browsing object storage and moving files betwee
 
 [简体中文](README.zh-CN.md)
 
-> **Status:** version 0.5.0. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
+> **Status:** version 0.5.1. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
 
 ## What it does
 
@@ -59,7 +59,7 @@ The packages are not signed with a developer certificate.
 
 - **macOS:** open the disk image and drag supaS3 to Applications. The first time, macOS refuses to open it; open *System Settings → Privacy & Security* and choose *Open Anyway*, or run `xattr -dr com.apple.quarantine /Applications/supaS3.app`.
 - **Windows:** SmartScreen may warn about an unrecognized app; choose *More info → Run anyway*. The installer installs for the current user and needs no administrator rights.
-- **Linux:** on Debian and Ubuntu, `sudo apt install ./supas3_<version>_<arch>.deb`; on Fedora and similar, `sudo dnf install ./supas3-<version>-1.<arch>.rpm`; an AppImage runs once made executable (`chmod +x supas3-*.AppImage`). Every package needs glibc 2.39 or later (for example Ubuntu 24.04, Debian 13, Fedora 40 and later). The application needs a working Vulkan driver; on machines without a GPU, `mesa-vulkan-drivers` provides one.
+- **Linux:** on Debian and Ubuntu, `sudo apt install ./supas3_<version>_<arch>.deb`; on Fedora and similar, `sudo dnf install ./supas3-<version>-1.<arch>.rpm`; an AppImage runs once made executable (`chmod +x supas3-*.AppImage`). Every package needs glibc 2.35 or later (for example Ubuntu 22.04, Debian 12, Fedora 40 and later). The application needs a working Vulkan driver; on machines without a GPU, `mesa-vulkan-drivers` provides one.
 
 Access keys are kept in the system's credential store (Keychain, Credential Manager, or the Secret Service on Linux). Where none is available, a key is kept only until the application closes.
 

@@ -576,10 +576,23 @@ mod tests {
     /// Every icon the sources name by path is one the program carries.
     #[test]
     fn the_icons_named_by_path_are_bundled() {
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
         let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&sources, &mut files);
         let mut named = Vec::new();
-        for file in std::fs::read_dir(sources).unwrap() {
-            let text = std::fs::read_to_string(file.unwrap().path()).unwrap_or_default();
+        for file in files {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
             for (at, _) in text.match_indices("\"icons/") {
                 let rest = &text[at + 1..];
                 let path = &rest[..rest.find('"').unwrap()];

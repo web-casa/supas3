@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use super::Requests;
+use supas3_core::commands::{preview, profiles};
+use supas3_core::credentials::{with_profile, Profile};
+use supas3_core::s3::WriteTraits;
+
+impl Requests {
+    pub async fn profiles(&self) -> Result<Vec<Profile>, String> {
+        self.run(|core| async move { profiles::list_profiles(core.profiles()).await })
+            .await
+    }
+
+    /// Adds a profile, or replaces the one with the same id.
+    pub async fn save_profile(&self, profile: Profile, editing: bool) -> Result<Profile, String> {
+        self.run(move |core| async move {
+            if editing {
+                let id = profile.id.clone();
+                let updated =
+                    profiles::update_profile(id.clone(), profile, core.profiles()).await?;
+                core.s3().read().await.invalidate_profile(&id);
+                Ok(updated)
+            } else {
+                profiles::add_profile(profile, core.profiles()).await
+            }
+        })
+        .await
+    }
+
+    pub async fn delete_profile(&self, id: String) -> Result<(), String> {
+        self.run(move |core| async move {
+            profiles::delete_profile(id.clone(), core.profiles()).await?;
+            core.s3().read().await.invalidate_profile(&id);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Checks that a profile works without saving it: reads its default
+    /// bucket when it has one, otherwise lists buckets. On failure returns the
+    /// service's own explanation.
+    pub async fn check_profile(&self, profile: Profile) -> Result<(), String> {
+        self.run(move |core| async move {
+            let result = match profile.compat.default_bucket.clone() {
+                Some(bucket) => {
+                    let prefix = profile.compat.default_prefix.clone().unwrap_or_default();
+                    profiles::test_bucket_access(profile, bucket, prefix, core.profiles()).await?
+                }
+                None => profiles::test_connection(profile, core.profiles()).await?,
+            };
+            if result.success {
+                Ok(())
+            } else {
+                Err(result.message)
+            }
+        })
+        .await
+    }
+
+    /// How a connection's client writes: whether it uses a custom endpoint
+    /// and whether the service refuses a save over a changed object.
+    pub async fn write_traits(&self, profile_id: String) -> Result<WriteTraits, String> {
+        self.run(move |core| async move {
+            with_profile(
+                profile_id.clone(),
+                preview::connection_write_traits(profile_id, core.profiles(), core.s3()),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Reads one connection's `cache_identity()` directly from memory without
+    /// touching the system keychain or cloning other profiles.
+    pub async fn profile_cache_identity(&self, id: String) -> Result<Option<String>, String> {
+        self.run(
+            move |core| async move { Ok(core.profiles().read().await.profile_cache_identity(&id)) },
+        )
+        .await
+    }
+}

@@ -33,12 +33,16 @@ try {
     Copy-Item (Join-Path $repo 'THIRD_PARTY_NOTICES.md') $tree
     Copy-Item (Join-Path $repo 'LICENSES\*') (Join-Path $tree 'LICENSES')
     Copy-Item $Licenses (Join-Path $tree 'THIRD_PARTY_LICENSES.txt')
-    Copy-Item (Join-Path $repo 'packaging\icons\supas3.ico') $tree
 
     # --- portable archive: unpack anywhere and run supas3.exe
     $zip = Join-Path $Out "$name.zip"
     if (Test-Path $zip) { Remove-Item $zip }
     Compress-Archive -Path $tree -DestinationPath $zip
+
+    # Keep the installer icon outside $tree so the portable .zip does not carry
+    # a loose supas3.ico next to supas3.exe (which already embeds the icon).
+    $icon = Join-Path $work 'supas3.ico'
+    Copy-Item (Join-Path $repo 'packaging\icons\supas3.ico') $icon
 
     # --- installer
     # The newest one found: an upgrade may leave an older one on PATH. The
@@ -79,7 +83,7 @@ try {
     } elseif ($found -lt [version]'6.5.0') {
         throw "Inno Setup 6.5 or later is needed for the Simplified Chinese installer; found $found"
     }
-    & $iscc "/DAppVersion=$version" "/DArch=$Arch" "/DSourceDir=$tree" "/DOutputDir=$Out" /Qp (Join-Path $PSScriptRoot 'supas3.iss')
+    & $iscc "/DAppVersion=$version" "/DArch=$Arch" "/DSourceDir=$tree" "/DOutputDir=$Out" "/DIconFile=$icon" /Qp (Join-Path $PSScriptRoot 'supas3.iss')
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 }
 finally {
