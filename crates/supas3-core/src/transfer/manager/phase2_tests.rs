@@ -786,8 +786,9 @@ fn custom_staging_dir_is_used_for_sync_snapshots() {
         expected_etag: None,
         current_session: true,
     };
+    let expected_dir = crate::transfer::staging::validate_staging_dir(staging_dir.path()).unwrap();
     let snapshot = crate::transfer::sync::snapshot_in(&source, Some(staging_dir.path())).unwrap();
-    assert_eq!(snapshot.path().parent(), Some(staging_dir.path()));
+    assert_eq!(snapshot.path().parent(), Some(expected_dir.as_path()));
     assert_eq!(std::fs::read(snapshot.path()).unwrap(), b"snapshot payload");
     drop(snapshot);
     assert_eq!(std::fs::read_dir(staging_dir.path()).unwrap().count(), 0);
