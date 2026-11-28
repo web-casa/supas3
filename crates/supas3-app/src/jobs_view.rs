@@ -1847,8 +1847,12 @@ mod tests {
                 let f = form.read(cx);
                 (f.name.clone(), f.local_path.clone(), f.bucket.clone())
             };
+            let local_dir = std::env::temp_dir()
+                .join("nightly")
+                .to_string_lossy()
+                .into_owned();
             name.update(cx, |i, cx| i.set_value("Nightly backup", window, cx));
-            local_path.update(cx, |i, cx| i.set_value("/tmp/nightly", window, cx));
+            local_path.update(cx, |i, cx| i.set_value(local_dir, window, cx));
             bucket.update(cx, |i, cx| i.set_value("archive-bucket", window, cx));
             window.render_frame(cx);
         })

@@ -204,7 +204,7 @@ mod tests {
 
     /// Collects until the job has ended, and returns its last state.
     fn wait(jobs: &AppJobs, id: &str) -> Task {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if let Some(task) = jobs
                 .collect()
                 .into_iter()

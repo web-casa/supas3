@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2
+
+- Fixed Windows test suite portability in the scheduled-job form approval test (using a platform-native temporary path instead of a Unix-only path) and increased the background-job panic-completion test wait budget for slower Windows ARM64 CI runners, ensuring all five release targets build, verify, and package cleanly.
+
 ## 0.5.1
 
 - Linux release packages (`.deb`, `.rpm`, `.AppImage`, and `.tar.gz`) now target the `glibc 2.35+` ABI baseline (built inside an isolated Ubuntu 22.04 container with automated `.gnu.version_r` ABI ceiling checks and multi-distro container verification), extending support to Ubuntu 22.04 LTS, Debian 12, and other glibc 2.35+ distributions.

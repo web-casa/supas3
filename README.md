@@ -4,7 +4,7 @@ A native desktop application for browsing object storage and moving files betwee
 
 [简体中文](README.zh-CN.md)
 
-> **Status:** version 0.5.1. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
+> **Status:** version 0.5.2. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
 
 ## What it does
 
