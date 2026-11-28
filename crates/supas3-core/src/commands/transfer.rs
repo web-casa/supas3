@@ -136,6 +136,7 @@ pub async fn queue_upload(
     let path = PathBuf::from(&local_path);
     validate_path(&path)?;
     let profile = require_active_profile(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let profile_identity = profile.cache_identity();
     let profile_id = profile.id;
 
@@ -193,6 +194,7 @@ pub async fn queue_download(
     let path = PathBuf::from(&local_path);
     validate_path(&path)?;
     let profile = require_active_profile(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let profile_identity = profile.cache_identity();
     let profile_id = profile.id;
 
@@ -306,6 +308,7 @@ pub async fn queue_folder_upload(
     let root = PathBuf::from(&local_path);
     validate_path(&root)?;
     let profile = require_active_profile(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let profile_identity = profile.cache_identity();
     let profile_id = profile.id;
     let upload_prefix = prefix.clone();
@@ -369,6 +372,7 @@ pub async fn queue_folder_download(
 
     // 1. List all objects in the prefix
     let profile = require_active_profile(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let profile_identity = profile.cache_identity();
 
     let objects = {

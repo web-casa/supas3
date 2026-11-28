@@ -46,7 +46,7 @@ pub fn bucket_name_problem(name: &str, service: Service, region: &str) -> Option
     if !well_formed {
         return Some(BucketProblem::Form);
     }
-    if name.contains('.') && !matches!(service, Service::Aws | Service::Generic) {
+    if name.contains('.') && !matches!(service, Service::Aws | Service::Generic | Service::Minio) {
         return Some(BucketProblem::Dot);
     }
     if service == Service::Cos {
@@ -71,6 +71,7 @@ mod tests {
         let check = |name: &str, service| bucket_name_problem(name, service, "ap-guangzhou");
         assert_eq!(check("photos-2026", Service::Aws), None);
         assert_eq!(check("photos.example", Service::Aws), None);
+        assert_eq!(check("photos.example", Service::Minio), None);
         for bad in [
             "ab",
             "Photos",

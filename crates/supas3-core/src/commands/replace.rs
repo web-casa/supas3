@@ -67,6 +67,7 @@ pub async fn queue_upload_replacing(
         ));
     }
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let size = std::fs::metadata(&local_path)
         .map_err(|error| AppError::IoError(error.to_string()))?
         .len();
@@ -100,6 +101,7 @@ pub async fn queue_download_replacing(
     transfer_state: State<'_, TransferState>,
 ) -> Result<String> {
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let destination = DownloadDestination::replacing(&local_path, identity)
         .map_err(|error| AppError::IoError(error.to_string()))?;
     let mut job = TransferJob::new(
@@ -132,6 +134,7 @@ pub async fn delete_object_if_unchanged(
         ));
     }
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let region = {
         let manager = s3_state.read().await;
         manager.get_bucket_region(&profile, &bucket_name)

@@ -366,6 +366,7 @@ async fn real_bucket_upload_overwrite_protection_listing_and_batch_delete() {
         Ok("cos") => Provider::Cos,
         Ok("obs") => Provider::Obs,
         Ok("e2") => Provider::IdriveE2,
+        Ok("minio") => Provider::Minio,
         _ => Provider::Generic,
     };
     let size_mib: usize = std::env::var("SUPAS3_SMOKE_SIZE_MIB")
@@ -386,6 +387,10 @@ async fn real_bucket_upload_overwrite_protection_listing_and_batch_delete() {
         Some(region.clone()),
     );
     profile.compat = Compatibility::preset(provider);
+    if std::env::var("SUPAS3_SMOKE_ADDRESSING").as_deref() == Ok("bucket_domain") {
+        profile.compat.addressing = supas3_core::credentials::Addressing::BucketDomain;
+        profile.compat.default_bucket = Some(bucket.clone());
+    }
     if std::env::var("SUPAS3_SMOKE_LIST").as_deref() == Ok("v1") {
         profile.compat.list_version = ListVersion::V1;
     }

@@ -19,7 +19,14 @@ cd "$(dirname "$0")/../.."
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/supas3-app/Cargo.toml | head -1)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+mount_point=""
+cleanup() {
+  if [ -n "$mount_point" ]; then
+    hdiutil detach "$mount_point" -quiet 2>/dev/null || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 
 app=$work/dmg/supaS3.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Licenses/LICENSES"
@@ -72,6 +79,13 @@ if [ "${MACOS_NOTARIZE:-}" = 1 ]; then
   xcrun stapler staple "$out/$name.dmg"
   xcrun stapler validate "$out/$name.dmg"
   spctl --assess --type open --context context:primary-signature --verbose "$out/$name.dmg"
+  mount_point=$work/mnt
+  mkdir -p "$mount_point"
+  hdiutil attach "$out/$name.dmg" -nobrowse -readonly -mountpoint "$mount_point" >/dev/null
+  codesign --verify --deep --strict --verbose=2 "$mount_point/supaS3.app"
+  spctl --assess --type exec --verbose "$mount_point/supaS3.app"
+  hdiutil detach "$mount_point" -quiet
+  mount_point=""
 fi
 
 ls -l "$out"

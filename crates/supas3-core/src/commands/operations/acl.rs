@@ -193,7 +193,7 @@ pub(crate) fn acl_to_preserve(
     copy_acl_headers(output).map(Some)
 }
 
-pub(super) fn copy_source(bucket_name: &str, key: &str, version_id: Option<&str>) -> String {
+pub(crate) fn copy_source(bucket_name: &str, key: &str, version_id: Option<&str>) -> String {
     let base = format!("{}/{}", bucket_name, urlencoding::encode(key));
     match version_id {
         Some(version_id) => format!("{base}?versionId={}", urlencoding::encode(version_id)),

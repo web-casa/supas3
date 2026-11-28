@@ -21,6 +21,8 @@ pub enum Provider {
     Obs,
     /// IDrive e2.
     IdriveE2,
+    /// MinIO (self-hosted S3-compatible storage).
+    Minio,
 }
 
 /// Where the bucket name goes in a request URL.
@@ -33,6 +35,10 @@ pub enum Addressing {
     Path,
     /// `https://bucket.endpoint/key`. Required by OSS, COS and OBS.
     Virtual,
+    /// `https://custom-domain/key`, bound to a single bucket
+    /// (`compat.default_bucket`). Experimental: intended for Alibaba Cloud OSS
+    /// bucket-bound custom domains.
+    BucketDomain,
 }
 
 /// Which listing call to use.
@@ -121,6 +127,14 @@ impl Compatibility {
             ),
             Provider::Obs => (Addressing::Virtual, ListVersion::V1, WriteGuard::CheckFirst),
             Provider::IdriveE2 => (Addressing::Path, ListVersion::V2, WriteGuard::IdriveE2),
+            // Measured on MinIO RELEASE.2025-04-22T22-12-26Z: PutObject enforces
+            // If-None-Match and If-Match, CompleteMultipartUpload enforces
+            // If-None-Match, GetObject enforces If-Match, while CopyObject and
+            // DeleteObject ignore conditional headers. WriteGuard::Conditional
+            // keeps standard headers on the wire and runs before_write checks on
+            // Copy/CompleteMultipart/Delete/If-Match writes, remaining safe across
+            // both recent and older MinIO releases.
+            Provider::Minio => (Addressing::Path, ListVersion::V2, WriteGuard::Conditional),
         };
         Self {
             provider,
@@ -136,6 +150,85 @@ impl Compatibility {
     pub fn is_verified(provider: Provider) -> bool {
         !matches!(provider, Provider::Obs)
     }
+
+    /// Returns the single bound bucket when using [`Addressing::BucketDomain`].
+    pub fn bound_bucket(&self) -> Option<&str> {
+        (self.addressing == Addressing::BucketDomain)
+            .then_some(self.default_bucket.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|bucket| !bucket.is_empty())
+    }
+
+    /// Validates compatibility invariants for the given custom endpoint URL.
+    pub fn validate_for_endpoint(&self, endpoint_url: Option<&str>) -> Result<(), String> {
+        if self.addressing != Addressing::BucketDomain {
+            return Ok(());
+        }
+        let endpoint = endpoint_url
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                "Bucket-bound custom domain requires an explicit endpoint URL.".to_string()
+            })?;
+        validate_bucket_domain_endpoint(endpoint)?;
+        let bucket = self
+            .bound_bucket()
+            .ok_or_else(|| "Bucket-bound custom domain requires a bucket name.".to_string())?;
+        if bucket.contains('/')
+            || bucket.contains('?')
+            || bucket.contains('#')
+            || bucket.chars().any(char::is_whitespace)
+        {
+            return Err(
+                "Bound bucket name cannot contain slashes, query characters, or whitespace."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Validates and normalizes an [`Addressing::BucketDomain`] endpoint URL.
+///
+/// Only `http`/`https` origins (`scheme://host[:port]`, optional single trailing `/`)
+/// are accepted; custom base paths, credentials, queries, and fragments are rejected
+/// to avoid leading-segment stripping ambiguity.
+pub fn validate_bucket_domain_endpoint(endpoint_url: &str) -> Result<String, String> {
+    let trimmed = endpoint_url.trim();
+    if trimmed.is_empty() {
+        return Err("Enter the bucket-bound custom domain endpoint.".to_string());
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = url::Url::parse(&with_scheme)
+        .map_err(|_| "Custom domain endpoint is not a valid URL.".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Custom domain endpoint must use http or https.".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Custom domain endpoint cannot contain credentials.".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Custom domain endpoint cannot contain a query or fragment.".to_string());
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("Custom domain endpoint must include a host name.".to_string());
+    };
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(
+            "Bucket-bound custom domain endpoint cannot include a base path (use only scheme://host[:port])."
+                .to_string(),
+        );
+    }
+    let mut origin = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    Ok(origin)
 }
 
 #[cfg(test)]
@@ -178,6 +271,12 @@ mod tests {
         assert!(!e2.write_guard.honours_if_match_on_write());
         assert!(Compatibility::is_verified(Provider::IdriveE2));
 
+        let minio = Compatibility::preset(Provider::Minio);
+        assert_eq!(minio.addressing, Addressing::Path);
+        assert_eq!(minio.list_version, ListVersion::V2);
+        assert_eq!(minio.write_guard, WriteGuard::Conditional);
+        assert!(Compatibility::is_verified(Provider::Minio));
+
         assert_eq!(
             Compatibility::preset(Provider::Generic),
             Compatibility::default()
@@ -192,5 +291,55 @@ mod tests {
         assert_eq!(json["write_guard"], "oss_forbid_overwrite");
         let back: Compatibility = serde_json::from_value(json).unwrap();
         assert_eq!(back, Compatibility::preset(Provider::Oss));
+
+        let minio_json = serde_json::to_value(Compatibility::preset(Provider::Minio)).unwrap();
+        assert_eq!(minio_json["provider"], "minio");
+        assert_eq!(minio_json["addressing"], "path");
+        assert_eq!(minio_json["write_guard"], "conditional");
+        let minio_back: Compatibility = serde_json::from_value(minio_json).unwrap();
+        assert_eq!(minio_back, Compatibility::preset(Provider::Minio));
+
+        let mut bound = Compatibility::preset(Provider::Oss);
+        bound.addressing = Addressing::BucketDomain;
+        bound.default_bucket = Some("photos.example".into());
+        let bound_json = serde_json::to_value(&bound).unwrap();
+        assert_eq!(bound_json["addressing"], "bucket_domain");
+        assert_eq!(
+            serde_json::from_value::<Compatibility>(bound_json).unwrap(),
+            bound
+        );
+    }
+
+    #[test]
+    fn bucket_domain_validation_rejects_paths_schemes_and_missing_bucket() {
+        assert_eq!(
+            validate_bucket_domain_endpoint("cdn.example.com/").unwrap(),
+            "https://cdn.example.com"
+        );
+        assert_eq!(
+            validate_bucket_domain_endpoint("http://127.0.0.1:9000/").unwrap(),
+            "http://127.0.0.1:9000"
+        );
+        assert!(validate_bucket_domain_endpoint("https://cdn.example.com/oss").is_err());
+        assert!(validate_bucket_domain_endpoint("ftp://cdn.example.com").is_err());
+        assert!(validate_bucket_domain_endpoint("https://user:pass@cdn.example.com").is_err());
+        assert!(validate_bucket_domain_endpoint("https://cdn.example.com?a=1").is_err());
+
+        let mut compat = Compatibility::preset(Provider::Oss);
+        compat.addressing = Addressing::BucketDomain;
+        assert!(compat
+            .validate_for_endpoint(Some("https://cdn.example.com"))
+            .is_err());
+        compat.default_bucket = Some("my-bucket".into());
+        assert!(compat
+            .validate_for_endpoint(Some("https://cdn.example.com/"))
+            .is_ok());
+        assert!(compat
+            .validate_for_endpoint(Some("https://cdn.example.com/subpath"))
+            .is_err());
+        compat.default_bucket = Some("bad/bucket".into());
+        assert!(compat
+            .validate_for_endpoint(Some("https://cdn.example.com"))
+            .is_err());
     }
 }

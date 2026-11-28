@@ -165,7 +165,7 @@ impl Render for CreateBucketDialog {
         let choose_region = self.service == Service::Aws;
         let rule = match self.service {
             Service::Cos => t!("bucket.rule_cos"),
-            Service::Aws | Service::Generic => t!("bucket.rule_dots"),
+            Service::Aws | Service::Generic | Service::Minio => t!("bucket.rule_dots"),
             _ => t!("bucket.rule"),
         };
         v_flex()

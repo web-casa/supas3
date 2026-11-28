@@ -16,6 +16,7 @@ impl TransferManager {
         profiles: Arc<RwLock<ProfileManager>>,
     ) -> crate::error::Result<()> {
         crate::transfer::controls::validate_bandwidth(job.bandwidth_limit.unwrap_or(0))?;
+        crate::s3::client::ensure_bucket_allowed(destination, &job.bucket)?;
         if let Some(source) = &job.url_import {
             if source.profile_identity != destination.cache_identity() {
                 return Err(crate::error::AppError::ConfigError(
@@ -69,6 +70,7 @@ impl TransferManager {
             .get_profile(&source.profile_id)
             .await?;
         source.validate_profiles(&source_profile, destination)?;
+        crate::s3::client::ensure_bucket_allowed(&source_profile, &source.bucket)?;
         let (source_client, destination_client) = {
             let s3 = s3_manager.read().await;
             let source_client = s3

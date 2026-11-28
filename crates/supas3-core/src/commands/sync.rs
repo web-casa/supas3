@@ -74,6 +74,7 @@ pub async fn preview_folder_sync(
     let options = options.unwrap_or_default();
     Filters::new(&options)?;
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     if !prefix.is_empty() && !prefix.ends_with('/') {
         return Err(AppError::ConfigError(
             "Sync destination must be a folder prefix".into(),
@@ -294,10 +295,11 @@ pub async fn start_folder_sync(
     sync_plans: State<'_, SyncPlans>,
     app_handle: AppHandle,
 ) -> Result<usize> {
-    selected(profile_state.inner(), &expected_profile_id).await?;
+    let profile = selected(profile_state.inner(), &expected_profile_id).await?;
     let mut plans = sync_plans.0.lock().await;
     let plan = take_plan(&mut plans, &plan_id, &expected_profile_id, replace_existing)?;
     drop(plans);
+    crate::s3::client::ensure_bucket_allowed(&profile, &plan.bucket)?;
     let jobs: Vec<_> = plan
         .files
         .into_iter()

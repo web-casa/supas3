@@ -17,7 +17,8 @@ pub use properties::{
 };
 
 pub(crate) use acl::{
-    acl_to_preserve, classify_acl_error, encode_object_tags, s3_error_message, CopyAclHeaders,
+    acl_to_preserve, classify_acl_error, copy_source, encode_object_tags, s3_error_message,
+    CopyAclHeaders,
 };
 pub(crate) use copy_move::delete_copied_source;
 
@@ -25,7 +26,7 @@ pub(super) use client::validate_operation_profile;
 pub(super) use properties::save_object_text;
 
 #[cfg(test)]
-use acl::{copy_source, quoted_acl_value};
+use acl::quoted_acl_value;
 #[cfg(test)]
 use copy_move::{
     copy_object_from_head, copy_object_with_profile, move_object_with_profile,

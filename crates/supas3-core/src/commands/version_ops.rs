@@ -42,6 +42,7 @@ pub async fn queue_version_download(
         ));
     }
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let destination = DownloadDestination::from_path(&local_path, false)
         .map_err(|error| AppError::IoError(error.to_string()))?;
     let mut job = TransferJob::new(
@@ -174,6 +175,7 @@ pub async fn delete_object_version(
     s3_state: State<'_, S3State>,
 ) -> Result<()> {
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let client = s3_state
         .read()
         .await

@@ -29,6 +29,7 @@ pub async fn get_object_bytes(
         .await?
         .ok_or_else(|| AppError::ProfileNotFound("No active profile".into()))?;
     super::operations::validate_operation_profile(Some(&expected_profile_id), &profile.id)?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
 
     let region = {
         let manager = s3_state.read().await;
@@ -121,6 +122,7 @@ pub async fn list_keys(
         .await?
         .ok_or_else(|| AppError::ProfileNotFound("No active profile".into()))?;
     super::operations::validate_operation_profile(Some(&expected_profile_id), &profile.id)?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let region = {
         let manager = s3_state.read().await;
         manager.get_bucket_region(&profile, &bucket_name)

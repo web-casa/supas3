@@ -133,6 +133,11 @@ pub async fn create_bucket(
         &s3_state,
     )
     .await?;
+    if profile.compat.addressing == crate::credentials::Addressing::BucketDomain {
+        return Err(AppError::ConfigError(
+            "Creating buckets is not supported on a bucket-bound custom domain connection.".into(),
+        ));
+    }
     create_with_client(&client, &bucket_name, &region, custom).await?;
     s3_state
         .read()
@@ -161,6 +166,11 @@ pub async fn delete_bucket(
         &s3_state,
     )
     .await?;
+    if profile.compat.addressing == crate::credentials::Addressing::BucketDomain {
+        return Err(AppError::ConfigError(
+            "Deleting buckets is not supported on a bucket-bound custom domain connection.".into(),
+        ));
+    }
     request(
         "Could not delete bucket. It must be empty, including object versions and delete markers",
         client.delete_bucket().bucket(&bucket_name).send(),
@@ -205,13 +215,14 @@ pub async fn get_bucket_policy(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
 ) -> Result<Option<String>> {
-    let (_, client, _) = selected_client(
+    let (profile, client, _) = selected_client(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
         &s3_state,
     )
     .await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     read_policy(&client, &bucket_name).await
 }
 
@@ -279,13 +290,14 @@ pub async fn put_bucket_policy(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
 ) -> Result<()> {
-    let (_, client, _) = selected_client(
+    let (profile, client, _) = selected_client(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
         &s3_state,
     )
     .await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     write_policy(
         &client,
         &bucket_name,

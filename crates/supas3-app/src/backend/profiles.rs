@@ -79,4 +79,29 @@ impl Requests {
         )
         .await
     }
+
+    /// Runs `aws sso login --profile <name>` on the backend runtime, streaming
+    /// verification URLs and device codes over `progress` and invalidating all
+    /// cached S3 clients belonging to matching AWS profiles on success.
+    pub async fn login_sso(
+        &self,
+        profile_name: String,
+        session_id: String,
+        progress: tokio::sync::mpsc::UnboundedSender<profiles::SsoLoginEvent>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        self.run(move |core| async move {
+            profiles::login_sso_with_progress(
+                profile_name,
+                session_id,
+                core.app(),
+                Some(progress),
+                cancel,
+                Some(core.profiles()),
+                Some(core.s3()),
+            )
+            .await
+        })
+        .await
+    }
 }

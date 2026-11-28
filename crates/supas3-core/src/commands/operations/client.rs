@@ -36,6 +36,7 @@ pub(super) async fn resolve_bucket_client(
     bucket_region: Option<String>,
     s3_state: &S3State,
 ) -> Result<(Client, Option<String>)> {
+    crate::s3::client::ensure_bucket_allowed(active_profile, bucket_name)?;
     let s3_manager = s3_state.read().await;
     let resolved_region = s3_manager
         .get_bucket_region(active_profile, bucket_name)

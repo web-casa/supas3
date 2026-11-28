@@ -897,6 +897,7 @@ fn pause_and_continue_on_real_storage() {
         "cos" => Service::Cos,
         "obs" => Service::Obs,
         "e2" => Service::IdriveE2,
+        "minio" => Service::Minio,
         _ => Service::Generic,
     };
     let mib: u64 = std::env::var("SUPAS3_LARGE_MIB")
@@ -1261,6 +1262,7 @@ fn large_files_move_whole() {
         "cos" => Service::Cos,
         "obs" => Service::Obs,
         "e2" => Service::IdriveE2,
+        "minio" => Service::Minio,
         _ => Service::Generic,
     };
     let mib: u64 = std::env::var("SUPAS3_LARGE_MIB")
@@ -1520,6 +1522,7 @@ fn moves_work_end_to_end_on_real_storage() {
             "cos" => Service::Cos,
             "obs" => Service::Obs,
             "e2" => Service::IdriveE2,
+            "minio" => Service::Minio,
             _ => Service::Generic,
         };
         Draft {

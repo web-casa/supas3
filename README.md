@@ -4,7 +4,7 @@ A native desktop application for browsing object storage and moving files betwee
 
 [简体中文](README.zh-CN.md)
 
-> **Status:** version 0.5.2. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
+> **Status:** version 0.6.0. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
 
 ## What it does
 
@@ -34,14 +34,15 @@ When a copy finds a name already taken, it asks whether to skip the item, keep b
 
 | Service | State |
 |---|---|
-| Alibaba Cloud OSS | Tested against a real bucket |
+| Alibaba Cloud OSS | Tested against a real bucket. Bucket-bound custom domains are available as an experimental option (not yet tested against a live mainland China OSS custom domain) |
 | Tencent Cloud COS | Tested against a real bucket |
 | Cloudflare R2 (as a generic S3-compatible service) | Tested against a real bucket |
 | IDrive e2 | Tested against a real bucket, with its own preset. Copying, saving and replacing check first and then write, which is not atomic. Sync recognises unchanged files only after supaS3 itself uploaded them |
+| MinIO | Tested against a real MinIO server (`RELEASE.2025-04-22T22-12-26Z`), with its own preset. `PutObject` and `CompleteMultipartUpload` overwrite checks use standard conditional headers; `CopyObject` and `DeleteObject` check first before writing |
 | Huawei Cloud OBS | Implemented from Huawei's documentation, not tested |
-| Amazon S3 | Not tested against a real bucket in this version. Connects with typed keys or with a profile of this computer's AWS configuration |
+| Amazon S3 | Not tested against a real bucket in this version. Connects with typed keys or with a profile of this computer's AWS configuration, including AWS SSO / IAM Identity Center profiles via AWS CLI v2 |
 
-The domestic cloud services are used through their S3-compatible interface. Alibaba Cloud requires accounts that started using OSS after 20 March 2025 to reach buckets in mainland China through a custom domain bound to the bucket; supaS3 cannot use such a domain yet, and says so when OSS refuses a request for this reason. Version history, restoring, downloading and deleting a version have been tested on Tencent Cloud COS and MinIO buckets with versioning on.
+The domestic cloud services are used through their S3-compatible interface. Alibaba Cloud requires accounts that started using OSS after 20 March 2025 to reach buckets in mainland China through a custom domain bound to the bucket; supaS3 now offers an experimental bucket-bound custom domain toggle under Alibaba Cloud OSS connections (verified via HTTP and local reverse-proxy simulation, not yet validated against a live mainland China OSS custom domain). Version history, restoring, downloading and deleting a version have been tested on Tencent Cloud COS and MinIO buckets with versioning on.
 
 ## Install
 

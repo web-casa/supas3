@@ -352,6 +352,7 @@ fn object_actions_work_end_to_end_on_real_storage() {
         "cos" => Service::Cos,
         "obs" => Service::Obs,
         "e2" => Service::IdriveE2,
+        "minio" => Service::Minio,
         _ => Service::Generic,
     };
     let draft = Draft {
@@ -933,6 +934,7 @@ fn buckets_and_versions_work_end_to_end_on_real_storage() {
         "cos" => Service::Cos,
         "obs" => Service::Obs,
         "e2" => Service::IdriveE2,
+        "minio" => Service::Minio,
         _ => Service::Generic,
     };
     let suffix = format!("{:08x}", std::process::id() ^ 0x5a5a);
@@ -1353,6 +1355,7 @@ fn properties_work_end_to_end_on_real_storage() {
         "cos" => Service::Cos,
         "obs" => Service::Obs,
         "e2" => Service::IdriveE2,
+        "minio" => Service::Minio,
         _ => Service::Generic,
     };
     let draft = Draft {
@@ -1447,9 +1450,13 @@ fn properties_work_end_to_end_on_real_storage() {
                 .await;
             match made_public {
                 // A bucket that blocks public access (Alibaba Cloud OSS
-                // turns this on for new buckets) refuses, and says so.
-                Err(error) if error.contains("public object acl is not allowed") => {
-                    println!("this bucket blocks public access");
+                // turns this on for new buckets) or MinIO (which does not
+                // implement canned public-read object ACLs) refuses cleanly.
+                Err(error)
+                    if error.contains("public object acl is not allowed")
+                        || (service == Service::Minio && error.contains("NotImplemented")) =>
+                {
+                    println!("this bucket refuses public-read object ACLs: {error}");
                     steps.push(("make public is refused by the bucket", Ok(())));
                 }
                 made_public => {
@@ -1711,41 +1718,60 @@ fn properties_work_end_to_end_on_real_storage() {
             }
             vec!["imports did not finish".to_string()]
         };
+        let loopback_endpoint = draft.endpoint.contains("127.0.0.1")
+            || draft.endpoint.contains("localhost")
+            || draft.endpoint.contains("[::1]");
         let failed_before = settle().await.len();
         steps.push(("queue an import", import("imported.txt").await.map(|_| ())));
         let failed = settle().await;
-        steps.push((
-            "the import finishes",
-            if failed.len() == failed_before {
-                Ok(())
-            } else {
-                Err(failed.join("; "))
-            },
-        ));
-        let imported = ObjectRef {
-            key: format!("{run}imported.txt"),
-            ..object.clone()
-        };
-        let text = requests.read_text(FileRef::Remote(imported.clone())).await;
-        steps.push((
-            "the imported object has the source's content",
-            match &text {
-                Ok(text) if text.content == "# 新标题\n" => Ok(()),
-                other => Err(format!("{:?}", other.as_ref().map(|t| &t.content))),
-            },
-        ));
-        // The same name again: queued, then refused without a write.
-        let again = import("imported.txt").await;
-        let failed = settle().await;
-        println!("importing over an existing object: {again:?}, failed: {failed:?}");
-        steps.push((
-            "an import never replaces an existing object",
-            if again.is_err() || failed.len() > failed_before {
-                Ok(())
-            } else {
-                Err("the second import succeeded".to_string())
-            },
-        ));
+        if loopback_endpoint {
+            // SSRF protection must refuse URL imports pointing at a local/loopback endpoint.
+            steps.push((
+                "loopback import is blocked by SSRF guard",
+                if failed.len() > failed_before
+                    && failed
+                        .iter()
+                        .any(|msg| msg.contains("private/local networks are blocked"))
+                {
+                    Ok(())
+                } else {
+                    Err(format!("expected SSRF refusal, got: {failed:?}"))
+                },
+            ));
+        } else {
+            steps.push((
+                "the import finishes",
+                if failed.len() == failed_before {
+                    Ok(())
+                } else {
+                    Err(failed.join("; "))
+                },
+            ));
+            let imported = ObjectRef {
+                key: format!("{run}imported.txt"),
+                ..object.clone()
+            };
+            let text = requests.read_text(FileRef::Remote(imported.clone())).await;
+            steps.push((
+                "the imported object has the source's content",
+                match &text {
+                    Ok(text) if text.content == "# 新标题\n" => Ok(()),
+                    other => Err(format!("{:?}", other.as_ref().map(|t| &t.content))),
+                },
+            ));
+            // The same name again: queued, then refused without a write.
+            let again = import("imported.txt").await;
+            let failed = settle().await;
+            println!("importing over an existing object: {again:?}, failed: {failed:?}");
+            steps.push((
+                "an import never replaces an existing object",
+                if again.is_err() || failed.len() > failed_before {
+                    Ok(())
+                } else {
+                    Err("the second import succeeded".to_string())
+                },
+            ));
+        }
 
         // A folder's access, as the job sets it: every object in turn.
         if supported {
@@ -1794,9 +1820,10 @@ fn properties_work_end_to_end_on_real_storage() {
                     .join()
                     .unwrap()
             });
+            let min_keys = if loopback_endpoint { 1 } else { 2 };
             steps.push((
                 "every object of the folder is made private",
-                if keys.len() >= 2 && report.changed == keys.len() && report.failed == 0 {
+                if keys.len() >= min_keys && report.changed == keys.len() && report.failed == 0 {
                     Ok(())
                 } else {
                     Err(format!("{} keys: {report:?}", keys.len()))
@@ -1854,6 +1881,7 @@ fn file_operations_work_end_to_end_on_real_storage() {
         "cos" => Service::Cos,
         "obs" => Service::Obs,
         "e2" => Service::IdriveE2,
+        "minio" => Service::Minio,
         _ => Service::Generic,
     };
     let draft = Draft {

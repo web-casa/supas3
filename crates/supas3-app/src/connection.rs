@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the connection form collects, and how it becomes a backend profile.
 
-use supas3_core::credentials::{Compatibility, CredentialType, Profile, Provider};
+use supas3_core::credentials::{Addressing, Compatibility, CredentialType, Profile, Provider};
 
 /// The storage services the form offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,16 +11,18 @@ pub enum Service {
     Cos,
     Obs,
     IdriveE2,
+    Minio,
     Generic,
 }
 
 impl Service {
-    pub const ALL: [Service; 6] = [
+    pub const ALL: [Service; 7] = [
         Service::Aws,
         Service::Oss,
         Service::Cos,
         Service::Obs,
         Service::IdriveE2,
+        Service::Minio,
         Service::Generic,
     ];
 
@@ -32,6 +34,7 @@ impl Service {
             Self::Cos => "service.cos",
             Self::Obs => "service.obs",
             Self::IdriveE2 => "service.idrive_e2",
+            Self::Minio => "service.minio",
             Self::Generic => "service.generic",
         }
     }
@@ -43,6 +46,7 @@ impl Service {
             Self::Cos => Some(Provider::Cos),
             Self::Obs => Some(Provider::Obs),
             Self::IdriveE2 => Some(Provider::IdriveE2),
+            Self::Minio => Some(Provider::Minio),
             Self::Generic => Some(Provider::Generic),
         }
     }
@@ -63,7 +67,7 @@ impl Service {
             Self::Cos => Some(format!("cos.{region}.myqcloud.com")),
             Self::Obs => Some(format!("obs.{region}.myhuaweicloud.com")),
             Self::IdriveE2 => Some(format!("s3.{region}.idrivee2.com")),
-            Self::Aws | Self::Generic => None,
+            Self::Aws | Self::Minio | Self::Generic => None,
         }
     }
 
@@ -75,6 +79,7 @@ impl Service {
             Self::Cos => "ap-guangzhou",
             Self::Obs => "cn-north-4",
             Self::IdriveE2 => "us-west-1",
+            Self::Minio => "us-east-1",
             Self::Generic => "us-east-1",
         }
     }
@@ -86,16 +91,42 @@ impl Service {
             (CredentialType::CustomEndpoint { .. }, Provider::Cos) => Self::Cos,
             (CredentialType::CustomEndpoint { .. }, Provider::Obs) => Self::Obs,
             (CredentialType::CustomEndpoint { .. }, Provider::IdriveE2) => Self::IdriveE2,
+            (CredentialType::CustomEndpoint { .. }, Provider::Minio) => Self::Minio,
             (CredentialType::CustomEndpoint { .. }, Provider::Generic) => Self::Generic,
             _ => Self::Aws,
         }
     }
 }
 
+/// Whether a storage error looks like an expired or missing AWS SSO session.
+pub fn is_sso_expired_error(error: &str) -> bool {
+    let error = error.to_lowercase();
+    [
+        "aws sso login",
+        "iam identity center",
+        "could not load credentials for aws profile",
+        "failed to load credentials",
+        "credentials couldn't be loaded",
+        "sso token",
+        "sso session",
+        "token has expired",
+        "token is expired",
+        "expiredtoken",
+        "invalidgrantexception",
+        "unauthorizedexception",
+        "loading sso",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
 /// What a storage error most likely means, as a translation key, for the
 /// errors a person can act on. The SDK's own wording for a request that
 /// never reached the service is "dispatch failure", which says nothing.
 pub fn error_hint_key(error: &str) -> Option<&'static str> {
+    if is_sso_expired_error(error) {
+        return Some("hint.sso_expired");
+    }
     let error = error.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| error.contains(needle));
     if has(&[
@@ -132,8 +163,12 @@ pub enum Problem {
     NameMissing,
     RegionMissing,
     EndpointMissing,
+    /// Bucket-bound custom domain endpoint must be `http(s)://host[:port]` with no base path.
+    BucketDomainEndpointInvalid,
     AccessKeyMissing,
     SecretKeyMissing,
+    /// Bucket-bound custom domain requires a bound bucket name.
+    BucketMissing,
     /// A COS bucket name must end with `-<APPID>`.
     CosBucketNeedsAppId,
     /// OSS requires the bucket in the host name, which cannot contain `_`.
@@ -148,8 +183,10 @@ impl Problem {
             Self::NameMissing => "problem.name_missing",
             Self::RegionMissing => "problem.region_missing",
             Self::EndpointMissing => "problem.endpoint_missing",
+            Self::BucketDomainEndpointInvalid => "problem.bucket_domain_endpoint",
             Self::AccessKeyMissing => "problem.access_key_missing",
             Self::SecretKeyMissing => "problem.secret_key_missing",
+            Self::BucketMissing => "problem.bucket_missing",
             Self::CosBucketNeedsAppId => "problem.cos_bucket_appid",
             Self::OssBucketHasUnderscore => "problem.oss_bucket_underscore",
             Self::BucketHasDot => "problem.bucket_dot",
@@ -169,8 +206,11 @@ pub struct Draft {
     /// Empty when editing means "keep the stored secret".
     pub secret_key: String,
     pub session_token: String,
-    /// Optional bucket to open directly, for credentials that cannot list buckets.
+    /// Optional bucket to open directly, for credentials that cannot list buckets
+    /// (required for OSS bucket-bound custom domains).
     pub bucket: String,
+    /// For Alibaba Cloud OSS: connect through a custom domain bound directly to `bucket`.
+    pub bucket_domain: bool,
     /// For AWS: the profile of this computer's AWS configuration to connect
     /// with, instead of keys typed here.
     pub aws_profile: Option<String>,
@@ -187,6 +227,7 @@ impl Draft {
             secret_key: String::new(),
             session_token: String::new(),
             bucket: String::new(),
+            bucket_domain: false,
             aws_profile: None,
         }
     }
@@ -212,6 +253,7 @@ impl Draft {
             secret_key: String::new(),
             session_token: String::new(),
             bucket: profile.compat.default_bucket.clone().unwrap_or_default(),
+            bucket_domain: profile.compat.addressing == Addressing::BucketDomain,
             aws_profile: match &profile.credential_type {
                 CredentialType::SharedConfig { profile_name } => Some(
                     profile_name
@@ -228,12 +270,22 @@ impl Draft {
         self.service == Service::Aws && self.aws_profile.is_some()
     }
 
+    /// Whether the connection uses an Alibaba Cloud OSS bucket-bound custom domain.
+    pub fn uses_bucket_domain(&self) -> bool {
+        self.service == Service::Oss && self.bucket_domain
+    }
+
     /// The endpoint that will be used: the typed one, else the service's
-    /// endpoint for the region.
+    /// endpoint for the region. Bucket-bound custom domains always require an
+    /// explicit endpoint.
     pub fn effective_endpoint(&self) -> Option<String> {
         let typed = self.endpoint.trim();
         if typed.is_empty() {
-            self.service.endpoint_for(&self.region)
+            if self.uses_bucket_domain() {
+                None
+            } else {
+                self.service.endpoint_for(&self.region)
+            }
         } else {
             Some(typed.to_string())
         }
@@ -246,11 +298,19 @@ impl Draft {
         if self.name.trim().is_empty() {
             problems.push(Problem::NameMissing);
         }
-        if self.region.trim().is_empty() && self.service != Service::Generic {
+        if self.region.trim().is_empty()
+            && !matches!(self.service, Service::Generic | Service::Minio)
+            && !self.uses_aws_profile()
+        {
             problems.push(Problem::RegionMissing);
         }
         if self.service != Service::Aws && self.effective_endpoint().is_none() {
             problems.push(Problem::EndpointMissing);
+        } else if self.uses_bucket_domain()
+            && supas3_core::credentials::compat::validate_bucket_domain_endpoint(&self.endpoint)
+                .is_err()
+        {
+            problems.push(Problem::BucketDomainEndpointInvalid);
         }
         // Keys in the AWS configuration are the SDK's to read.
         if !self.uses_aws_profile() {
@@ -264,13 +324,21 @@ impl Draft {
             }
         }
         let bucket = self.bucket.trim();
-        if !bucket.is_empty() {
+        if bucket.is_empty() {
+            if self.uses_bucket_domain() {
+                problems.push(Problem::BucketMissing);
+            }
+        } else {
             match self.service {
                 Service::Cos if !ends_with_app_id(bucket) => {
                     problems.push(Problem::CosBucketNeedsAppId);
                 }
-                Service::Oss if bucket.contains('_') => {
+                Service::Oss if !self.uses_bucket_domain() && bucket.contains('_') => {
                     problems.push(Problem::OssBucketHasUnderscore);
+                }
+                Service::Oss if self.uses_bucket_domain() => {
+                    // Dots are allowed on bucket-bound custom domains because
+                    // the bucket name is not placed in an HTTPS wildcard subdomain.
                 }
                 Service::Oss | Service::Cos | Service::Obs if bucket.contains('.') => {
                     problems.push(Problem::BucketHasDot);
@@ -301,9 +369,10 @@ impl Draft {
                 secret_access_key,
             },
         };
-        let mut profile = Profile::new(
-            self.name.trim().to_string(),
-            credential_type,
+        let resolved_region = if self.uses_aws_profile() {
+            // Keep None when blank so SharedConfig honors env and ~/.aws/config.
+            (!region.is_empty()).then(|| region.to_string())
+        } else {
             // A generic endpoint still needs a region to sign with.
             Some(
                 if region.is_empty() {
@@ -312,7 +381,12 @@ impl Draft {
                     region
                 }
                 .to_string(),
-            ),
+            )
+        };
+        let mut profile = Profile::new(
+            self.name.trim().to_string(),
+            credential_type,
+            resolved_region,
         );
         let bucket = self.bucket.trim();
         let bucket = (!bucket.is_empty()).then(|| bucket.to_string());
@@ -337,6 +411,13 @@ impl Draft {
         if let Some(existing) = existing {
             profile.id = existing.id.clone();
             profile.public_urls = existing.public_urls.clone();
+        }
+        if self.service == Service::Oss {
+            profile.compat.addressing = if self.bucket_domain {
+                Addressing::BucketDomain
+            } else {
+                Addressing::Virtual
+            };
         }
         profile.compat.default_bucket = bucket;
         let token = self.session_token.trim();
@@ -434,6 +515,22 @@ mod tests {
         assert_eq!(draft.problems(false), [Problem::EndpointMissing]);
         draft.endpoint = "storage.example.com".into();
         assert!(draft.problems(false).is_empty());
+
+        let mut minio = Draft {
+            region: String::new(),
+            ..filled(Service::Minio)
+        };
+        assert_eq!(minio.problems(false), [Problem::EndpointMissing]);
+        minio.endpoint = "http://127.0.0.1:9000".into();
+        minio.bucket = "my.dotted.bucket".into();
+        assert!(minio.problems(false).is_empty());
+        let profile = minio.to_profile(None);
+        assert_eq!(Service::of(&profile), Service::Minio);
+        assert_eq!(profile.region.as_deref(), Some("us-east-1"));
+        assert_eq!(profile.compat.addressing, Addressing::Path);
+        assert_eq!(profile.compat.list_version, ListVersion::V2);
+        assert_eq!(profile.compat.write_guard, WriteGuard::Conditional);
+        assert!(Service::Minio.is_verified());
     }
 
     #[test]
@@ -606,6 +703,50 @@ mod tests {
         assert_eq!(again.aws_profile.as_deref(), Some("work"));
         assert!(again.uses_aws_profile());
         assert!(again.problems(true).is_empty());
+
+        // Leaving region blank on an AWS shared profile is allowed so ~/.aws/config
+        // or AWS_REGION can supply the region at runtime.
+        let sso_draft = Draft {
+            name: "sso".into(),
+            region: String::new(),
+            aws_profile: Some("corp".into()),
+            ..Draft::new(Service::Aws)
+        };
+        assert!(sso_draft.problems(false).is_empty());
+        assert_eq!(sso_draft.to_profile(None).region, None);
+        assert!(super::is_sso_expired_error(
+            "Could not load credentials for AWS profile 'corp': token has expired"
+        ));
+        assert_eq!(
+            super::error_hint_key("Run `aws sso login --profile corp`"),
+            Some("hint.sso_expired")
+        );
+
+        // OSS bucket-bound custom domain requires explicit host-only endpoint & bucket,
+        // allows dots in bucket name, and round-trips Addressing::BucketDomain.
+        let mut bd = Draft {
+            bucket_domain: true,
+            ..filled(Service::Oss)
+        };
+        assert_eq!(
+            bd.problems(false),
+            [Problem::EndpointMissing, Problem::BucketMissing]
+        );
+        bd.endpoint = "https://cdn.example.com/subpath".into();
+        bd.bucket = "photos.example".into();
+        assert_eq!(bd.problems(false), [Problem::BucketDomainEndpointInvalid]);
+        bd.endpoint = "https://cdn.example.com/".into();
+        assert!(bd.problems(false).is_empty());
+        let saved = bd.to_profile(None);
+        assert_eq!(saved.compat.addressing, Addressing::BucketDomain);
+        let back = Draft::from_profile(&saved);
+        assert!(back.bucket_domain);
+        let mut toggled_off = back;
+        toggled_off.bucket_domain = false;
+        assert_eq!(
+            toggled_off.to_profile(Some(&saved)).compat.addressing,
+            Addressing::Virtual
+        );
 
         // Only AWS connects through the AWS configuration.
         let elsewhere = Draft {

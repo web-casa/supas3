@@ -6,11 +6,14 @@ use crate::aws_profiles::{self, LocalProfile};
 use crate::connection::{Draft, Problem, Service};
 use crate::error_details::ErrorDetails;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, IndexPath};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
@@ -42,6 +45,7 @@ pub struct ConnectionForm {
     region: Entity<InputState>,
     endpoint: Entity<InputState>,
     bucket: Entity<InputState>,
+    bucket_domain: bool,
     access_key: Entity<InputState>,
     secret_key: Entity<InputState>,
     session_token: Entity<InputState>,
@@ -60,9 +64,26 @@ pub struct ConnectionForm {
     /// Monotonic counter so a stale test response never overwrites newer state.
     check_generation: u64,
     check: Check,
+    /// Whether `aws sso login` is currently running from this form.
+    sso_logging_in: bool,
+    sso_generation: u64,
+    sso_cancel: Option<tokio::sync::watch::Sender<bool>>,
+    sso_url: Option<String>,
+    sso_code: Option<String>,
+    sso_status: Option<String>,
+    sso_error: Option<String>,
+    sso_code_copied: bool,
     saving: bool,
     save_error: Option<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for ConnectionForm {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.sso_cancel.take() {
+            let _ = cancel.send(true);
+        }
+    }
 }
 
 impl EventEmitter<ConnectionFormEvent> for ConnectionForm {}
@@ -101,26 +122,43 @@ impl ConnectionForm {
         let local_profiles = aws_profiles::discover();
         // The usable profiles, and the one being edited even if it is gone
         // from the files, so the form shows what the connection uses.
-        let mut usable: Vec<String> = local_profiles
+        let mut usable: Vec<(String, bool)> = local_profiles
             .iter()
             .flatten()
             .filter(|profile| profile.unusable.is_none())
-            .map(|profile| profile.name.clone())
+            .map(|profile| (profile.name.clone(), profile.is_sso))
             .collect();
         if let Some(name) = &draft.aws_profile {
-            if !usable.contains(name) {
-                usable.push(name.clone());
+            if !usable
+                .iter()
+                .any(|(existing_name, _)| existing_name == name)
+            {
+                let is_sso = local_profiles
+                    .iter()
+                    .flatten()
+                    .find(|profile| &profile.name == name)
+                    .is_some_and(|profile| profile.is_sso);
+                usable.push((name.clone(), is_sso));
             }
         }
         let mut sources: Vec<SharedString> = vec![t!("form.credentials_typed").into_owned().into()];
-        sources.extend(usable.iter().map(|name| {
-            SharedString::from(t!("form.credentials_profile", name = name).into_owned())
+        sources.extend(usable.iter().map(|(name, is_sso)| {
+            if *is_sso {
+                SharedString::from(t!("form.credentials_profile_sso", name = name).into_owned())
+            } else {
+                SharedString::from(t!("form.credentials_profile", name = name).into_owned())
+            }
         }));
         let selected_source = draft
             .aws_profile
             .as_ref()
-            .and_then(|name| usable.iter().position(|usable| usable == name))
+            .and_then(|name| {
+                usable
+                    .iter()
+                    .position(|(usable_name, _)| usable_name == name)
+            })
             .map_or(0, |index| index + 1);
+        let usable_names: Vec<String> = usable.into_iter().map(|(name, _)| name).collect();
         let credential_select = cx.new(|cx| {
             SelectState::new(
                 sources,
@@ -157,9 +195,10 @@ impl ConnectionForm {
                 let row = select.read(cx).selected_index(cx).map(|index| index.row);
                 form.aws_profile = row
                     .and_then(|row| row.checked_sub(1))
-                    .and_then(|index| usable.get(index).cloned());
+                    .and_then(|index| usable_names.get(index).cloned());
                 form.problems.clear();
                 form.save_error = None;
+                form.clear_sso_feedback();
                 // Fill what the profile tells, without replacing anything typed.
                 if let Some(name) = form.aws_profile.clone() {
                     let region = form
@@ -187,8 +226,12 @@ impl ConnectionForm {
                 let row = select.read(cx).selected_index(cx).map(|index| index.row);
                 if let Some(service) = row.and_then(|row| Service::ALL.get(row)) {
                     form.service = *service;
+                    if form.service != Service::Oss {
+                        form.bucket_domain = false;
+                    }
                     form.problems.clear();
                     form.save_error = None;
+                    form.clear_sso_feedback();
                     cx.notify();
                 }
             },
@@ -201,6 +244,7 @@ impl ConnectionForm {
             region,
             endpoint,
             bucket,
+            bucket_domain: draft.bucket_domain,
             access_key,
             secret_key,
             session_token,
@@ -212,6 +256,14 @@ impl ConnectionForm {
             testing: false,
             check_generation: 0,
             check: Check::NotRun,
+            sso_logging_in: false,
+            sso_generation: 0,
+            sso_cancel: None,
+            sso_url: None,
+            sso_code: None,
+            sso_status: None,
+            sso_error: None,
+            sso_code_copied: false,
             saving: false,
             save_error: None,
             _subscriptions: subscriptions,
@@ -229,6 +281,7 @@ impl ConnectionForm {
             secret_key: text(&self.secret_key),
             session_token: text(&self.session_token),
             bucket: text(&self.bucket),
+            bucket_domain: self.bucket_domain,
             aws_profile: self.aws_profile.clone(),
         }
     }
@@ -296,9 +349,126 @@ impl ConnectionForm {
             .then(|| draft.to_profile(self.existing.as_ref()))
     }
 
-    /// Whether a test or a save is in flight; both are refused meanwhile.
+    /// Whether a test, save, or SSO sign-in is in flight; other actions are refused meanwhile.
     pub fn is_busy(&self) -> bool {
-        self.saving || self.testing
+        self.saving || self.testing || self.sso_logging_in
+    }
+
+    fn selected_aws_profile_is_sso(&self) -> bool {
+        if self.service != Service::Aws {
+            return false;
+        }
+        let Some(name) = &self.aws_profile else {
+            return false;
+        };
+        self.local_profiles
+            .iter()
+            .flatten()
+            .find(|profile| &profile.name == name)
+            .is_some_and(|profile| profile.is_sso)
+    }
+
+    fn clear_sso_feedback(&mut self) {
+        self.sso_url = None;
+        self.sso_code = None;
+        self.sso_status = None;
+        self.sso_error = None;
+        self.sso_code_copied = false;
+    }
+
+    fn start_sso_login(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(profile_name) = self.aws_profile.clone() else {
+            return;
+        };
+        let Some(requests) = AppBackend::requests(cx) else {
+            self.sso_error = Some(t!("error.backend_stopped").into_owned());
+            cx.notify();
+            return;
+        };
+        self.sso_generation += 1;
+        let generation = self.sso_generation;
+        let session_id = format!("form-sso-{generation}");
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<
+            supas3_core::commands::profiles::SsoLoginEvent,
+        >();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+        self.sso_logging_in = true;
+        self.sso_cancel = Some(cancel_tx);
+        self.sso_url = None;
+        self.sso_code = None;
+        self.sso_status = Some(t!("sso.signing_in").into_owned());
+        self.sso_error = None;
+        self.sso_code_copied = false;
+        self.check = Check::NotRun;
+        cx.notify();
+
+        cx.spawn(async move |form, cx| {
+            while let Some(event) = progress_rx.recv().await {
+                let keep_going = form
+                    .update(cx, |form, cx| {
+                        if form.sso_generation != generation {
+                            return false;
+                        }
+                        if let Some(url) = event.url {
+                            form.sso_url = Some(url);
+                        }
+                        if let Some(code) = event.user_code {
+                            form.sso_code = Some(code);
+                        }
+                        if !event.line.is_empty() {
+                            form.sso_status = Some(event.line);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |form, cx| {
+            let result = requests
+                .login_sso(profile_name, session_id, progress_tx, cancel_rx)
+                .await;
+            let _ = form.update(cx, |form, cx| {
+                if form.sso_generation == generation {
+                    form.sso_logging_in = false;
+                    form.sso_cancel = None;
+                    match result {
+                        Ok(_) => {
+                            form.sso_status = Some(t!("sso.signed_in").into_owned());
+                            form.sso_error = None;
+                            form.check = Check::NotRun;
+                        }
+                        Err(message) => {
+                            if message.contains("cancelled") {
+                                form.sso_status = Some(t!("sso.cancelled").into_owned());
+                                form.sso_error = None;
+                            } else {
+                                form.sso_status = None;
+                                form.sso_error = Some(message);
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_sso_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.sso_cancel.take() {
+            let _ = cancel.send(true);
+            cx.notify();
+        }
     }
 
     fn test(&mut self, cx: &mut Context<Self>) {
@@ -397,11 +567,22 @@ impl Render for ConnectionForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = self.draft(cx);
         let is_aws = self.service == Service::Aws;
+        let is_oss = self.service == Service::Oss;
+        let uses_bucket_domain = draft.uses_bucket_domain();
         let typed_keys = !draft.uses_aws_profile();
-        let endpoint_help = match self.service.endpoint_for(&draft.region) {
-            Some(endpoint) => Some(t!("form.endpoint_default", endpoint = endpoint).into_owned()),
-            None if self.service == Service::Generic => None,
-            None => Some(t!("form.endpoint_from_region").into_owned()),
+        let endpoint_help = if uses_bucket_domain {
+            Some(t!("form.endpoint_bucket_domain_help").into_owned())
+        } else {
+            match self.service.endpoint_for(&draft.region) {
+                Some(endpoint) => {
+                    Some(t!("form.endpoint_default", endpoint = endpoint).into_owned())
+                }
+                None if self.service == Service::Minio => {
+                    Some(t!("form.endpoint_minio_example").into_owned())
+                }
+                None if self.service == Service::Generic => None,
+                None => Some(t!("form.endpoint_from_region").into_owned()),
+            }
         };
         let secret_help = self
             .existing
@@ -486,11 +667,34 @@ impl Render for ConnectionForm {
                                 ),
                             )
                             .child(
+                                Field::new()
+                                    .label(t!("form.oss_custom_domain").into_owned())
+                                    .description(t!("form.oss_custom_domain_help").into_owned())
+                                    .child(
+                                        Checkbox::new("oss-bucket-domain")
+                                            .checked(self.bucket_domain)
+                                            .disabled(busy)
+                                            .label(
+                                                t!("form.oss_custom_domain_toggle").into_owned(),
+                                            )
+                                            .on_click(cx.listener(|form, checked: &bool, _, cx| {
+                                                form.bucket_domain = *checked;
+                                                form.problems.clear();
+                                                form.save_error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .visible(is_oss),
+                            )
+                            .child(
                                 self.field(
                                     "form.endpoint",
                                     &self.endpoint,
                                     endpoint_help,
-                                    &[Problem::EndpointMissing],
+                                    &[
+                                        Problem::EndpointMissing,
+                                        Problem::BucketDomainEndpointInvalid,
+                                    ],
                                     cx,
                                 )
                                 .visible(!is_aws),
@@ -502,6 +706,177 @@ impl Render for ConnectionForm {
                                     .description(self.credentials_help())
                                     .visible(is_aws),
                             )
+                            .child({
+                                let show_sso = self.selected_aws_profile_is_sso();
+                                let theme = cx.theme();
+                                let border = theme.border;
+                                let bg = theme.secondary;
+                                let muted = theme.muted_foreground;
+                                let sso_url = self.sso_url.clone();
+                                let sso_code = self.sso_code.clone();
+                                let sso_status = self.sso_status.clone();
+                                let sso_error = self.sso_error.clone();
+                                let sso_code_copied = self.sso_code_copied;
+                                Field::new()
+                                    .label("AWS SSO")
+                                    .description(t!("sso.help").into_owned())
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(
+                                                        Button::new("sso-sign-in")
+                                                            .outline()
+                                                            .label(t!("sso.sign_in").into_owned())
+                                                            .loading(self.sso_logging_in)
+                                                            .disabled(busy)
+                                                            .on_click(cx.listener(
+                                                                |form, _, _, cx| {
+                                                                    form.start_sso_login(cx)
+                                                                },
+                                                            )),
+                                                    )
+                                                    .when(self.sso_logging_in, |this| {
+                                                        this.child(
+                                                            Button::new("sso-cancel")
+                                                                .ghost()
+                                                                .label(
+                                                                    t!("sso.cancel").into_owned(),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |form, _, _, cx| {
+                                                                        form.cancel_sso_login(cx)
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(
+                                                sso_url.is_some()
+                                                    || sso_code.is_some()
+                                                    || sso_status.is_some(),
+                                                |this| {
+                                                    this.child(
+                                                        v_flex()
+                                                            .gap_1p5()
+                                                            .p_2()
+                                                            .rounded(theme.radius)
+                                                            .border_1()
+                                                            .border_color(border)
+                                                            .bg(bg)
+                                                            .when_some(
+                                                                sso_code.clone(),
+                                                                |box_el, code| {
+                                                                    let copy_code = code.clone();
+                                                                    box_el.child(
+                                                                        h_flex()
+                                                                            .gap_2()
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .gap_2()
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .text_xs()
+                                                                                            .text_color(muted)
+                                                                                            .child(t!("sso.device_code").into_owned()),
+                                                                                    )
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .text_sm()
+                                                                                            .font_semibold()
+                                                                                            .child(code),
+                                                                                    ),
+                                                                            )
+                                                                            .child(
+                                                                                Button::new(
+                                                                                    "sso-copy-code",
+                                                                                )
+                                                                                .ghost()
+                                                                                .xsmall()
+                                                                                .label(
+                                                                                    if sso_code_copied {
+                                                                                        t!("sso.code_copied")
+                                                                                    } else {
+                                                                                        t!("sso.copy_code")
+                                                                                    }
+                                                                                    .into_owned(),
+                                                                                )
+                                                                                .on_click(cx.listener(
+                                                                                    move |form, _, _, cx| {
+                                                                                        cx.write_to_clipboard(
+                                                                                            ClipboardItem::new_string(copy_code.clone()),
+                                                                                        );
+                                                                                        form.sso_code_copied = true;
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                )),
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .when_some(
+                                                                sso_url.clone(),
+                                                                |box_el, url| {
+                                                                    let open_url = url.clone();
+                                                                    box_el.child(
+                                                                        h_flex()
+                                                                            .gap_2()
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .truncate()
+                                                                                    .text_xs()
+                                                                                    .text_color(muted)
+                                                                                    .child(url),
+                                                                            )
+                                                                            .child(
+                                                                                Button::new(
+                                                                                    "sso-open-url",
+                                                                                )
+                                                                                .ghost()
+                                                                                .xsmall()
+                                                                                .label(
+                                                                                    t!("sso.open_browser")
+                                                                                        .into_owned(),
+                                                                                )
+                                                                                .on_click(
+                                                                                    move |_, _, cx| {
+                                                                                        cx.open_url(&open_url);
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .when_some(
+                                                                sso_status.clone(),
+                                                                |box_el, status| {
+                                                                    box_el.child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(muted)
+                                                                            .child(status),
+                                                                    )
+                                                                },
+                                                            ),
+                                                    )
+                                                },
+                                            )
+                                            .when_some(sso_error, |this, error| {
+                                                this.child(
+                                                    ErrorDetails::new("sso-error", error).danger(),
+                                                )
+                                            }),
+                                    )
+                                    .visible(show_sso)
+                            })
                             .child(
                                 self.field(
                                     "form.access_key",
@@ -542,8 +917,16 @@ impl Render for ConnectionForm {
                             .child(self.field(
                                 "form.bucket",
                                 &self.bucket,
-                                Some(t!("form.bucket_help").into_owned()),
+                                Some(
+                                    if uses_bucket_domain {
+                                        t!("form.bucket_bound_help")
+                                    } else {
+                                        t!("form.bucket_help")
+                                    }
+                                    .into_owned(),
+                                ),
                                 &[
+                                    Problem::BucketMissing,
                                     Problem::CosBucketNeedsAppId,
                                     Problem::OssBucketHasUnderscore,
                                     Problem::BucketHasDot,
@@ -706,5 +1089,19 @@ mod tests {
             let form = host.read(cx).form.read(cx);
             assert!(form.is_busy(), "testing flag must stay locked across edits");
         });
+
+        // Active SSO sign-in also keeps the form busy and cancellation signals the channel.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        cx.update(|cx| {
+            let form = host.read(cx).form.clone();
+            form.update(cx, |form, cx| {
+                form.testing = false;
+                form.sso_logging_in = true;
+                form.sso_cancel = Some(tx);
+                assert!(form.is_busy());
+                form.cancel_sso_login(cx);
+            });
+        });
+        assert!(*rx.borrow(), "cancel_sso_login must signal cancellation");
     }
 }

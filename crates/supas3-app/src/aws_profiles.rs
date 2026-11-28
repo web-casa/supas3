@@ -10,14 +10,15 @@ use std::path::PathBuf;
 pub struct LocalProfile {
     pub name: String,
     pub region: Option<String>,
+    /// Whether the profile signs in via AWS IAM Identity Center (SSO), directly
+    /// or through a `source_profile` chain.
+    pub is_sso: bool,
     /// Why the profile cannot be used here, if it cannot.
     pub unusable: Option<Unusable>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unusable {
-    /// Signs in through IAM Identity Center, which supaS3 does not do.
-    Sso,
     /// Sends requests to another endpoint than AWS. A connection to another
     /// service needs that service's own settings, which the service list
     /// of the form provides.
@@ -27,7 +28,6 @@ pub enum Unusable {
 impl Unusable {
     pub fn message_key(self) -> &'static str {
         match self {
-            Self::Sso => "form.aws_profile_sso",
             Self::CustomEndpoint => "form.aws_profile_endpoint",
         }
     }
@@ -136,6 +136,7 @@ pub fn parse(config: &str, credentials: &str) -> Vec<LocalProfile> {
                             profiles.push(LocalProfile {
                                 name: name.to_string(),
                                 region: None,
+                                is_sso: false,
                                 unusable: None,
                             });
                             profiles.len() - 1
@@ -157,8 +158,10 @@ pub fn parse(config: &str, credentials: &str) -> Vec<LocalProfile> {
                     profile.region.get_or_insert_with(|| value.to_string());
                 }
                 "endpoint_url" | "services" => profile.unusable = Some(Unusable::CustomEndpoint),
-                "sso_session" | "sso_start_url" | "sso_account_id" | "sso_role_name" => {
-                    profile.unusable.get_or_insert(Unusable::Sso);
+                "sso_session" | "sso_start_url" | "sso_account_id" | "sso_role_name"
+                    if !value.is_empty() =>
+                {
+                    profile.is_sso = true;
                 }
                 "source_profile" if !value.is_empty() => {
                     sources.push((current.unwrap_or_default(), value.to_string()));
@@ -168,15 +171,20 @@ pub fn parse(config: &str, credentials: &str) -> Vec<LocalProfile> {
         }
     }
     // Follow each chain of source profiles, at most as far as there are
-    // profiles: an unusable link makes the profile unusable too.
+    // profiles: both unusable status and SSO authentication propagate along it.
     for _ in 0..profiles.len() {
         for (index, source) in &sources {
-            let inherited = profiles
+            if let Some((inherited_unusable, inherited_sso)) = profiles
                 .iter()
                 .find(|profile| &profile.name == source)
-                .and_then(|profile| profile.unusable);
-            if let Some(why) = inherited {
-                profiles[*index].unusable.get_or_insert(why);
+                .map(|profile| (profile.unusable, profile.is_sso))
+            {
+                if let Some(why) = inherited_unusable {
+                    profiles[*index].unusable.get_or_insert(why);
+                }
+                if inherited_sso {
+                    profiles[*index].is_sso = true;
+                }
             }
         }
     }
@@ -191,10 +199,16 @@ pub fn parse(config: &str, credentials: &str) -> Vec<LocalProfile> {
 mod tests {
     use super::{parse, LocalProfile, Unusable};
 
-    fn profile(name: &str, region: Option<&str>, unusable: Option<Unusable>) -> LocalProfile {
+    fn profile(
+        name: &str,
+        region: Option<&str>,
+        is_sso: bool,
+        unusable: Option<Unusable>,
+    ) -> LocalProfile {
         LocalProfile {
             name: name.into(),
             region: region.map(Into::into),
+            is_sso,
             unusable,
         }
     }
@@ -246,13 +260,13 @@ aws_access_key_id = AKIA2
         assert_eq!(
             parse(config, credentials),
             vec![
-                profile("default", Some("eu-west-1"), None),
-                profile("keys-only", None, None),
-                profile("minio", None, Some(Unusable::CustomEndpoint)),
-                profile("nested", None, Some(Unusable::CustomEndpoint)),
-                profile("sso", Some("us-east-1"), Some(Unusable::Sso)),
-                profile("uses-services", None, Some(Unusable::CustomEndpoint)),
-                profile("work", Some("ap-southeast-1"), None),
+                profile("default", Some("eu-west-1"), false, None),
+                profile("keys-only", None, false, None),
+                profile("minio", None, false, Some(Unusable::CustomEndpoint)),
+                profile("nested", None, false, Some(Unusable::CustomEndpoint)),
+                profile("sso", Some("us-east-1"), true, None),
+                profile("uses-services", None, false, Some(Unusable::CustomEndpoint)),
+                profile("work", Some("ap-southeast-1"), false, None),
             ]
         );
         assert!(parse("", "").is_empty());
@@ -272,6 +286,9 @@ source_profile = corp
 sso_session = corp
 [profile via-minio]
 source_profile = minio
+[profile sso-custom]
+sso_session = corp
+endpoint_url = http://localhost:9000
 [profile broken
 region = eu-west-1
 ";
@@ -281,14 +298,23 @@ region = eu-west-1
             find("minio").and_then(|p| p.unusable),
             Some(Unusable::CustomEndpoint)
         );
-        assert_eq!(find("east"), Some(profile("east", Some("us-east-1"), None)));
         assert_eq!(
-            find("chained").and_then(|p| p.unusable),
-            Some(Unusable::Sso)
+            find("east"),
+            Some(profile("east", Some("us-east-1"), false, None))
         );
+        assert_eq!(find("chained"), Some(profile("chained", None, true, None)));
         assert_eq!(
             find("via-minio").and_then(|p| p.unusable),
             Some(Unusable::CustomEndpoint)
+        );
+        assert_eq!(
+            find("sso-custom"),
+            Some(profile(
+                "sso-custom",
+                None,
+                true,
+                Some(Unusable::CustomEndpoint)
+            ))
         );
         // An unreadable header starts no profile; its settings go nowhere.
         assert!(find("broken").is_none());

@@ -24,6 +24,9 @@ impl Workspace {
         let Some(profile) = self.connections.read(cx).get(&profile_id).cloned() else {
             return;
         };
+        if profile.compat.addressing == supas3_core::credentials::Addressing::BucketDomain {
+            return;
+        }
         let service = Service::of(&profile);
         let region = profile.region.clone().unwrap_or_default();
         let dialog = cx.new(|cx| CreateBucketDialog::new(service, &region, window, cx));
@@ -89,6 +92,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.connections.read(cx).get(&profile_id).is_some_and(|p| {
+            p.compat.addressing == supas3_core::credentials::Addressing::BucketDomain
+        }) {
+            return;
+        }
         let unsaved = self.unsaved_editors(cx).into_iter().any(|(_, view)| {
             matches!(view.read(cx).file(), FileRef::Remote(object)
                 if object.profile_id == profile_id && object.bucket == bucket)

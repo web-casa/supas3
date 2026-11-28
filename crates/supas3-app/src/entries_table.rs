@@ -122,6 +122,8 @@ pub struct EntriesDelegate {
     marked_rows: std::cell::RefCell<Option<Rc<Vec<Entry>>>>,
     /// Where the rows are, for dragging them elsewhere.
     location: Location,
+    /// Whether bucket rows may offer "Delete bucket…" (disabled for bucket-bound custom domains).
+    allow_bucket_delete: bool,
     loading: bool,
     has_more: bool,
     /// The order the rows are in, shown in the column headers.
@@ -151,6 +153,7 @@ impl EntriesDelegate {
             marked: BTreeSet::new(),
             marked_rows: Default::default(),
             location,
+            allow_bucket_delete: true,
             loading: false,
             has_more: false,
             sort: Sort::default(),
@@ -161,6 +164,10 @@ impl EntriesDelegate {
 
     pub fn set_sort(&mut self, sort: Sort) {
         self.sort = sort;
+    }
+
+    pub fn set_allow_bucket_delete(&mut self, allow: bool) {
+        self.allow_bucket_delete = allow;
     }
 
     /// How a column header shows the order: arrows on the sorted column.
@@ -340,7 +347,9 @@ impl EntriesDelegate {
                     (RowAction::Rename, "action.rename_ellipsis"),
                 ],
                 EntryKind::Folder if remote => &[(RowAction::Rename, "action.rename_ellipsis")],
-                EntryKind::Bucket => &[(RowAction::DeleteBucket, "bucket.delete_ellipsis")],
+                EntryKind::Bucket if self.allow_bucket_delete => {
+                    &[(RowAction::DeleteBucket, "bucket.delete_ellipsis")]
+                }
                 _ => &[],
             };
             for (action, label) in actions.iter().copied() {

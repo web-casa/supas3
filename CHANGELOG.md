@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- Dedicated **MinIO** service preset (`Provider::Minio` / `Service::Minio`) with path-style addressing, optional region (defaulting to `us-east-1`), dotted bucket name support, and write-guard behavior calibrated against MinIO `RELEASE.2025-04-22T22-12-26Z`.
+- **AWS SSO / IAM Identity Center** support in the connection workflow: local `~/.aws/config` SSO profiles (including role profiles chaining through `source_profile`) are now selectable with `(SSO)` badges, can sign in via AWS CLI v2 directly from the connection form, sidebar connection menu, or expired-session pane error banner with live verification URL / device code display and immediate cancellation, and invalidate all matching cached S3 clients (including chained `source_profile` and shared `sso_session` profiles) on completion.
+- Fixed AWS `SharedConfig` region precedence (`override_region > profile.region > AWS_REGION/AWS_DEFAULT_REGION > ~/.aws/config profile region > us-east-1`), connection test region reporting, and bucket-region fallback so shared-config profiles without an explicit region honor the configured AWS region consistently.
+- **Alibaba Cloud OSS bucket-bound custom domains (experimental)**: new `Addressing::BucketDomain` mode strips the exact leading `/{bucket}` segment idempotently before SigV4 signing (preserving retries, bucket-root queries, Unicode/special keys, and presigned URLs), enforces single bound-bucket access across all storage, transfer, copy, restore, and URL commands, opens directly into the bound bucket, and disables bucket creation/deletion in the UI.
+- **Fail-closed macOS Developer ID signing & notarization CI**: added support for organization certificate/notarization secret names, a manual `verify_macos_signing` workflow dispatch gate, mandatory Developer ID signing matching `APPLE_TEAM_ID` plus notarization on official `web-casa/supas3` release tags, and post-staple verification of the mounted `.dmg`'s `supaS3.app` bundle via `codesign --verify --deep --strict` and `spctl --assess --type exec`.
+
 ## 0.5.2
 
 - Fixed Windows test suite portability in the scheduled-job form approval test (using a platform-native temporary path instead of a Unix-only path) and increased the background-job panic-completion test wait budget for slower Windows ARM64 CI runners, ensuring all five release targets build, verify, and package cleanly.

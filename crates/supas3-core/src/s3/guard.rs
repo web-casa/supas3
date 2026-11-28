@@ -386,6 +386,117 @@ fn add_content_md5_to_batch_delete(request: &mut aws_sdk_s3::config::http::HttpR
     request.headers_mut().insert("content-md5", digest);
 }
 
+/// Marker stored in an [`aws_sdk_s3::config::http::HttpRequest`]'s extension
+/// map once [`BucketDomainInterceptor`] has stripped the leading `/{bucket}`
+/// segment, preventing double-stripping even if `modify_before_signing` is
+/// invoked more than once on the same request instance.
+#[derive(Debug, Clone, Copy)]
+struct BucketDomainStripped;
+
+/// Rewrites path-style S3 requests (`/{bucket}/...`) onto the root of a
+/// bucket-bound custom domain (`/...`) before SigV4 signing, and refuses any
+/// request targeting a different bucket or cross-bucket `x-amz-copy-source`.
+#[derive(Debug)]
+pub(crate) struct BucketDomainInterceptor {
+    bound_bucket: String,
+    encoded_bucket: String,
+}
+
+impl BucketDomainInterceptor {
+    pub(crate) fn new(bound_bucket: impl Into<String>) -> Self {
+        let bound_bucket = bound_bucket.into();
+        let encoded_bucket = urlencoding::encode(&bound_bucket).into_owned();
+        Self {
+            bound_bucket,
+            encoded_bucket,
+        }
+    }
+
+    fn strip_bound_bucket_segment<'a>(&self, path: &'a str) -> Option<&'a str> {
+        for candidate in [self.encoded_bucket.as_str(), self.bound_bucket.as_str()] {
+            if let Some(rest) = path
+                .strip_prefix('/')
+                .and_then(|after_slash| after_slash.strip_prefix(candidate))
+            {
+                if rest.is_empty() {
+                    return Some("/");
+                }
+                if rest.starts_with('/') {
+                    return Some(rest);
+                }
+            }
+        }
+        None
+    }
+
+    fn check_copy_source(&self, value: &str) -> Result<(), BoxError> {
+        let trimmed = value.trim();
+        let without_leading_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        let source_bucket = without_leading_slash
+            .split_once('/')
+            .map(|(bucket, _)| bucket)
+            .unwrap_or(without_leading_slash);
+        if source_bucket != self.bound_bucket && source_bucket != self.encoded_bucket {
+            return Err(format!(
+                "Bucket-bound custom domain for '{}' cannot copy from bucket '{source_bucket}'.",
+                self.bound_bucket
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl Intercept for BucketDomainInterceptor {
+    fn name(&self) -> &'static str {
+        "supas3-bucket-domain"
+    }
+
+    fn modify_before_signing(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _runtime_components: &RuntimeComponents,
+        _config: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let request = context.request_mut();
+        if let Some(copy_source) = request.headers().get("x-amz-copy-source") {
+            self.check_copy_source(copy_source)?;
+        }
+        if request.extension::<BucketDomainStripped>().is_some() {
+            return Ok(());
+        }
+        let uri = request.uri().to_string();
+        let scheme_end = uri.find("://").ok_or_else(|| {
+            format!("Bucket-bound custom domain expected absolute URI, got '{uri}'")
+        })?;
+        let after_scheme = &uri[scheme_end + 3..];
+        let path_offset = after_scheme
+            .find(['/', '?'])
+            .map(|idx| scheme_end + 3 + idx)
+            .unwrap_or(uri.len());
+        let origin = &uri[..path_offset];
+        let path_and_query = &uri[path_offset..];
+        let (path, query) = match path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path_and_query, None),
+        };
+        let Some(stripped_path) = self.strip_bound_bucket_segment(path) else {
+            return Err(format!(
+                "Bucket-bound custom domain for '{}' refused request for path '{path}'.",
+                self.bound_bucket
+            )
+            .into());
+        };
+        let rewritten = match query {
+            Some(q) => format!("{origin}{stripped_path}?{q}"),
+            None => format!("{origin}{stripped_path}"),
+        };
+        request.set_uri(rewritten)?;
+        request.add_extension(BucketDomainStripped);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,5 +961,228 @@ mod tests {
         preflight_before_large_write(&write_only, "b", "k", None)
             .await
             .unwrap();
+    }
+
+    async fn bucket_domain_client(
+        bound_bucket: &str,
+        max_attempts: u32,
+        responses: Vec<String>,
+    ) -> (Client, tokio::task::JoinHandle<Vec<String>>) {
+        let (endpoint, server) = scripted_endpoint(responses).await;
+        let config = aws_sdk_s3::config::Builder::new()
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("cn-hangzhou"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "TESTAK",
+                "testsecret",
+                None,
+                None,
+                "test",
+            ))
+            .endpoint_url(endpoint)
+            .force_path_style(true)
+            .retry_config(
+                aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(max_attempts),
+            )
+            .interceptor(WriteGuardInterceptor::new(WriteGuard::OssForbidOverwrite))
+            .interceptor(BucketDomainInterceptor::new(bound_bucket))
+            .build();
+        (Client::from_conf(config), server)
+    }
+
+    fn request_target(request: &str) -> &str {
+        request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("")
+    }
+
+    #[tokio::test]
+    async fn bucket_domain_strips_exact_leading_bucket_on_normal_root_unicode_and_retries() {
+        // 1. Normal PutObject, bucket-root ListObjectsV2, Unicode/special key, and key starting with bucket name.
+        let list_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>my-bucket</Name><IsTruncated>false</IsTruncated></ListBucketResult>";
+        let delete_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>";
+        let (client, server) = bucket_domain_client(
+            "my-bucket",
+            1,
+            vec![
+                response(200, "", ""),
+                response(200, "Content-Type: application/xml\r\n", list_xml),
+                response(200, "", ""),
+                response(200, "", ""),
+                response(200, "Content-Type: application/xml\r\n", delete_xml),
+            ],
+        )
+        .await;
+
+        client
+            .put_object()
+            .bucket("my-bucket")
+            .key("docs/hello.txt")
+            .if_none_match("*")
+            .send()
+            .await
+            .unwrap();
+        client
+            .list_objects_v2()
+            .bucket("my-bucket")
+            .prefix("docs/")
+            .send()
+            .await
+            .unwrap();
+        client
+            .put_object()
+            .bucket("my-bucket")
+            .key("中文 空格/a+b&c.txt")
+            .send()
+            .await
+            .unwrap();
+        client
+            .put_object()
+            .bucket("my-bucket")
+            .key("my-bucket/nested.txt")
+            .send()
+            .await
+            .unwrap();
+        client
+            .delete_objects()
+            .bucket("my-bucket")
+            .delete(
+                aws_sdk_s3::types::Delete::builder()
+                    .objects(
+                        aws_sdk_s3::types::ObjectIdentifier::builder()
+                            .key("docs/hello.txt")
+                            .build()
+                            .unwrap(),
+                    )
+                    .build()
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+
+        let requests = server.await.unwrap();
+        assert_eq!(
+            request_target(&requests[0]),
+            "/docs/hello.txt?x-id=PutObject"
+        );
+        assert_eq!(header(&requests[0], "x-oss-forbid-overwrite"), Some("true"));
+        assert!(header(&requests[0], "authorization")
+            .unwrap()
+            .contains("AWS4-HMAC-SHA256"));
+        // Bucket-root query becomes `/?list-type=2...` (never `/my-bucket?...`).
+        let list_target = request_target(&requests[1]);
+        assert!(list_target.starts_with("/?"), "{list_target}");
+        assert!(list_target.contains("list-type=2"), "{list_target}");
+        // Unicode & special characters preserved without bucket prefix.
+        assert_eq!(
+            request_target(&requests[2]),
+            "/%E4%B8%AD%E6%96%87%20%E7%A9%BA%E6%A0%BC/a%2Bb%26c.txt?x-id=PutObject"
+        );
+        // Key starting with bucket name strips ONLY the outer bucket segment once.
+        assert_eq!(
+            request_target(&requests[3]),
+            "/my-bucket/nested.txt?x-id=PutObject"
+        );
+        // Batch delete hits `/?delete` and still attaches Content-MD5.
+        assert!(request_target(&requests[4]).starts_with("/?delete"));
+        assert!(header(&requests[4], "content-md5").is_some());
+
+        // 2. Retry test: attempt 1 fails 500, attempt 2 succeeds on key literally named `my-bucket/nested.txt`.
+        // Must NEVER double-strip on retry.
+        let (retry_client, retry_server) = bucket_domain_client(
+            "my-bucket",
+            2,
+            vec![
+                response(500, "", "<Error><Code>InternalError</Code></Error>"),
+                response(200, "", "ok"),
+            ],
+        )
+        .await;
+        retry_client
+            .get_object()
+            .bucket("my-bucket")
+            .key("my-bucket/nested.txt")
+            .send()
+            .await
+            .unwrap();
+        let retry_requests = retry_server.await.unwrap();
+        assert_eq!(retry_requests.len(), 2);
+        assert_eq!(
+            request_target(&retry_requests[0]),
+            "/my-bucket/nested.txt?x-id=GetObject"
+        );
+        assert_eq!(
+            request_target(&retry_requests[1]),
+            "/my-bucket/nested.txt?x-id=GetObject"
+        );
+
+        // 3. Presigned URL uses stripped canonical URI and carries SigV4 query signature.
+        let presigned = retry_client
+            .get_object()
+            .bucket("my-bucket")
+            .key("dir/中文.txt")
+            .presigned(
+                aws_sdk_s3::presigning::PresigningConfig::expires_in(
+                    std::time::Duration::from_secs(300),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let parsed = url::Url::parse(presigned.uri()).unwrap();
+        assert_eq!(parsed.path(), "/dir/%E4%B8%AD%E6%96%87.txt");
+        assert!(parsed.query().unwrap_or("").contains("X-Amz-Signature="));
+    }
+
+    #[tokio::test]
+    async fn bucket_domain_refuses_other_buckets_prefix_collisions_and_cross_bucket_copy() {
+        // Empty scripted server: any transmitted request would fail/hang; interceptor must fail closed before wire.
+        let (client, _server) = bucket_domain_client("my-bucket", 1, vec![]).await;
+
+        let err_other = client
+            .get_object()
+            .bucket("other-bucket")
+            .key("a.txt")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{}", aws_sdk_s3::error::DisplayErrorContext(&err_other))
+                .contains("refused request"),
+            "{}",
+            aws_sdk_s3::error::DisplayErrorContext(&err_other)
+        );
+
+        let err_prefix = client
+            .get_object()
+            .bucket("my-bucket-other")
+            .key("a.txt")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{}", aws_sdk_s3::error::DisplayErrorContext(&err_prefix))
+                .contains("refused request"),
+            "{}",
+            aws_sdk_s3::error::DisplayErrorContext(&err_prefix)
+        );
+
+        let err_copy = client
+            .copy_object()
+            .bucket("my-bucket")
+            .key("dest.txt")
+            .copy_source("other-bucket/src.txt")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{}", aws_sdk_s3::error::DisplayErrorContext(&err_copy))
+                .contains("cannot copy from bucket"),
+            "{}",
+            aws_sdk_s3::error::DisplayErrorContext(&err_copy)
+        );
     }
 }

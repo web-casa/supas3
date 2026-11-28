@@ -293,6 +293,7 @@ pub async fn list_objects(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     // 1. Try Read Lock first for Cache (highly concurrent)
     {
@@ -664,6 +665,7 @@ pub async fn search_objects_cancellable(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     let prefix_str = prefix.unwrap_or_default();
     let query_lower = query.to_lowercase();
@@ -859,6 +861,7 @@ pub async fn get_presigned_url(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     let bucket_region = {
         let s3_manager = s3_state.read().await;
@@ -973,6 +976,7 @@ pub async fn get_object_content(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     let bucket_region = {
         let s3_manager = s3_state.read().await;
@@ -1107,6 +1111,7 @@ pub async fn put_object_content(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     let bucket_region = {
         let s3_manager = s3_state.read().await;

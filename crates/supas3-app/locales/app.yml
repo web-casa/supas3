@@ -70,6 +70,9 @@ service.obs:
 service.idrive_e2:
   en: IDrive e2
   zh-CN: IDrive e2
+service.minio:
+  en: MinIO
+  zh-CN: MinIO
 service.generic:
   en: Other S3-compatible service
   zh-CN: 其他 S3 兼容服务
@@ -98,6 +101,21 @@ form.endpoint_default:
 form.endpoint_from_region:
   en: Leave empty to use the service’s endpoint for the region
   zh-CN: 留空则使用该区域的默认端点
+form.endpoint_minio_example:
+  en: For example http://127.0.0.1:9000
+  zh-CN: 例如 http://127.0.0.1:9000
+form.endpoint_bucket_domain_help:
+  en: "Required. Enter the custom domain bound to this bucket (for example https://cdn.example.com, host only, no base path)."
+  zh-CN: "必填。填写已绑定到该存储桶的自定义域名（例如 https://cdn.example.com，仅填主机地址，不能带路径）。"
+form.oss_custom_domain:
+  en: Custom domain
+  zh-CN: 自定义域名
+form.oss_custom_domain_toggle:
+  en: Use bucket-bound custom domain (experimental)
+  zh-CN: 使用桶绑定自定义域名（实验性）
+form.oss_custom_domain_help:
+  en: Experimental (not yet verified on a live mainland China OSS custom domain). Requests go to https://custom-domain/key directly and only access the single bound bucket.
+  zh-CN: 实验性功能（尚未在真实中国内地 OSS 自定义域名上实测）。请求将直接发往 https://自定义域名/key，且仅可访问绑定的单个存储桶。
 form.access_key:
   en: Access key ID
   zh-CN: Access Key ID
@@ -125,6 +143,9 @@ form.credentials_typed:
 form.credentials_profile:
   en: "AWS configuration: %{name}"
   zh-CN: "本机 AWS 配置：%{name}"
+form.credentials_profile_sso:
+  en: "AWS configuration: %{name} (SSO)"
+  zh-CN: "本机 AWS 配置：%{name}（SSO）"
 form.aws_config_help:
   en: Profiles of this computer’s AWS configuration (~/.aws). Their keys stay there and are read when connecting.
   zh-CN: 本机 AWS 配置（~/.aws）中的配置。密钥留在原处，连接时读取。
@@ -146,18 +167,57 @@ form.aws_profile_left_out:
 form.list_separator:
   en: "; "
   zh-CN: "；"
-form.aws_profile_sso:
-  en: signs in with IAM Identity Center, which supaS3 does not support
-  zh-CN: 使用 IAM Identity Center 登录，supaS3 不支持
 form.aws_profile_endpoint:
   en: sends requests to another endpoint; add that service with its own settings instead
   zh-CN: 请求发往其他端点，请改为按该服务添加连接
+sso.sign_in:
+  en: Sign in with AWS SSO
+  zh-CN: 使用 AWS SSO 登录
+sso.sign_in_menu:
+  en: Sign in with AWS SSO…
+  zh-CN: 重新登录 AWS SSO…
+sso.dialog_title:
+  en: "AWS SSO sign-in — %{name}"
+  zh-CN: "AWS SSO 登录 — %{name}"
+sso.signing_in:
+  en: Waiting for browser authorization via AWS CLI v2…
+  zh-CN: 正在通过 AWS CLI v2 等待浏览器授权…
+sso.signed_in:
+  en: AWS SSO sign-in succeeded.
+  zh-CN: AWS SSO 登录成功。
+sso.cancelled:
+  en: AWS SSO sign-in was cancelled.
+  zh-CN: 已取消 AWS SSO 登录。
+sso.cancel:
+  en: Cancel sign-in
+  zh-CN: 取消登录
+sso.verification_url:
+  en: Verification URL
+  zh-CN: 验证链接
+sso.device_code:
+  en: Verification code
+  zh-CN: 设备验证码
+sso.open_browser:
+  en: Open URL
+  zh-CN: 打开链接
+sso.copy_code:
+  en: Copy code
+  zh-CN: 复制验证码
+sso.code_copied:
+  en: Verification code copied.
+  zh-CN: 已复制设备验证码。
+sso.help:
+  en: Requires AWS CLI v2. Sign in here before testing or whenever the SSO session expires.
+  zh-CN: 需要本机安装 AWS CLI v2。测试连接前或会话过期时可在此完成登录。
 form.bucket:
   en: Bucket
   zh-CN: 存储桶
 form.bucket_help:
   en: Optional. Opens this bucket directly, for credentials that can’t list buckets.
   zh-CN: 可选。直接打开该存储桶，适用于无权列出存储桶的凭据。
+form.bucket_bound_help:
+  en: Required. Must match the OSS bucket bound to the custom domain. Bucket creation and deletion are disabled in this mode.
+  zh-CN: 必填。须填写绑定到该自定义域名的 OSS 存储桶名称。此模式下不支持创建或删除存储桶。
 form.test:
   en: Test connection
   zh-CN: 测试连接
@@ -183,12 +243,18 @@ problem.region_missing:
 problem.endpoint_missing:
   en: Enter the service endpoint.
   zh-CN: 请填写服务端点。
+problem.bucket_domain_endpoint:
+  en: Enter a valid http:// or https:// custom domain with host only and no base path.
+  zh-CN: 请填写有效的 http:// 或 https:// 自定义域名（仅含主机名，不能带基础路径）。
 problem.access_key_missing:
   en: Enter the access key ID.
   zh-CN: 请填写 Access Key ID。
 problem.secret_key_missing:
   en: Enter the secret access key.
   zh-CN: 请填写 Secret Access Key。
+problem.bucket_missing:
+  en: Enter the bucket name bound to this custom domain.
+  zh-CN: 请填写绑定到该自定义域名的存储桶名称。
 problem.cos_bucket_appid:
   en: A COS bucket name ends with its APPID, such as photos-1250000000.
   zh-CN: COS 存储桶名称以 APPID 结尾，例如 photos-1250000000。
@@ -1174,11 +1240,14 @@ hint.denied:
   en: These credentials are not allowed to do this.
   zh-CN: 这组凭据没有执行此操作的权限。
 hint.oss_public_endpoint:
-  en: Alibaba Cloud refuses this bucket's data through the public endpoint. Accounts that started using OSS after 20 March 2025 must reach buckets in mainland China through a custom domain bound to the bucket, which supaS3 cannot use yet. Buckets outside mainland China are not affected.
-  zh-CN: 阿里云不允许经公网默认域名访问这个存储桶的数据。2025 年 3 月 20 日之后开通 OSS 的账户，访问中国内地的存储桶须使用绑定到存储桶的自定义域名，supaS3 目前还不支持这种方式。中国内地以外的存储桶不受影响。
+  en: Alibaba Cloud refuses this bucket's data through the public endpoint. Accounts that started using OSS after 20 March 2025 must reach buckets in mainland China through a custom domain bound to the bucket — edit the connection and enable “Use bucket-bound custom domain (experimental)”. Buckets outside mainland China are not affected.
+  zh-CN: 阿里云不允许经公网默认域名访问这个存储桶的数据。2025 年 3 月 20 日之后开通 OSS 的账户，访问中国内地的存储桶须使用绑定到存储桶的自定义域名——可在编辑连接时勾选“使用桶绑定自定义域名（实验性）”并填入自定义域名与桶名。中国内地以外的存储桶不受影响。
 hint.no_bucket:
   en: The bucket does not exist on this endpoint.
   zh-CN: 该端点上不存在这个存储桶。
+hint.sso_expired:
+  en: The AWS SSO session is missing or expired. Use “Sign in with AWS SSO” to refresh credentials and retry.
+  zh-CN: AWS SSO 会话未登录或已过期，请点击“使用 AWS SSO 登录”刷新凭据后重试。
 menu.quit:
   en: Quit supaS3
   zh-CN: 退出 supaS3

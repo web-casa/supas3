@@ -45,13 +45,14 @@ pub async fn bucket_versioning(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
 ) -> Result<Versioning> {
-    let (_, client, _) = selected_client(
+    let (profile, client, _) = selected_client(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
         &s3_state,
     )
     .await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let response = tokio::time::timeout(
         Duration::from_secs(60),
         client.get_bucket_versioning().bucket(&bucket_name).send(),
@@ -84,13 +85,14 @@ pub async fn set_bucket_versioning(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
 ) -> Result<()> {
-    let (_, client, _) = selected_client(
+    let (profile, client, _) = selected_client(
         &expected_profile_id,
         bucket_region.as_deref(),
         &profile_state,
         &s3_state,
     )
     .await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket_name)?;
     let status = if enabled {
         BucketVersioningStatus::Enabled
     } else {

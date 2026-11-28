@@ -25,13 +25,14 @@ pub async fn object_etag(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
 ) -> Result<Option<String>> {
-    let (_, client, _) = selected_client(
+    let (profile, client, _) = selected_client(
         &expected_profile_id,
         region.as_deref(),
         &profile_state,
         &s3_state,
     )
     .await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
     let response = tokio::time::timeout(
         Duration::from_secs(30),
         client.head_object().bucket(&bucket).key(&key).send(),
@@ -69,13 +70,14 @@ pub async fn abort_unfinished_uploads(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
 ) -> Result<usize> {
-    let (_, client, _) = selected_client(
+    let (profile, client, _) = selected_client(
         &expected_profile_id,
         region.as_deref(),
         &profile_state,
         &s3_state,
     )
     .await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
     let listed = tokio::time::timeout(
         Duration::from_secs(30),
         client
@@ -138,13 +140,14 @@ pub async fn abort_upload(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
 ) -> Result<()> {
-    let (_, client, _) = selected_client(
+    let (profile, client, _) = selected_client(
         &expected_profile_id,
         region.as_deref(),
         &profile_state,
         &s3_state,
     )
     .await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
     let answer = tokio::time::timeout(
         Duration::from_secs(30),
         client

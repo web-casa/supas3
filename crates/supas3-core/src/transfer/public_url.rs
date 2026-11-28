@@ -82,6 +82,7 @@ pub fn build(profile: &Profile, bucket: &str, region: Option<&str>, key: &str) -
             "Keys containing dot-only path segments cannot safely form public URLs.".into(),
         ));
     }
+    crate::s3::client::ensure_bucket_allowed(profile, bucket)?;
     let settings = &profile.public_urls;
     settings.validate()?;
     let (base, include_bucket) = if let Some(base) = settings.bucket_overrides.get(bucket) {
@@ -99,6 +100,11 @@ pub fn build(profile: &Profile, bucket: &str, region: Option<&str>, key: &str) -
                 // fall back to path style.
                 None => (endpoint, true),
             },
+            crate::credentials::Addressing::BucketDomain => (
+                crate::credentials::compat::validate_bucket_domain_endpoint(endpoint_url)
+                    .map_err(AppError::ConfigError)?,
+                false,
+            ),
         }
     } else {
         let region = region.or(profile.region.as_deref()).unwrap_or("us-east-1");
@@ -159,6 +165,19 @@ mod tests {
             build(&p, "bucket", None, "dir/a b.txt").unwrap(),
             "https://bucket.oss-cn-hongkong.aliyuncs.com/dir/a%20b.txt"
         );
+        let mut bd = p.clone();
+        bd.credential_type = CredentialType::CustomEndpoint {
+            endpoint_url: "https://cdn.example.com/".into(),
+            access_key_id: "AK".into(),
+            secret_access_key: String::new(),
+        };
+        bd.compat.addressing = crate::credentials::Addressing::BucketDomain;
+        bd.compat.default_bucket = Some("my.bucket".into());
+        assert_eq!(
+            build(&bd, "my.bucket", None, "dir/a b.txt").unwrap(),
+            "https://cdn.example.com/dir/a%20b.txt"
+        );
+        assert!(build(&bd, "other-bucket", None, "dir/a b.txt").is_err());
         assert!(build(&p, "not a host", None, "a.txt").is_err());
         assert!(build(&p, "dotted.bucket", None, "a.txt").is_err());
 

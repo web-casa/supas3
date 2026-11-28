@@ -103,6 +103,9 @@ pub struct Workspace {
     sidebar_unsqueezed: bool,
     /// Counts connection reloads, so only the latest answer is applied.
     reload_generation: u64,
+    /// Names of AWS shared-config profiles that use IAM Identity Center (SSO),
+    /// refreshed alongside connection reloads so sidebar rendering stays I/O-free.
+    local_sso_profiles: std::collections::HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -359,6 +362,7 @@ impl Workspace {
             notice: AppBackend::start_error(cx)
                 .map(|error| t!("error.backend_failed", error = error).into_owned()),
             reload_generation: 0,
+            local_sso_profiles: std::collections::HashSet::new(),
             places_unsaved: false,
             places_dirty: false,
             places_save_task: None,
@@ -555,6 +559,9 @@ impl Workspace {
             } => self.prompt_upload(location.clone(), *directories, window, cx),
             PaneEvent::NewBucketRequested(profile_id) => {
                 self.show_create_bucket(side, profile_id.clone(), window, cx)
+            }
+            PaneEvent::SsoLoginRequested(profile_id) => {
+                self.show_sso_login_for_profile(profile_id, window, cx)
             }
             PaneEvent::SelectionChanged => {}
         }

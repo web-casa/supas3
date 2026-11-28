@@ -54,11 +54,57 @@ fn write_guard(profile: &Profile) -> crate::credentials::WriteGuard {
     }
 }
 
+/// Validates compatibility invariants for a profile before saving or building
+/// an S3 client.
+pub fn validate_profile_compat(profile: &Profile) -> Result<()> {
+    if profile.compat.addressing != Addressing::BucketDomain {
+        return Ok(());
+    }
+    let endpoint_url = match &profile.credential_type {
+        CredentialType::CustomEndpoint { endpoint_url, .. } => Some(endpoint_url.as_str()),
+        _ => {
+            return Err(AppError::ConfigError(
+                "Bucket-bound custom domain is only supported for custom-endpoint connections."
+                    .into(),
+            ))
+        }
+    };
+    profile
+        .compat
+        .validate_for_endpoint(endpoint_url)
+        .map_err(AppError::ConfigError)
+}
+
+/// Ensures `bucket` is permitted for `profile`. For [`Addressing::BucketDomain`],
+/// only the configured bound bucket is allowed; all other buckets are refused.
+pub fn ensure_bucket_allowed(profile: &Profile, bucket: &str) -> Result<()> {
+    if profile.compat.addressing != Addressing::BucketDomain {
+        return Ok(());
+    }
+    let bound = profile.compat.bound_bucket().ok_or_else(|| {
+        AppError::ConfigError(
+            "Bucket-bound custom domain requires a configured bucket name.".into(),
+        )
+    })?;
+    if bucket != bound {
+        return Err(AppError::ConfigError(format!(
+            "This connection is bound to bucket '{bound}' via a custom domain and cannot access bucket '{bucket}'."
+        )));
+    }
+    Ok(())
+}
+
 fn build_s3_config(sdk_config: &aws_config::SdkConfig, profile: &Profile) -> aws_sdk_s3::Config {
     let mut builder = aws_sdk_s3::config::Builder::from(sdk_config);
 
     if let CredentialType::CustomEndpoint { endpoint_url, .. } = &profile.credential_type {
-        builder = builder.endpoint_url(normalize_endpoint_url(endpoint_url));
+        let normalized = if profile.compat.addressing == Addressing::BucketDomain {
+            crate::credentials::compat::validate_bucket_domain_endpoint(endpoint_url)
+                .unwrap_or_else(|_| normalize_endpoint_url(endpoint_url))
+        } else {
+            normalize_endpoint_url(endpoint_url)
+        };
+        builder = builder.endpoint_url(normalized);
     }
 
     // A global endpoint_url loaded from an environment variable or shared
@@ -66,19 +112,30 @@ fn build_s3_config(sdk_config: &aws_config::SdkConfig, profile: &Profile) -> aws
     // Path-style addressing is required by common providers such as MinIO
     // unless they have explicitly configured wildcard bucket DNS; providers
     // that refuse it (OSS, COS, OBS) select virtual-hosted addressing.
+    // BucketDomain uses path-style serialization internally and strips the
+    // exact leading `/{bucket}` segment before signing.
     if matches!(
         profile.credential_type,
         CredentialType::CustomEndpoint { .. }
     ) || has_configured_endpoint(sdk_config)
     {
         builder = builder
-            .force_path_style(profile.compat.addressing == Addressing::Path)
+            .force_path_style(matches!(
+                profile.compat.addressing,
+                Addressing::Path | Addressing::BucketDomain
+            ))
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
             // Marks the client as a custom endpoint and adapts conditional
             // write headers to what the service accepts.
             .interceptor(super::guard::WriteGuardInterceptor::new(write_guard(
                 profile,
             )));
+        if profile.compat.addressing == Addressing::BucketDomain {
+            if let Some(bound_bucket) = profile.compat.bound_bucket() {
+                builder =
+                    builder.interceptor(super::guard::BucketDomainInterceptor::new(bound_bucket));
+            }
+        }
         if profile.compat.list_version == crate::credentials::ListVersion::V1 {
             builder = builder.interceptor(super::listing::ListVersionMarker);
         }
@@ -101,35 +158,56 @@ fn build_s3_config(sdk_config: &aws_config::SdkConfig, profile: &Profile) -> aws
     builder.build()
 }
 
+/// Normalize an optional region string, treating blank strings as absent.
+fn non_empty_region(region: Option<String>) -> Option<String> {
+    region
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// Build an S3 client for both production operations and connection tests so
 /// profile, endpoint, and compatibility behavior cannot drift between them.
+///
+/// Region resolution precedence:
+/// - `SharedConfig`: `override_region > profile.region > env (AWS_REGION/AWS_DEFAULT_REGION) > ~/.aws/config profile region > "us-east-1"`.
+/// - `Environment`: `override_region > profile.region > env (AWS_REGION/AWS_DEFAULT_REGION) > "us-east-1"`.
+/// - `Manual` / `CustomEndpoint`: `override_region > profile.region > "us-east-1"`.
 pub(crate) async fn load_sdk_config(
     profile: &Profile,
     override_region: Option<String>,
 ) -> aws_config::SdkConfig {
-    let region_str = override_region
-        .or_else(|| profile.region.clone())
-        .unwrap_or_else(|| "us-east-1".to_string());
-    let region = Region::new(region_str);
+    let explicit_region =
+        non_empty_region(override_region).or_else(|| non_empty_region(profile.region.clone()));
+
+    let ensure_region = |sdk: aws_config::SdkConfig| {
+        if sdk.region().is_some() {
+            sdk
+        } else {
+            sdk.into_builder().region(Region::new("us-east-1")).build()
+        }
+    };
 
     match &profile.credential_type {
         CredentialType::Environment => {
-            aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(region)
-                .load()
-                .await
+            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+            if let Some(region) = explicit_region {
+                loader = loader.region(Region::new(region));
+            }
+            ensure_region(loader.load().await)
         }
         CredentialType::SharedConfig { profile_name } => {
-            aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(region)
-                .profile_name(profile_name.as_deref().unwrap_or("default"))
-                .load()
-                .await
+            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .profile_name(profile_name.as_deref().unwrap_or("default"));
+            if let Some(region) = explicit_region {
+                loader = loader.region(Region::new(region));
+            }
+            ensure_region(loader.load().await)
         }
         CredentialType::Manual {
             access_key_id,
             secret_access_key,
         } => {
+            let region = Region::new(explicit_region.unwrap_or_else(|| "us-east-1".to_string()));
             let creds = aws_credential_types::Credentials::new(
                 access_key_id,
                 secret_access_key,
@@ -148,6 +226,7 @@ pub(crate) async fn load_sdk_config(
             secret_access_key,
             ..
         } => {
+            let region = Region::new(explicit_region.unwrap_or_else(|| "us-east-1".to_string()));
             let creds = aws_credential_types::Credentials::new(
                 access_key_id,
                 secret_access_key,
@@ -175,6 +254,7 @@ pub(crate) async fn build_s3_client(
     profile: &Profile,
     override_region: Option<String>,
 ) -> Result<Client> {
+    validate_profile_compat(profile)?;
     let sdk_config = load_sdk_config(profile, override_region).await;
     Ok(client_from_sdk_config(&sdk_config, profile))
 }
@@ -247,10 +327,16 @@ impl S3ClientManager {
 
     /// Get or create an S3 client for the given profile's default region.
     pub async fn get_client(&self, profile: &Profile) -> Result<Client> {
-        let region = profile
-            .region
-            .clone()
-            .unwrap_or_else(|| "us-east-1".to_string());
+        let region = match &profile.credential_type {
+            // Preserve None so SharedConfig / Environment can resolve region from
+            // AWS_REGION / ~/.aws/config before falling back to us-east-1.
+            CredentialType::SharedConfig { .. } | CredentialType::Environment => {
+                non_empty_region(profile.region.clone()).unwrap_or_default()
+            }
+            _ => {
+                non_empty_region(profile.region.clone()).unwrap_or_else(|| "us-east-1".to_string())
+            }
+        };
         self.get_client_for_region(profile, &region).await
     }
 
@@ -307,9 +393,10 @@ impl S3ClientManager {
                 .clone()
         };
 
+        let override_region = non_empty_region(Some(region.to_string()));
         let built = cell
             .get_or_init(|| async {
-                self.build_client(profile, Some(region.to_string()))
+                self.build_client(profile, override_region)
                     .await
                     .map_err(|error| error.to_string())
             })
@@ -787,11 +874,10 @@ pub struct BucketInfo {
 
 /// List all buckets accessible by the current credentials
 pub async fn list_buckets(client: &Client) -> Result<Vec<BucketInfo>> {
-    let response = client
-        .list_buckets()
-        .send()
-        .await
-        .map_err(|e| AppError::S3Error(e.to_string()))?;
+    let response =
+        client.list_buckets().send().await.map_err(|e| {
+            AppError::S3Error(aws_sdk_s3::error::DisplayErrorContext(&e).to_string())
+        })?;
 
     let buckets = response
         .buckets()
@@ -1125,5 +1211,83 @@ mod tests {
         manager.set_bucket_region_if_current(&p2, "bucket", "ap-east-1".into(), reg_gen);
         assert!(manager.get_bucket_region(&p2, "bucket").is_none());
         let _ = &mut p1;
+    }
+
+    #[tokio::test]
+    async fn shared_config_region_precedence_matches_contract() {
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_LOCK.lock().await;
+
+        struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let keys = [
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+        ];
+        let _restore = RestoreEnv(keys.iter().map(|&k| (k, std::env::var_os(k))).collect());
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config");
+        let creds_path = dir.path().join("credentials");
+        std::fs::write(
+            &config_path,
+            "[profile sso-ap]\nregion = ap-northeast-1\n\n[profile sso-noregion]\noutput = json\n",
+        )
+        .unwrap();
+        std::fs::write(&creds_path, "").unwrap();
+
+        std::env::set_var("AWS_CONFIG_FILE", &config_path);
+        std::env::set_var("AWS_SHARED_CREDENTIALS_FILE", &creds_path);
+        std::env::remove_var("AWS_REGION");
+        std::env::remove_var("AWS_DEFAULT_REGION");
+
+        let mut profile = Profile::new(
+            "SSO".into(),
+            CredentialType::SharedConfig {
+                profile_name: Some("sso-ap".into()),
+            },
+            Some("us-west-2".into()),
+        );
+
+        // 1. override_region > profile.region
+        let sdk = super::load_sdk_config(&profile, Some("eu-west-1".into())).await;
+        assert_eq!(sdk.region().map(|r| r.as_ref()), Some("eu-west-1"));
+
+        // 2. profile.region > env > shared config
+        std::env::set_var("AWS_REGION", "ca-central-1");
+        let sdk = super::load_sdk_config(&profile, None).await;
+        assert_eq!(sdk.region().map(|r| r.as_ref()), Some("us-west-2"));
+
+        // 3. env > shared config when profile.region is None
+        profile.region = None;
+        let sdk = super::load_sdk_config(&profile, None).await;
+        assert_eq!(sdk.region().map(|r| r.as_ref()), Some("ca-central-1"));
+
+        // 4. ~/.aws/config profile region when env is absent
+        std::env::remove_var("AWS_REGION");
+        let sdk = super::load_sdk_config(&profile, None).await;
+        assert_eq!(sdk.region().map(|r| r.as_ref()), Some("ap-northeast-1"));
+
+        // 5. Fallback to us-east-1 when config profile has no region
+        let no_region = Profile::new(
+            "NoRegion".into(),
+            CredentialType::SharedConfig {
+                profile_name: Some("sso-noregion".into()),
+            },
+            None,
+        );
+        let sdk = super::load_sdk_config(&no_region, None).await;
+        assert_eq!(sdk.region().map(|r| r.as_ref()), Some("us-east-1"));
     }
 }

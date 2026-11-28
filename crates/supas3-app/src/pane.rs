@@ -61,6 +61,8 @@ pub enum PaneEvent {
     },
     /// Make a bucket in this connection.
     NewBucketRequested(String),
+    /// Sign in (or re-authenticate) with AWS SSO for this connection.
+    SsoLoginRequested(String),
     /// The tabs or what they show changed; the layout is worth saving.
     Moved,
     /// Create a folder in the location shown.
@@ -152,8 +154,14 @@ impl Pane {
         let subscriptions = vec![
             cx.subscribe_in(&path_input, window, Self::on_path_input),
             cx.subscribe_in(&filter_input, window, Self::on_filter_input),
-            // Connection names appear in tabs and breadcrumbs.
-            cx.observe(&connections, |_, _, cx| cx.notify()),
+            // Connection names appear in tabs and breadcrumbs; bucket-delete
+            // availability also follows connection settings.
+            cx.observe(&connections, |pane, _, cx| {
+                for index in 0..pane.tabs.len() {
+                    pane.sync_state(index, cx);
+                }
+                cx.notify();
+            }),
             // The favorite mark follows changes made anywhere.
             cx.observe(&places, |_, _, cx| cx.notify()),
         ];
@@ -971,8 +979,18 @@ impl Pane {
         let tab = &self.tabs[index];
         let loading = tab.listing.is_busy();
         let load_more = tab.listing.may_load_more_automatically();
+        let allow_bucket_delete = match tab.history.current() {
+            Location::Buckets { profile_id } => {
+                self.connections.read(cx).get(profile_id).is_none_or(|p| {
+                    p.compat.addressing != supas3_core::credentials::Addressing::BucketDomain
+                })
+            }
+            _ => true,
+        };
         tab.table.update(cx, |table, cx| {
-            table.delegate_mut().set_state(loading, load_more);
+            let delegate = table.delegate_mut();
+            delegate.set_state(loading, load_more);
+            delegate.set_allow_bucket_delete(allow_bucket_delete);
             cx.notify();
         });
     }
@@ -1625,11 +1643,39 @@ impl Pane {
                         .text_color(cx.theme().muted_foreground)
                         .child(ErrorDetails::new(self.id("load-error"), message.clone())),
                 )
-                .child(
-                    Button::new(self.id("retry"))
-                        .label(t!("action.retry").into_owned())
-                        .on_click(cx.listener(|pane, _, _, cx| pane.refresh(cx))),
-                )
+                .child({
+                    let sso_profile_id = tab
+                        .history
+                        .current()
+                        .profile_id()
+                        .filter(|id| {
+                            crate::connection::is_sso_expired_error(message)
+                                && self.connections.read(cx).get(id).is_some_and(|p| {
+                                    matches!(
+                                        p.credential_type,
+                                        supas3_core::credentials::CredentialType::SharedConfig { .. }
+                                    )
+                                })
+                        })
+                        .map(str::to_string);
+                    h_flex()
+                        .gap_2()
+                        .when_some(sso_profile_id, |this, profile_id| {
+                            this.child(
+                                Button::new(self.id("sso-relogin"))
+                                    .primary()
+                                    .label(t!("sso.sign_in").into_owned())
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(PaneEvent::SsoLoginRequested(profile_id.clone()));
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(self.id("retry"))
+                                .label(t!("action.retry").into_owned())
+                                .on_click(cx.listener(|pane, _, _, cx| pane.refresh(cx))),
+                        )
+                })
                 .into_any_element(),
             LoadState::Loaded if empty => v_flex()
                 .key_context("DataTable")
@@ -1752,7 +1798,13 @@ impl Pane {
         let is_local = matches!(tab.history.current(), Location::Local(_));
         let narrow = self.status_narrow.get();
         let bucket_list = match tab.history.current() {
-            Location::Buckets { profile_id } => Some(profile_id.clone()),
+            Location::Buckets { profile_id }
+                if self.connections.read(cx).get(profile_id).is_none_or(|p| {
+                    p.compat.addressing != supas3_core::credentials::Addressing::BucketDomain
+                }) =>
+            {
+                Some(profile_id.clone())
+            }
             _ => None,
         };
         let in_bucket = matches!(tab.history.current(), Location::Objects { .. });

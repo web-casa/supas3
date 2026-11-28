@@ -149,6 +149,10 @@ pub async fn queue_between_profiles(
         super::operations::validate_operation_profile(Some(&expected_profile_id), &active.id)?;
         (profiles.get_profile(source_id).await?, active)
     };
+    crate::s3::client::ensure_bucket_allowed(&destination, &destination_bucket)?;
+    for item in &items {
+        crate::s3::client::ensure_bucket_allowed(&source, &item.bucket)?;
+    }
     let mut clients = HashMap::new();
     {
         let s3 = s3_state.read().await;

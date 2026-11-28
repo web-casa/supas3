@@ -29,6 +29,24 @@ pub async fn list_buckets(
 
     drop(profile_manager);
 
+    // Bucket-bound custom domains serve a single bucket and have no ListBuckets endpoint.
+    if active_profile.compat.addressing == crate::credentials::Addressing::BucketDomain {
+        crate::s3::client::validate_profile_compat(&active_profile).map_err(|e| e.to_string())?;
+        let bucket = active_profile
+            .compat
+            .bound_bucket()
+            .ok_or_else(|| "Bucket-bound custom domain requires a bucket name.".to_string())?
+            .to_string();
+        return Ok(vec![BucketInfo {
+            name: bucket,
+            region: active_profile.region.clone(),
+            creation_date: None,
+            object_count: None,
+            total_size: None,
+            total_size_formatted: None,
+        }]);
+    }
+
     // Get S3 client
     let s3_manager = s3_state.read().await;
     let client = s3_manager
@@ -61,6 +79,32 @@ pub async fn list_buckets_with_regions(
 
     drop(profile_manager);
 
+    // Bucket-bound custom domains serve a single bucket and have no ListBuckets endpoint.
+    if active_profile.compat.addressing == crate::credentials::Addressing::BucketDomain {
+        crate::s3::client::validate_profile_compat(&active_profile).map_err(|e| e.to_string())?;
+        let bucket = active_profile
+            .compat
+            .bound_bucket()
+            .ok_or_else(|| "Bucket-bound custom domain requires a bucket name.".to_string())?
+            .to_string();
+        let region = active_profile
+            .region
+            .clone()
+            .unwrap_or_else(|| "us-east-1".to_string());
+        s3_state
+            .read()
+            .await
+            .set_bucket_region(&active_profile, &bucket, region.clone());
+        return Ok(vec![BucketWithRegion {
+            name: bucket,
+            region,
+            creation_date: None,
+            object_count: None,
+            total_size: None,
+            total_size_formatted: None,
+        }]);
+    }
+
     // Get S3 client
     let s3_manager = s3_state.read().await;
     let client = s3_manager
@@ -82,9 +126,11 @@ pub async fn list_buckets_with_regions(
         &active_profile.credential_type,
         crate::credentials::CredentialType::CustomEndpoint { .. }
     );
-    let profile_region = active_profile
-        .region
-        .clone()
+    let profile_region = client
+        .config()
+        .region()
+        .map(|region| region.as_ref().to_string())
+        .or_else(|| active_profile.region.clone())
         .unwrap_or_else(|| "us-east-1".to_string());
 
     if is_custom_endpoint {
@@ -159,6 +205,9 @@ pub async fn get_bucket_region(
 
     drop(profile_manager);
 
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)
+        .map_err(|e| e.to_string())?;
+
     if matches!(
         &active_profile.credential_type,
         crate::credentials::CredentialType::CustomEndpoint { .. }
@@ -182,9 +231,11 @@ pub async fn get_bucket_region(
     // An endpoint set through the environment or shared configuration is a
     // custom endpoint too: its configured region is the answer.
     if crate::s3::guard::Protection::of(&client) != crate::s3::guard::Protection::Native {
-        let region = active_profile
-            .region
-            .clone()
+        let region = client
+            .config()
+            .region()
+            .map(|region| region.as_ref().to_string())
+            .or_else(|| active_profile.region.clone())
             .unwrap_or_else(|| "us-east-1".to_string());
         s3_manager.set_bucket_region(&active_profile, &bucket_name, region.clone());
         return Ok(region);

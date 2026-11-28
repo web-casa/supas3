@@ -284,6 +284,8 @@ pub async fn copy_object(
 
     let active_profile =
         resolve_active_profile(expected_profile_id.as_deref(), &profile_state).await?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &source_bucket)?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &destination_bucket)?;
     copy_object_with_profile(
         source_bucket,
         source_region,
@@ -321,6 +323,8 @@ pub async fn copy_object_replacing(
         ));
     }
     let profile = resolve_active_profile(Some(&expected_profile_id), &profile_state).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &source_bucket)?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &destination_bucket)?;
     copy_single_object_over(
         &source_bucket,
         None,
@@ -640,6 +644,8 @@ pub async fn move_object(
 
     let active_profile =
         resolve_active_profile(expected_profile_id.as_deref(), &profile_state).await?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &source_bucket)?;
+    crate::s3::client::ensure_bucket_allowed(&active_profile, &destination_bucket)?;
     move_object_with_profile(
         source_bucket,
         source_region,

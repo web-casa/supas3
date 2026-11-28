@@ -46,6 +46,7 @@ pub async fn list_object_versions(
 ) -> Result<History> {
     versions::validate_key(&key)?;
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
     let client = client(s3_state.inner(), &profile, &region).await?;
     let result = tokio::time::timeout(Duration::from_secs(60), async {
         let versioning = versions::versioning(&client, &bucket).await?;
@@ -117,6 +118,7 @@ pub async fn restore_object_version(
     app_handle: AppHandle,
 ) -> Result<String> {
     let profile = selected(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
     let client = client(s3_state.inner(), &profile, &region).await?;
     let (guard, etag, size) = prepare_restore(
         &client,

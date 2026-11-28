@@ -222,6 +222,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (_, _, full) = self.sidebar_row_text(&row, cx);
+        let sso_name = match &row {
+            SidebarRow::Connection(profile) => self.sso_profile_name(profile),
+            _ => None,
+        };
         let title: SharedString = full.into();
         let workspace = cx.weak_entity();
         let places = self.places.clone();
@@ -243,8 +247,32 @@ impl Workspace {
             );
             match &row {
                 SidebarRow::Connection(profile) => {
+                    let sso_name = sso_name.clone();
+                    let display_name = profile.name.clone();
                     let (edit, delete) = ((**profile).clone(), (**profile).clone());
-                    let (edit_workspace, delete_workspace) = (workspace.clone(), workspace.clone());
+                    let (sso_workspace, edit_workspace, delete_workspace) =
+                        (workspace.clone(), workspace.clone(), workspace.clone());
+                    if let Some(aws_profile) = sso_name {
+                        buttons = buttons.child(
+                            Button::new("row-sso-login")
+                                .outline()
+                                .w_full()
+                                .label(t!("sso.sign_in_menu").into_owned())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let aws_profile = aws_profile.clone();
+                                    let display_name = display_name.clone();
+                                    let _ = sso_workspace.update(cx, |workspace, cx| {
+                                        workspace.show_sso_login(
+                                            aws_profile,
+                                            display_name,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
                     buttons = buttons
                         .child(
                             Button::new("row-edit")
@@ -357,6 +385,7 @@ impl Workspace {
                 workspace.open_sidebar_row(&clicked, cx);
             }));
         if let (SidebarRow::Connection(profile), false) = (row, collapsed) {
+            let sso_name = self.sso_profile_name(profile);
             let profile = (**profile).clone();
             let workspace = cx.weak_entity();
             element = element.child(
@@ -365,10 +394,29 @@ impl Workspace {
                     .xsmall()
                     .icon(IconName::Ellipsis)
                     .tooltip(t!("connection.actions", name = profile.name).into_owned())
-                    .dropdown_menu(move |menu, _, _| {
+                    .dropdown_menu(move |mut menu, _, _| {
                         let (edit_profile, delete_profile) = (profile.clone(), profile.clone());
-                        let (edit_workspace, delete_workspace) =
-                            (workspace.clone(), workspace.clone());
+                        let (sso_workspace, edit_workspace, delete_workspace) =
+                            (workspace.clone(), workspace.clone(), workspace.clone());
+                        if let Some(aws_profile) = sso_name.clone() {
+                            let display_name = profile.name.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("sso.sign_in_menu").into_owned()).on_click(
+                                    move |_, window, cx| {
+                                        let aws_profile = aws_profile.clone();
+                                        let display_name = display_name.clone();
+                                        let _ = sso_workspace.update(cx, |workspace, cx| {
+                                            workspace.show_sso_login(
+                                                aws_profile,
+                                                display_name,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
+                            );
+                        }
                         menu.item(
                             PopupMenuItem::new(t!("connection.edit").into_owned()).on_click(
                                 move |_, window, cx| {

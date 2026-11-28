@@ -135,12 +135,8 @@ impl TransferManager {
             }
         };
 
-        let copy_source = format!(
-            "{}/{}?versionId={}",
-            source.bucket,
-            urlencoding::encode(&source.key),
-            urlencoding::encode(version_id)
-        );
+        let copy_source =
+            crate::commands::operations::copy_source(&source.bucket, &source.key, Some(version_id));
         self.update_job_total_size(&job.id, source.size).await;
 
         if source.size <= SINGLE_COPY_LIMIT {

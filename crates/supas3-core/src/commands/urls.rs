@@ -122,6 +122,7 @@ pub async fn queue_url_imports(
         ));
     }
     let p = profile(profile_state.inner(), &expected_profile_id).await?;
+    crate::s3::client::ensure_bucket_allowed(&p, &bucket)?;
     let client = {
         let s3 = s3_state.read().await;
         match &region {
