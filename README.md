@@ -56,10 +56,8 @@ Download the file for your computer from the [releases page](https://github.com/
 | Linux, x64 | `supas3_<version>_amd64.deb`, `supas3-<version>-1.x86_64.rpm`, `supas3-<version>-linux-x64.AppImage`, or the `.tar.gz` |
 | Linux, ARM64 | `supas3_<version>_arm64.deb`, `supas3-<version>-1.aarch64.rpm`, `supas3-<version>-linux-arm64.AppImage`, or the `.tar.gz` |
 
-The packages are not signed with a developer certificate.
-
-- **macOS:** open the disk image and drag supaS3 to Applications. The first time, macOS refuses to open it; open *System Settings → Privacy & Security* and choose *Open Anyway*, or run `xattr -dr com.apple.quarantine /Applications/supaS3.app`.
-- **Windows:** SmartScreen may warn about an unrecognized app; choose *More info → Run anyway*. The installer installs for the current user and needs no administrator rights.
+- **macOS:** release disk images are signed with an Apple Developer ID certificate and notarized by Apple. Open the disk image and drag supaS3 to Applications.
+- **Windows:** the Windows packages are not code-signed, so SmartScreen may warn about an unrecognized app; choose *More info → Run anyway*. The installer installs for the current user and needs no administrator rights.
 - **Linux:** on Debian and Ubuntu, `sudo apt install ./supas3_<version>_<arch>.deb`; on Fedora and similar, `sudo dnf install ./supas3-<version>-1.<arch>.rpm`; an AppImage runs once made executable (`chmod +x supas3-*.AppImage`). Every package needs glibc 2.35 or later (for example Ubuntu 22.04, Debian 12, Fedora 40 and later). The application needs a working Vulkan driver; on machines without a GPU, `mesa-vulkan-drivers` provides one.
 
 Access keys are kept in the system's credential store (Keychain, Credential Manager, or the Secret Service on Linux). Where none is available, a key is kept only until the application closes.

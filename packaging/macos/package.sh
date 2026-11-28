@@ -28,6 +28,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+hdiutil_retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    if hdiutil "$@"; then
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      echo "hdiutil $1 failed (attempt $attempt/3); retrying..." >&2
+      sleep 3
+    fi
+  done
+  return 1
+}
+
 app=$work/dmg/supaS3.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Licenses/LICENSES"
 cp "$binary" "$app/Contents/MacOS/supas3"
@@ -61,8 +75,8 @@ codesign --verify --strict "$app"
 ln -s /Applications "$work/dmg/Applications"
 cp LICENSE "$work/dmg/LICENSE.txt"
 name=supas3-$version-macos-arm64
-hdiutil create -volname "supaS3 $version" -srcfolder "$work/dmg" -ov -format UDZO "$out/$name.dmg" >/dev/null
-hdiutil verify "$out/$name.dmg" >/dev/null
+hdiutil_retry create -volname "supaS3 $version" -srcfolder "$work/dmg" -ov -format UDZO "$out/$name.dmg" >/dev/null
+hdiutil_retry verify "$out/$name.dmg" >/dev/null
 
 if [ -n "$identity" ]; then
   codesign --force --timestamp --sign "$identity" "$out/$name.dmg"
@@ -95,10 +109,10 @@ if [ "${MACOS_NOTARIZE:-}" = 1 ]; then
   spctl --assess --type open --context context:primary-signature --verbose "$out/$name.dmg"
   mount_point=$work/mnt
   mkdir -p "$mount_point"
-  hdiutil attach "$out/$name.dmg" -nobrowse -readonly -mountpoint "$mount_point" >/dev/null
+  hdiutil_retry attach "$out/$name.dmg" -nobrowse -readonly -mountpoint "$mount_point" >/dev/null
   codesign --verify --deep --strict --verbose=2 "$mount_point/supaS3.app"
   spctl --assess --type exec --verbose "$mount_point/supaS3.app"
-  hdiutil detach "$mount_point" -quiet
+  hdiutil_retry detach "$mount_point" -quiet
   mount_point=""
 fi
 
