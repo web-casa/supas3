@@ -766,6 +766,30 @@ transfers.bandwidth:
 transfers.unlimited:
   en: Unlimited
   zh-CN: 不限
+transfers.staging_dir:
+  en: Temporary staging folder
+  zh-CN: 临时暂存目录
+transfers.staging_default:
+  en: System default temporary folder
+  zh-CN: 使用系统默认临时目录
+transfers.staging_browse:
+  en: Choose…
+  zh-CN: 选择…
+transfers.staging_reset:
+  en: Reset
+  zh-CN: 恢复默认
+transfers.staging_choose_title:
+  en: Choose temporary staging folder
+  zh-CN: 选择临时暂存目录
+transfers.staging_space:
+  en: "Current: %{path} (%{free} available)"
+  zh-CN: "当前：%{path}（可用 %{free}）"
+transfers.staging_path_only:
+  en: "Current: %{path}"
+  zh-CN: "当前：%{path}"
+transfers.staging_note:
+  en: Used for URL imports, folder sync snapshots, and cross-connection copy fallback. Leave empty to use the system temporary folder.
+  zh-CN: 用于网址导入、文件夹同步快照，以及跨连接复制无法流式转发时的暂存；留空则使用系统默认临时目录。
 transfers.note:
   en: The limit applies to each transfer on its own, and only to transfers added from now on; leave it empty for no limit. Transfers already added, waiting or retried keep the limit they were added with.
   zh-CN: 速度上限按每个传输分别计算，只对之后添加的传输生效；留空表示不限。已经添加、正在等待或重试的传输沿用添加时的上限。

@@ -1,7 +1,55 @@
 use super::{ActiveSlotGuard, TransferManager};
 use crate::host::Emitter;
 use crate::transfer::{TransferJob, TransferStatus, TransferType};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+/// Cloneable handle to the manager's global part-slot pool so spawned workers
+/// can acquire a part slot after acquiring any higher-ordered resource (such
+/// as the streaming copy memory budget), preventing cross-job lock-order deadlocks.
+#[derive(Clone)]
+pub(super) struct PartSlotPool {
+    max_concurrency: Arc<AtomicUsize>,
+    part_active_count: Arc<AtomicUsize>,
+    part_slot_notify: Arc<Notify>,
+}
+
+impl PartSlotPool {
+    fn max_part_concurrency(&self) -> usize {
+        self.max_concurrency
+            .load(Ordering::Acquire)
+            .saturating_mul(2)
+            .max(8)
+    }
+
+    pub(super) async fn acquire(&self) -> ActiveSlotGuard {
+        loop {
+            let notified = self.part_slot_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let max = self.max_part_concurrency();
+            let mut current = self.part_active_count.load(Ordering::Acquire);
+            while current < max {
+                match self.part_active_count.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        return ActiveSlotGuard {
+                            active_count: self.part_active_count.clone(),
+                            slot_notify: self.part_slot_notify.clone(),
+                        };
+                    }
+                    Err(actual) => current = actual,
+                }
+            }
+            notified.await;
+        }
+    }
+}
 
 impl TransferManager {
     pub async fn add_job(&self, job: TransferJob) {
@@ -96,36 +144,16 @@ impl TransferManager {
         self.part_slot_notify.notify_waiters();
     }
 
-    pub(super) fn max_part_concurrency(&self) -> usize {
-        self.max_concurrency
-            .load(Ordering::Acquire)
-            .saturating_mul(2)
-            .max(8)
+    pub(super) fn part_slot_pool(&self) -> PartSlotPool {
+        PartSlotPool {
+            max_concurrency: self.max_concurrency.clone(),
+            part_active_count: self.part_active_count.clone(),
+            part_slot_notify: self.part_slot_notify.clone(),
+        }
     }
 
     pub(super) async fn acquire_part_slot(&self) -> ActiveSlotGuard {
-        loop {
-            let notified = self.part_slot_notify.notified();
-            let max = self.max_part_concurrency();
-            let mut current = self.part_active_count.load(Ordering::Acquire);
-            while current < max {
-                match self.part_active_count.compare_exchange_weak(
-                    current,
-                    current + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        return ActiveSlotGuard {
-                            active_count: self.part_active_count.clone(),
-                            slot_notify: self.part_slot_notify.clone(),
-                        };
-                    }
-                    Err(actual) => current = actual,
-                }
-            }
-            notified.await;
-        }
+        self.part_slot_pool().acquire().await
     }
 
     pub fn set_bandwidth_limit(&self, rate: u64) -> crate::error::Result<()> {
@@ -154,9 +182,42 @@ impl TransferManager {
                     })?;
                 start + crate::transfer::controls::delay(progress.download_bytes, rate)
             };
-            tokio::time::sleep_until(deadline).await;
+            let notified = job.cancel_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if job.progress.lock().unwrap().cancelled {
+                return Err(crate::error::AppError::ConfigError(
+                    "Transfer cancelled".into(),
+                ));
+            }
+            tokio::select! {
+                biased;
+                _ = notified => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
         }
         self.ensure_multipart_job_active(&job.id).await
+    }
+
+    /// Waits up to `timeout` for any in-flight worker of `id` to finish
+    /// shutting down and release its handles. Returns `true` when idle.
+    pub async fn wait_for_attempt_end(&self, id: &str, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let running = self
+                .abort_handles
+                .read()
+                .await
+                .get(id)
+                .is_some_and(|(_, handle)| !handle.is_finished());
+            if !running {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     pub async fn get_job(&self, id: &str) -> Option<TransferJob> {
@@ -175,34 +236,41 @@ impl TransferManager {
     pub async fn cancel_job(&self, id: &str) -> bool {
         let mut jobs = self.jobs.write().await;
         if let Some(job) = jobs.get_mut(id) {
+            if job.committing {
+                return false;
+            }
             // Can only cancel Pending or InProgress jobs (supaS3: or Paused)
             match job.status {
                 TransferStatus::Pending | TransferStatus::InProgress | TransferStatus::Paused => {
                     job.status = TransferStatus::Cancelled;
                     job.progress.lock().unwrap().cancelled = true;
+                    job.cancel_notify.notify_waiters();
                     job.bytes_per_second = 0.0;
                     self.mark_journal_dirty();
                     let job_clone = job.clone();
-                    let needs_graceful_cleanup = Self::is_multipart_upload_job(job);
+                    let needs_graceful_cleanup = self.requires_cooperative_stop(job);
 
                     {
                         let mut queue = self.queue.lock().await;
                         queue.retain(|job_id| job_id != id);
                     }
 
-                    // Multipart uploads finish their current bounded part and
-                    // abort by upload ID. Other transfers can stop immediately.
+                    // Transfers that hold file handles, writer actors, or
+                    // server-side multipart uploads stop cooperatively via
+                    // `cancel_notify` so handles close and orphan uploads abort
+                    // cleanly; keep their abort handle until they finish so
+                    // `wait_for_attempt_end` can observe completion.
                     let mut handles = self.abort_handles.write().await;
-                    if let Some((_, handle)) = handles.remove(id) {
-                        if needs_graceful_cleanup {
+                    if needs_graceful_cleanup {
+                        if handles.contains_key(id) {
                             log::info!(
-                                "Cancellation requested for multipart job {}; waiting for the current part so the server-side upload can be aborted cleanly",
+                                "Cooperative cancellation requested for transfer {}; waiting for workers and handles to wind down cleanly",
                                 id
                             );
-                        } else {
-                            handle.abort();
-                            log::info!("Aborted job task: {}", id);
                         }
+                    } else if let Some((_, handle)) = handles.remove(id) {
+                        handle.abort();
+                        log::info!("Aborted job task: {}", id);
                     }
 
                     drop(handles);
@@ -219,11 +287,26 @@ impl TransferManager {
 
     /// Remove a specific transfer job from history
     pub async fn remove_job(&self, id: &str) -> bool {
-        let needs_graceful_cleanup = self
-            .get_job(id)
-            .await
-            .as_ref()
-            .is_some_and(Self::is_multipart_upload_job);
+        let mut jobs = self.jobs.write().await;
+        if jobs.get(id).is_some_and(|job| job.committing) {
+            return false;
+        }
+        let needs_graceful_cleanup = jobs
+            .get(id)
+            .is_some_and(|job| self.requires_cooperative_stop(job));
+        let removed = jobs.remove(id).is_some_and(|job| {
+            job.progress.lock().unwrap().cancelled = true;
+            job.cancel_notify.notify_waiters();
+            true
+        });
+        if removed {
+            self.mark_journal_dirty();
+        }
+        drop(jobs);
+
+        if !removed {
+            return false;
+        }
 
         {
             let mut queue = self.queue.lock().await;
@@ -231,26 +314,14 @@ impl TransferManager {
         }
 
         let mut handles = self.abort_handles.write().await;
-        if let Some((_, handle)) = handles.remove(id) {
-            if !needs_graceful_cleanup {
+        if !needs_graceful_cleanup {
+            if let Some((_, handle)) = handles.remove(id) {
                 handle.abort();
             }
         }
         drop(handles);
-
-        let mut jobs = self.jobs.write().await;
-        let removed = jobs.remove(id).is_some_and(|job| {
-            job.progress.lock().unwrap().cancelled = true;
-            true
-        });
-        if removed {
-            self.mark_journal_dirty();
-        }
-        drop(jobs);
-        if removed {
-            self.persist_or_log().await;
-        }
-        removed
+        self.persist_or_log().await;
+        true
     }
 
     /// Clear all completed/failed/cancelled transfers that hold no resume data.

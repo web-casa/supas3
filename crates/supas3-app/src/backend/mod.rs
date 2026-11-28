@@ -71,10 +71,20 @@ impl Backend {
         })
     }
 
-    /// Applies the saved transfer limits before anything is queued.
+    /// Applies the saved transfer limits before anything is queued. If a
+    /// previously configured staging directory disappeared while the app was
+    /// closed, warn and fall back to the system temp dir without blocking startup.
     pub fn apply_transfer_limits(&self, limits: TransferSettings) {
-        if let Err(error) = set_transfer_limits(&self.core, limits) {
-            log::warn!("could not apply the saved transfer limits: {error}");
+        let manager = self.core.transfers();
+        if let Err(error) = manager.set_bandwidth_limit(limits.bandwidth_bytes()) {
+            log::warn!("could not apply the saved bandwidth limit: {error}");
+        }
+        manager.set_max_concurrency(limits.concurrency as usize);
+        if let Err(error) = manager.set_staging_dir(limits.staging_path()) {
+            log::warn!(
+                "could not apply the saved staging directory; falling back to system default: {error}"
+            );
+            let _ = manager.set_staging_dir(None);
         }
     }
 
@@ -104,10 +114,13 @@ impl Backend {
     }
 }
 
-/// Sets how many transfers run at once and the speed of each transfer
-/// queued from now on.
+/// Sets how many transfers run at once, the speed of each transfer, and the
+/// optional staging directory used for large temporary files.
 fn set_transfer_limits(core: &Core, limits: TransferSettings) -> Result<(), String> {
     let manager = core.transfers();
+    manager
+        .set_staging_dir(limits.staging_path())
+        .map_err(|error| error.to_string())?;
     manager
         .set_bandwidth_limit(limits.bandwidth_bytes())
         .map_err(|error| error.to_string())?;

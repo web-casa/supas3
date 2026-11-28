@@ -491,7 +491,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_location = self.pane(self.active).read(cx).location().clone();
-        let settings = self.settings;
+        let settings = self.settings.clone();
         let collapsed = self.sidebar_collapsed();
         let workspace = cx.weak_entity();
         let rows = self.sidebar_rows(cx);

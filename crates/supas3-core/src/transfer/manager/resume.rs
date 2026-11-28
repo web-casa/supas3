@@ -47,7 +47,8 @@ impl TransferManager {
             let Some(job) = jobs.get_mut(id) else {
                 return false;
             };
-            if !Self::can_pause(job)
+            if job.committing
+                || !Self::can_pause(job)
                 || !matches!(
                     job.status,
                     TransferStatus::Pending | TransferStatus::InProgress
@@ -58,6 +59,7 @@ impl TransferManager {
             job.status = TransferStatus::Paused;
             job.bytes_per_second = 0.0;
             job.progress.lock().unwrap().cancelled = true;
+            job.cancel_notify.notify_waiters();
             self.mark_journal_dirty();
             job.clone()
         };
@@ -77,19 +79,8 @@ impl TransferManager {
     ) -> bool {
         // The stopped attempt must have ended: two attempts on one transfer
         // would write over each other's state and data.
-        let mut waited = 0;
-        while self
-            .abort_handles
-            .read()
-            .await
-            .get(id)
-            .is_some_and(|(_, handle)| !handle.is_finished())
-        {
-            if waited >= 100 {
-                return false;
-            }
-            waited += 1;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        if !self.wait_for_attempt_end(id, Duration::from_secs(10)).await {
+            return false;
         }
         let job = {
             let mut jobs = self.jobs.write().await;
@@ -116,6 +107,7 @@ impl TransferManager {
             job.finished_at = None;
             job.bytes_per_second = 0.0;
             job.progress = Default::default();
+            job.cancel_notify = Arc::new(tokio::sync::Notify::new());
             job.processed_bytes = job.resume.as_ref().map_or(0, |kept| kept.done_bytes());
             self.mark_journal_dirty();
             job.clone()
@@ -140,6 +132,46 @@ impl TransferManager {
             self.persist_or_log().await;
         }
         taken
+    }
+
+    /// Waits for any running attempt on `id` to stop and then atomically takes
+    /// its kept resume state only if the transfer is still stopped (never
+    /// racing with a concurrent `continue_job` or an active commit).
+    pub async fn take_stopped_resume(
+        &self,
+        id: &str,
+        wait_timeout: Duration,
+    ) -> crate::error::Result<Option<crate::transfer::resume::ResumeState>> {
+        if !self.wait_for_attempt_end(id, wait_timeout).await {
+            return Err(crate::error::AppError::IoError(
+                "Transfer is still stopping; wait a moment and try again.".into(),
+            ));
+        }
+        let taken = {
+            let mut jobs = self.jobs.write().await;
+            let Some(job) = jobs.get_mut(id) else {
+                return Ok(None);
+            };
+            if job.committing
+                || matches!(
+                    job.status,
+                    TransferStatus::Pending | TransferStatus::InProgress
+                )
+            {
+                return Err(crate::error::AppError::ConfigError(
+                    "Transfer is active and cannot release kept data.".into(),
+                ));
+            }
+            let taken = job.resume.take();
+            if taken.is_some() {
+                self.mark_journal_dirty();
+            }
+            taken
+        };
+        if taken.is_some() {
+            self.persist_or_log().await;
+        }
+        Ok(taken)
     }
 
     /// Gives back what [`Self::take_resume`] took, when letting go of it
@@ -191,6 +223,37 @@ impl TransferManager {
                         && crate::transfer::resume::may_keep(job) =>
                 {
                     job.resume = Some(crate::transfer::resume::ResumeState::Upload(state));
+                    self.mark_journal_dirty();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if updated {
+            if sync_flush {
+                self.persist_or_log().await;
+            } else {
+                self.schedule_persist();
+            }
+        }
+    }
+
+    /// Atomically updates an in-progress resumable chunked download's barrier
+    /// checkpoint after `sync_data()` and `FileIdentity` capture.
+    pub(super) async fn checkpoint_chunked_download(
+        &self,
+        id: &str,
+        state: crate::transfer::resume::ChunkedDownloadResume,
+        sync_flush: bool,
+    ) {
+        let updated = {
+            let mut jobs = self.jobs.write().await;
+            match jobs.get_mut(id) {
+                Some(job)
+                    if job.status == TransferStatus::InProgress
+                        && crate::transfer::resume::may_keep(job) =>
+                {
+                    job.resume = Some(crate::transfer::resume::ResumeState::ChunkedDownload(state));
                     self.mark_journal_dirty();
                     true
                 }

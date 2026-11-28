@@ -4,12 +4,12 @@ A native desktop application for browsing object storage and moving files betwee
 
 [简体中文](README.zh-CN.md)
 
-> **Status:** version 0.5.3. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
+> **Status:** version 0.5.5. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
 
 ## What it does
 
 - Two panes side by side, each with its own tabs. Either pane shows a folder on this computer or a location in any connection.
-- Upload (via drag-and-drop, pane copy, or the bucket Upload button), download, copy within a connection, and copy between two connections. A copy between connections passes through this computer and says so before it starts.
+- Upload (via drag-and-drop, pane copy, or the bucket Upload button), download (with concurrent multi-range fetching for large objects of 32 MiB or more), copy within a connection, and copy between two connections. Cross-connection copies stream directly through memory under a bounded 64 MiB budget whenever supported, and fall back to a configurable staging directory only when needed.
 - Move items to the other pane, from the menu or by dragging with Command held on macOS or Shift on Windows and Linux. Each original is removed only after its copy has been checked; anything that cannot be checked keeps its original.
 - New folder and rename, in storage and on this computer. A folder in storage is renamed object by object, in the background.
 - A transfer list with progress, cancel and retry. Uploads, downloads and copies cut off by the network are retried on their own, up to three times; an upload only while its target is still as it was.
@@ -20,7 +20,7 @@ A native desktop application for browsing object storage and moving files betwee
 - Change an object's Content-Type and user metadata, and see or change whether it is private or public, from the details panel; make everything in a folder private or public at once.
 - Import files into a bucket from web addresses.
 - Copy the address of files, folders and buckets, or the public web address of files.
-- Set how many transfers run at once and a speed limit for each transfer.
+- Set how many transfers run at once, a speed limit for each transfer, and an optional custom staging directory (with live free-space display) for temporary files used by fallback cross-connection copies, URL imports, and sync snapshots.
 - Make a signed link to an object that expires after an hour, a day or a week.
 - Create and delete buckets, turn versioning on or pause it, and edit a bucket's policy, where the service and the keys allow it.
 - Show an object's version history, download a chosen version, and restore an older version or delete a version for good on buckets with versioning turned on.

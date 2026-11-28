@@ -61,27 +61,11 @@ pub fn validate_head(head: &HeadObjectOutput) -> Result<(String, u64)> {
     Ok((etag.to_owned(), size))
 }
 
-/// Safety headroom reserved above staged object size when checking temp disk.
-const TEMP_DISK_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
-
-pub(crate) fn check_staging_space(temp_file: &tempfile::NamedTempFile, needed: u64) -> Result<()> {
-    let Some(dir) = temp_file.path().parent() else {
-        return Ok(());
-    };
-    let required = needed
-        .checked_add(TEMP_DISK_MARGIN_BYTES)
-        .ok_or_else(|| AppError::IoError("Staging size calculation overflowed.".into()))?;
-    if let Ok(available) = crate::fsutil::available_disk_space(dir) {
-        if available < required {
-            return Err(AppError::IoError(format!(
-                "Not enough temporary disk space to stage this object ({} available in {}, {} required).",
-                crate::s3::format_size(available),
-                dir.display(),
-                crate::s3::format_size(required),
-            )));
-        }
-    }
-    Ok(())
+pub(crate) fn check_staging_space(
+    temp_file: &super::staging::StagingFile,
+    needed: u64,
+) -> Result<()> {
+    super::staging::check_staging_space(temp_file, needed)
 }
 
 async fn while_active<T>(
@@ -112,14 +96,12 @@ pub async fn stage(
     source: &RemoteSource,
     job: &super::TransferJob,
     manager: &super::TransferManager,
-) -> Result<(tempfile::NamedTempFile, super::sync::Attributes)> {
+) -> Result<(super::staging::StagingFile, super::sync::Attributes)> {
     if job.progress.lock().unwrap().cancelled {
         return Err(AppError::ConfigError("Transfer cancelled".into()));
     }
     manager.ensure_multipart_job_active(&job.id).await?;
-    let temporary = tempfile::NamedTempFile::new()?;
-    check_staging_space(&temporary, source.size)?;
-    let mut output = while_active(job, manager, async {
+    let output = while_active(job, manager, async {
         tokio::time::timeout(
             Duration::from_secs(60),
             client
@@ -140,6 +122,23 @@ pub async fn stage(
         })
     })
     .await?;
+    stage_from_output(output, source, job, manager).await
+}
+
+/// Stages an already-opened full-object `GetObjectOutput` into the configured
+/// staging directory (used both by [`stage`] and when a streaming copy probes a
+/// source that ignores `Range` and returns `200 OK`).
+pub async fn stage_from_output(
+    mut output: aws_sdk_s3::operation::get_object::GetObjectOutput,
+    source: &RemoteSource,
+    job: &super::TransferJob,
+    manager: &super::TransferManager,
+) -> Result<(super::staging::StagingFile, super::sync::Attributes)> {
+    if job.progress.lock().unwrap().cancelled {
+        return Err(AppError::ConfigError("Transfer cancelled".into()));
+    }
+    manager.ensure_multipart_job_active(&job.id).await?;
+    let temporary = manager.create_staging_file(Some(source.size))?;
     if !output
         .e_tag()
         .is_some_and(|etag| crate::s3::same_etag(etag, &source.etag))
@@ -169,9 +168,13 @@ pub async fn stage(
     let mut copied = 0u64;
     loop {
         manager.ensure_multipart_job_active(&job.id).await?;
-        let Some(chunk) =
-            super::resume::next_chunk(&mut output.body, &job.progress, Duration::from_secs(60))
-                .await?
+        let Some(chunk) = super::resume::next_chunk_cancellable(
+            &mut output.body,
+            &job.progress,
+            &job.cancel_notify,
+            Duration::from_secs(60),
+        )
+        .await?
         else {
             break;
         };

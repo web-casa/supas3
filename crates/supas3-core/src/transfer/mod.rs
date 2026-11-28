@@ -5,6 +5,7 @@ pub mod public_url;
 pub mod remote;
 pub mod resume;
 mod speed;
+pub mod staging;
 pub mod sync;
 pub mod sync_state;
 pub mod url_import;
@@ -88,6 +89,12 @@ pub struct TransferJob {
     pub bytes_per_second: f64,
     #[serde(skip)]
     pub progress: std::sync::Arc<std::sync::Mutex<speed::Progress>>,
+    #[serde(skip)]
+    pub cancel_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// True while the final atomic rename/commit of a completed download is in
+    /// progress, serializing cancellation, pause, and removal against commit.
+    #[serde(skip)]
+    pub(crate) committing: bool,
     pub created_at: i64,          // Timestamp (ms)
     pub finished_at: Option<i64>, // Timestamp (ms)
     // Grouping fields
@@ -162,6 +169,8 @@ impl TransferJob {
             processed_bytes: 0,
             bytes_per_second: 0.0,
             progress: Default::default(),
+            cancel_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            committing: false,
             created_at: Utc::now().timestamp_millis(),
             finished_at: None,
             parent_group_id: None,

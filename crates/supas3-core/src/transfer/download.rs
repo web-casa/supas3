@@ -98,6 +98,16 @@ impl DownloadDestination {
         }
     }
 
+    /// Removes a stale chunked `.part` temporary file if it is still a regular
+    /// file matching the original `(volume, index)` (used when a periodic
+    /// checkpoint or corrupted `.part` is rejected on reopen so large sparse
+    /// files are never leaked, without ever removing an unrelated replacement).
+    pub fn discard_stale_inode(&self, temporary_name: &str, identity: crate::fsutil::FileIdentity) {
+        if let Ok(parent) = self.parent() {
+            let _ = remove_kept_matching_inode(&parent, temporary_name, identity);
+        }
+    }
+
     pub fn begin(&self) -> io::Result<PendingDownload> {
         let (parent, final_name) = self.parent_and_name()?;
         let temporary_name = format!(".supas3-{}.part", uuid::Uuid::new_v4());
@@ -114,6 +124,78 @@ impl DownloadDestination {
             replace_only_if: self.replace_only_if.clone(),
             kept: false,
         })
+    }
+
+    /// Creates a new preallocated temporary file of exact size `total` for a
+    /// multi-range concurrent download. Ownership of the sole `std::fs::File`
+    /// handle is returned separately so a dedicated writer actor can hold and
+    /// close it deterministically before [`DownloadCommitter::commit`] or drop.
+    pub fn begin_chunked(&self, total: u64) -> io::Result<(std::fs::File, DownloadCommitter)> {
+        let (parent, final_name) = self.parent_and_name()?;
+        let temporary_name = format!(".supas3-{}.part", uuid::Uuid::new_v4());
+        let std_file = parent
+            .open_with(
+                &temporary_name,
+                OpenOptions::new().write(true).create_new(true),
+            )?
+            .into_std();
+        let committer = DownloadCommitter {
+            parent,
+            temporary_name,
+            final_name,
+            overwrite: self.overwrite,
+            replace_only_if: self.replace_only_if.clone(),
+            kept: false,
+        };
+        if let Err(error) = std_file.set_len(total).and_then(|()| std_file.sync_data()) {
+            // Close the file handle before `committer` drops and unlinks the file.
+            drop(std_file);
+            drop(committer);
+            return Err(error);
+        }
+        Ok((std_file, committer))
+    }
+
+    /// Reopens a kept preallocated temporary file for a chunked multi-range
+    /// download without truncating it. Verifies regular-file type (`O_NOFOLLOW`
+    /// + `fstat` on Unix) and `size == total`.
+    ///
+    /// When `clean_shutdown` is true, requires an exact [`FileIdentity`] match
+    /// (including `mtime`/`ctime`). When `clean_shutdown` is false (crash
+    /// recovery from a periodic barrier checkpoint), requires stable file
+    /// identity `(volume, index, size)` with non-decreasing timestamps and
+    /// opens read-write so the caller can verify every completed chunk's
+    /// SHA-256 digest before reusing it.
+    pub fn reopen_chunked(
+        &self,
+        temporary_name: &str,
+        total: u64,
+        expected_identity: crate::fsutil::FileIdentity,
+        clean_shutdown: bool,
+    ) -> io::Result<(std::fs::File, DownloadCommitter)> {
+        if expected_identity.size != total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The kept chunked download size does not match the object",
+            ));
+        }
+        let (parent, final_name) = self.parent_and_name()?;
+        let std_file = if clean_shutdown {
+            open_kept_std_file(&parent, temporary_name, expected_identity, false)?
+        } else {
+            open_kept_chunked_crash_file(&parent, temporary_name, total, expected_identity)?
+        };
+        Ok((
+            std_file,
+            DownloadCommitter {
+                parent,
+                temporary_name: temporary_name.to_string(),
+                final_name,
+                overwrite: self.overwrite,
+                replace_only_if: self.replace_only_if.clone(),
+                kept: false,
+            },
+        ))
     }
 
     /// supaS3: opens the temporary file an earlier attempt kept, cut back to
@@ -146,65 +228,8 @@ impl DownloadDestination {
         temporary_name: &str,
         expected_identity: crate::fsutil::FileIdentity,
     ) -> io::Result<PendingDownload> {
-        if !(temporary_name.starts_with(".supas3-") && temporary_name.ends_with(".part"))
-            || temporary_name.contains(['/', '\\'])
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Not a download's temporary file",
-            ));
-        }
         let (parent, final_name) = self.parent_and_name()?;
-        #[cfg(unix)]
-        let std_file = {
-            use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
-            let fd = openat(
-                &parent,
-                temporary_name,
-                OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|errno| {
-                if errno == rustix::io::Errno::LOOP {
-                    io::Error::other("The kept part of the download is not a regular file")
-                } else {
-                    io::Error::from(errno)
-                }
-            })?;
-            let std_file = std::fs::File::from(fd);
-            let stat = fstat(&std_file)?;
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-                return Err(io::Error::other(
-                    "The kept part of the download is not a file",
-                ));
-            }
-            if crate::fsutil::FileIdentity::of_file(&std_file)? != expected_identity {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "The kept part of the download changed since",
-                ));
-            }
-            std_file
-        };
-        #[cfg(not(unix))]
-        let std_file = {
-            let metadata = parent.symlink_metadata(temporary_name)?;
-            if !metadata.is_file() {
-                return Err(io::Error::other(
-                    "The kept part of the download is not a file",
-                ));
-            }
-            let file = parent
-                .open_with(temporary_name, OpenOptions::new().write(true))?
-                .into_std();
-            if crate::fsutil::FileIdentity::of_file(&file)? != expected_identity {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "The kept part of the download changed since",
-                ));
-            }
-            file
-        };
+        let std_file = open_kept_std_file(&parent, temporary_name, expected_identity, false)?;
         Ok(PendingDownload {
             file: Some(tokio::fs::File::from_std(std_file)),
             final_name,
@@ -217,13 +242,7 @@ impl DownloadDestination {
     }
 }
 
-/// supaS3: removes `temporary_name` from `folder` if it is a download's
-/// temporary file, a plain file, and still has `identity`.
-pub fn remove_kept(
-    folder: &Dir,
-    temporary_name: &str,
-    identity: crate::fsutil::FileIdentity,
-) -> io::Result<()> {
+fn validate_temp_name(temporary_name: &str) -> io::Result<()> {
     if !(temporary_name.starts_with(".supas3-") && temporary_name.ends_with(".part"))
         || temporary_name.contains(['/', '\\'])
     {
@@ -232,11 +251,234 @@ pub fn remove_kept(
             "Not a download's temporary file",
         ));
     }
+    Ok(())
+}
+
+fn open_regular_kept_file(
+    parent: &Dir,
+    temporary_name: &str,
+    read_write: bool,
+) -> io::Result<std::fs::File> {
+    validate_temp_name(temporary_name)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{fstat, openat, FileType, Mode, OFlags};
+        let access = if read_write {
+            OFlags::RDWR
+        } else {
+            OFlags::WRONLY
+        };
+        let fd = openat(
+            parent,
+            temporary_name,
+            access | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| {
+            if errno == rustix::io::Errno::LOOP {
+                io::Error::other("The kept part of the download is not a regular file")
+            } else {
+                io::Error::from(errno)
+            }
+        })?;
+        let std_file = std::fs::File::from(fd);
+        let stat = fstat(&std_file)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(io::Error::other(
+                "The kept part of the download is not a file",
+            ));
+        }
+        Ok(std_file)
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = parent.symlink_metadata(temporary_name)?;
+        if !metadata.is_file() {
+            return Err(io::Error::other(
+                "The kept part of the download is not a file",
+            ));
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        if read_write {
+            opts.read(true);
+        }
+        Ok(parent.open_with(temporary_name, &opts)?.into_std())
+    }
+}
+
+fn open_kept_std_file(
+    parent: &Dir,
+    temporary_name: &str,
+    expected_identity: crate::fsutil::FileIdentity,
+    read_write: bool,
+) -> io::Result<std::fs::File> {
+    let std_file = open_regular_kept_file(parent, temporary_name, read_write)?;
+    if crate::fsutil::FileIdentity::of_file(&std_file)? != expected_identity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The kept part of the download changed since",
+        ));
+    }
+    Ok(std_file)
+}
+
+fn open_kept_chunked_crash_file(
+    parent: &Dir,
+    temporary_name: &str,
+    total: u64,
+    expected_identity: crate::fsutil::FileIdentity,
+) -> io::Result<std::fs::File> {
+    let std_file = open_regular_kept_file(parent, temporary_name, true)?;
+    let actual = crate::fsutil::FileIdentity::of_file(&std_file)?;
+    let same_file = actual.size == total
+        && actual.volume == expected_identity.volume
+        && actual.index == expected_identity.index
+        && actual.modified_nanos >= expected_identity.modified_nanos
+        && actual.changed_nanos >= expected_identity.changed_nanos;
+    if !same_file {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The kept chunked download file identity is no longer valid",
+        ));
+    }
+    Ok(std_file)
+}
+
+/// Verifies that every chunk listed in `completed` on `file` matches its
+/// recorded SHA-256 digest in `chunk_hashes`. Returns `InvalidData` if any
+/// byte differs or any hash is missing.
+pub fn verify_completed_chunk_hashes(
+    file: &mut std::fs::File,
+    total: u64,
+    chunk_size: u64,
+    completed: &[u32],
+    chunk_hashes: &std::collections::BTreeMap<u32, String>,
+) -> io::Result<()> {
+    use sha2::Digest as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut buffer = vec![0u8; 256 * 1024];
+    for &index in completed {
+        let Some(expected_hex) = chunk_hashes.get(&index) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Missing checksum for completed chunk {index}"),
+            ));
+        };
+        let Some((offset, length)) =
+            crate::transfer::resume::chunk_bounds(index, total, chunk_size)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid chunk index {index} in checkpoint"),
+            ));
+        };
+        file.seek(SeekFrom::Start(offset))?;
+        let mut hasher = sha2::Sha256::new();
+        let mut remaining = length;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buffer.len());
+            file.read_exact(&mut buffer[..to_read])?;
+            hasher.update(&buffer[..to_read]);
+            remaining -= to_read as u64;
+        }
+        let actual_hex: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Completed chunk {index} failed integrity verification"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Manages final atomic commit or cleanup of a chunked download's `.part` file
+/// after the writer actor has flushed and closed the underlying file handle.
+pub struct DownloadCommitter {
+    parent: Dir,
+    temporary_name: String,
+    final_name: OsString,
+    overwrite: bool,
+    replace_only_if: Option<(PathBuf, crate::fsutil::FileIdentity)>,
+    kept: bool,
+}
+
+impl DownloadCommitter {
+    pub fn temporary_name(&self) -> &str {
+        &self.temporary_name
+    }
+
+    pub fn mark_kept(&mut self) {
+        self.kept = true;
+    }
+
+    pub fn commit(self) -> io::Result<()> {
+        commit_temp_file(
+            &self.parent,
+            &self.temporary_name,
+            &self.final_name,
+            self.overwrite,
+            &self.replace_only_if,
+        )
+    }
+}
+
+impl Drop for DownloadCommitter {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        if let Err(error) = self.parent.remove_file(&self.temporary_name) {
+            if error.kind() != io::ErrorKind::NotFound {
+                log::warn!("Could not remove download temporary file: {error}");
+            }
+        }
+    }
+}
+
+/// supaS3: removes `temporary_name` from `folder` if it is a download's
+/// temporary file, a plain file, and still has `identity`.
+pub fn remove_kept(
+    folder: &Dir,
+    temporary_name: &str,
+    identity: crate::fsutil::FileIdentity,
+) -> io::Result<()> {
+    validate_temp_name(temporary_name)?;
     if !folder.symlink_metadata(temporary_name)?.is_file()
         || crate::fsutil::FileIdentity::in_dir(folder, temporary_name.as_ref())? != identity
     {
         return Err(io::Error::other(
             "The kept part of the download changed since",
+        ));
+    }
+    folder.remove_file(temporary_name)
+}
+
+/// Removes `temporary_name` from `folder` if it is a `.supas3-*.part` regular
+/// file with the same underlying `(volume, index)` as `identity` (allowing
+/// `mtime`/`ctime`/`size` to have changed due to interrupted in-flight writes,
+/// while refusing symlinks or unrelated replacement files).
+pub fn remove_kept_matching_inode(
+    folder: &Dir,
+    temporary_name: &str,
+    identity: crate::fsutil::FileIdentity,
+) -> io::Result<()> {
+    validate_temp_name(temporary_name)?;
+    if !folder.symlink_metadata(temporary_name)?.is_file() {
+        return Err(io::Error::other(
+            "The kept part of the download is not a regular file",
+        ));
+    }
+    let actual = crate::fsutil::FileIdentity::in_dir(folder, temporary_name.as_ref())?;
+    if actual.volume != identity.volume || actual.index != identity.index {
+        return Err(io::Error::other(
+            "The kept part of the download was replaced by a different file",
         ));
     }
     folder.remove_file(temporary_name)
@@ -303,76 +545,80 @@ impl PendingDownload {
         if self.file.is_some() {
             return Err(io::Error::other("Download has not finished writing"));
         }
-        if self.overwrite {
-            if let Some((path, identity)) = &self.replace_only_if {
-                // Read through the folder the download writes into, so the
-                // file checked is the file replaced.
-                if crate::fsutil::FileIdentity::in_dir(&self.parent, &self.final_name)? != *identity
-                {
-                    return Err(io::Error::other(format!(
-                        "{} changed after it was chosen to be replaced; it was kept as it is.",
-                        path.display()
-                    )));
-                }
+        commit_temp_file(
+            &self.parent,
+            &self.temporary_name,
+            &self.final_name,
+            self.overwrite,
+            &self.replace_only_if,
+        )
+    }
+}
+
+fn commit_temp_file(
+    parent: &Dir,
+    temporary_name: &str,
+    final_name: &std::ffi::OsStr,
+    overwrite: bool,
+    replace_only_if: &Option<(PathBuf, crate::fsutil::FileIdentity)>,
+) -> io::Result<()> {
+    if overwrite {
+        if let Some((path, identity)) = replace_only_if {
+            // Read through the folder the download writes into, so the
+            // file checked is the file replaced.
+            if crate::fsutil::FileIdentity::in_dir(parent, final_name)? != *identity {
+                return Err(io::Error::other(format!(
+                    "{} changed after it was chosen to be replaced; it was kept as it is.",
+                    path.display()
+                )));
             }
-            self.parent
-                .rename(&self.temporary_name, &self.parent, &self.final_name)?;
-        } else {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            match rustix::fs::renameat_with(
-                &self.parent,
-                &self.temporary_name,
-                &self.parent,
-                &self.final_name,
-                rustix::fs::RenameFlags::NOREPLACE,
-            ) {
-                Ok(()) => {}
-                Err(
-                    rustix::io::Errno::INVAL
-                    | rustix::io::Errno::NOSYS
-                    | rustix::io::Errno::OPNOTSUPP,
-                ) => {
-                    // Strict atomic fallback for FUSE/SMB/older NFS mounts that
-                    // lack RENAME_NOREPLACE: hard_link atomically fails with
-                    // AlreadyExists if the destination exists, and Drop removes
-                    // `temporary_name` (logging if unlink fails, without
-                    // failing the already-committed destination).
-                    match self.parent.hard_link(
-                        &self.temporary_name,
-                        &self.parent,
-                        &self.final_name,
-                    ) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Unsupported,
-                                format!(
-                                    "This filesystem does not support atomic no-overwrite downloads ({error})"
-                                ),
-                            ));
-                        }
+        }
+        parent.rename(temporary_name, parent, final_name)?;
+    } else {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match rustix::fs::renameat_with(
+            parent,
+            temporary_name,
+            parent,
+            final_name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => {}
+            Err(
+                rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP,
+            ) => {
+                // Strict atomic fallback for FUSE/SMB/older NFS mounts that
+                // lack RENAME_NOREPLACE: hard_link atomically fails with
+                // AlreadyExists if the destination exists, and Drop removes
+                // `temporary_name` (logging if unlink fails, without
+                // failing the already-committed destination).
+                match parent.hard_link(temporary_name, parent, final_name) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "This filesystem does not support atomic no-overwrite downloads ({error})"
+                            ),
+                        ));
                     }
                 }
-                Err(errno) => return Err(io::Error::from(errno)),
             }
-            #[cfg(windows)]
-            {
-                let handle = self.parent.try_clone()?.into_std_file();
-                let path = winx::file::get_file_path(&handle)?;
-                crate::fsutil::rename_no_clobber(
-                    &path.join(&self.temporary_name),
-                    &path.join(&self.final_name),
-                )?;
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-            self.parent
-                .hard_link(&self.temporary_name, &self.parent, &self.final_name)?;
+            Err(errno) => return Err(io::Error::from(errno)),
         }
-        Ok(())
+        #[cfg(windows)]
+        {
+            let handle = parent.try_clone()?.into_std_file();
+            let path = winx::file::get_file_path(&handle)?;
+            crate::fsutil::rename_no_clobber(&path.join(temporary_name), &path.join(final_name))?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        parent.hard_link(temporary_name, parent, final_name)?;
     }
+    Ok(())
 }
 
 impl Drop for PendingDownload {
@@ -528,5 +774,111 @@ mod tests {
             .expect("resuming through a symlink must fail");
         assert!(err.to_string().contains("not a regular file"));
         assert_eq!(std::fs::read(&target).unwrap(), b"important");
+    }
+
+    #[test]
+    fn chunked_download_preallocates_reopens_without_truncating_and_rejects_tampering() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let fixture = Fixture::new();
+        let dest = fixture.destination(false);
+        let (mut file, mut committer) = dest.begin_chunked(16).unwrap();
+        let temp_name = committer.temporary_name().to_string();
+        file.seek(SeekFrom::Start(8)).unwrap();
+        file.write_all(b"ABCDEFGH").unwrap();
+        file.sync_data().unwrap();
+        let identity = crate::fsutil::FileIdentity::of_file(&file).unwrap();
+        assert_eq!(identity.size, 16);
+        committer.mark_kept();
+        drop(file);
+        drop(committer);
+
+        // Reopen must preserve the second half without truncating and commit cleanly.
+        let (mut reopened, committer2) =
+            dest.reopen_chunked(&temp_name, 16, identity, true).unwrap();
+        reopened.seek(SeekFrom::Start(0)).unwrap();
+        reopened.write_all(b"01234567").unwrap();
+        reopened.sync_all().unwrap();
+        drop(reopened);
+        committer2.commit().unwrap();
+        assert_eq!(
+            std::fs::read(fixture.0.join("result.txt")).unwrap(),
+            b"01234567ABCDEFGH"
+        );
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn chunked_crash_checkpoint_recovers_after_subsequent_write_and_detects_tampering() {
+        use sha2::Digest as _;
+        use std::io::{Seek as _, SeekFrom, Write as _};
+
+        let fixture = Fixture::new();
+        let dest = fixture.destination(false);
+        let (mut file, mut committer) = dest.begin_chunked(16).unwrap();
+        let temp_name = committer.temporary_name().to_string();
+
+        // Chunk 0 (bytes 0..8) completed at periodic barrier.
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(b"01234567").unwrap();
+        file.sync_data().unwrap();
+        let barrier_id = crate::fsutil::FileIdentity::of_file(&file).unwrap();
+        let hash0: String = sha2::Sha256::digest(b"01234567")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut hashes = std::collections::BTreeMap::new();
+        hashes.insert(0, hash0);
+
+        // Simulate subsequent partial write into chunk 1 (bytes 8..12) before a crash,
+        // which advances mtime/ctime beyond `barrier_id`.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        file.seek(SeekFrom::Start(8)).unwrap();
+        file.write_all(b"PART").unwrap();
+        file.sync_data().unwrap();
+        committer.mark_kept();
+        drop(file);
+        drop(committer);
+
+        // Clean reopen fails because mtime/ctime changed, while crash reopen + SHA-256 succeeds.
+        let (mut recovered, mut committer2) = dest
+            .reopen_chunked(&temp_name, 16, barrier_id, false)
+            .unwrap();
+        verify_completed_chunk_hashes(&mut recovered, 16, 8, &[0], &hashes).unwrap();
+
+        // Tampering with completed chunk 0 must be caught immediately.
+        recovered.seek(SeekFrom::Start(0)).unwrap();
+        recovered.write_all(b"X1234567").unwrap();
+        recovered.sync_data().unwrap();
+        assert_eq!(
+            verify_completed_chunk_hashes(&mut recovered, 16, 8, &[0], &hashes)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        committer2.mark_kept();
+        drop(recovered);
+        drop(committer2);
+
+        // Safe inode-matched cleanup removes the rejected stale `.part` file.
+        dest.discard_stale_inode(&temp_name, barrier_id);
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopen_chunked_refuses_symlink_and_wrong_size_or_identity() {
+        let fixture = Fixture::new();
+        let outside = Fixture::new();
+        let victim = outside.0.join("victim.bin");
+        std::fs::write(&victim, b"0123456789abcdef").unwrap();
+        let id = crate::fsutil::FileIdentity::of(&victim).unwrap();
+        let part_name = ".supas3-chunked-link.part";
+        std::os::unix::fs::symlink(&victim, fixture.0.join(part_name)).unwrap();
+
+        let dest = fixture.destination(false);
+        assert!(dest.reopen_chunked(part_name, 16, id, true).is_err());
+        assert!(dest.reopen_chunked(part_name, 16, id, false).is_err());
+        assert!(dest.reopen_chunked(part_name, 32, id, true).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"0123456789abcdef");
     }
 }

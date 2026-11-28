@@ -1,11 +1,15 @@
 mod dispatch;
+mod download_chunked;
 mod execute;
 mod journal;
 mod queue;
 mod restore;
 mod resume;
+mod stream_copy;
 mod upload;
 
+#[cfg(test)]
+mod phase2_tests;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +51,18 @@ pub(super) fn upload_timeout_for(size: u64, rate: u64) -> Duration {
 const JOURNAL_DEBOUNCE_WINDOW: Duration = Duration::from_millis(500);
 const JOURNAL_ERROR_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MULTIPART_PART_CONCURRENCY: usize = 4;
+/// Default size threshold above which eligible downloads use concurrent
+/// multi-range fetching (32 MiB, matching multipart upload threshold).
+pub const MULTI_RANGE_DOWNLOAD_THRESHOLD: u64 = 32 * 1024 * 1024;
+/// Maximum object size forwarded via single-request in-memory `PutObject`
+/// during cross-connection copy (8 MiB).
+pub(super) const STREAMING_SINGLE_PUT_MAX: u64 = 8 * 1024 * 1024;
+/// Maximum planned multipart part size eligible for in-memory streaming copy
+/// (32 MiB, covering objects up to ~312 GiB under the 10,000-part S3 limit).
+pub(super) const STREAMING_MAX_PART_SIZE: u64 = 32 * 1024 * 1024;
+/// Global memory budget (in KiB) shared across all streaming cross-connection
+/// copies (64 MiB). Acquired atomically per part to prevent deadlocks.
+pub(super) const STREAMING_MEMORY_BUDGET_KIB: usize = 64 * 1024;
 
 // Define a safe shared state for the manager
 pub struct TransferManager {
@@ -61,6 +77,10 @@ pub struct TransferManager {
     slot_notify: Arc<Notify>,
     part_active_count: Arc<AtomicUsize>,
     part_slot_notify: Arc<Notify>,
+    streaming_mem_budget: Arc<tokio::sync::Semaphore>,
+    multi_range_threshold: Arc<AtomicU64>,
+    streaming_single_put_max: Arc<AtomicU64>,
+    staging_dir: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
     journal: Arc<Mutex<Option<std::path::PathBuf>>>,
     journal_dirty_gen: Arc<AtomicU64>,
@@ -162,6 +182,12 @@ impl TransferManager {
             slot_notify: Arc::new(Notify::new()),
             part_active_count: Arc::new(AtomicUsize::new(0)),
             part_slot_notify: Arc::new(Notify::new()),
+            streaming_mem_budget: Arc::new(tokio::sync::Semaphore::new(
+                STREAMING_MEMORY_BUDGET_KIB,
+            )),
+            multi_range_threshold: Arc::new(AtomicU64::new(MULTI_RANGE_DOWNLOAD_THRESHOLD)),
+            streaming_single_put_max: Arc::new(AtomicU64::new(STREAMING_SINGLE_PUT_MAX)),
+            staging_dir: Arc::new(std::sync::RwLock::new(None)),
             app_handle: Arc::new(RwLock::new(None)),
             journal: Arc::new(Mutex::new(None)),
             journal_dirty_gen: Arc::new(AtomicU64::new(0)),
@@ -242,5 +268,78 @@ impl TransferManager {
     pub(super) fn is_multipart_upload_job(job: &TransferJob) -> bool {
         matches!(job.transfer_type, TransferType::Upload)
             && job.total_bytes >= MULTIPART_UPLOAD_THRESHOLD
+    }
+
+    /// Whether cancelling or removing `job` must stop cooperatively so its
+    /// workers, blocking writer actor, file handles, or server-side multipart
+    /// upload can shut down cleanly without leaking handles or orphan parts.
+    pub(super) fn requires_cooperative_stop(&self, job: &TransferJob) -> bool {
+        Self::is_multipart_upload_job(job)
+            || job.remote_source.is_some()
+            || job.url_import.is_some()
+            || (matches!(job.transfer_type, TransferType::Download)
+                && (job.total_bytes >= self.multi_range_threshold()
+                    || job.total_bytes == 0
+                    || matches!(
+                        job.resume,
+                        Some(crate::transfer::resume::ResumeState::ChunkedDownload(_))
+                    )))
+    }
+
+    /// Configures the optional custom staging directory used for large-object
+    /// temporary files (cross-connection fallback, URL import, sync snapshots).
+    /// Passing `None` restores the system default temporary directory.
+    pub fn set_staging_dir(&self, dir: Option<std::path::PathBuf>) -> crate::error::Result<()> {
+        let validated = match dir {
+            Some(path) if !path.as_os_str().is_empty() => {
+                Some(crate::transfer::staging::validate_staging_dir(&path)?)
+            }
+            _ => None,
+        };
+        let mut slot = self
+            .staging_dir
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = validated;
+        Ok(())
+    }
+
+    /// Currently configured custom staging directory, or `None` for the system
+    /// default temporary directory.
+    pub fn staging_dir(&self) -> Option<std::path::PathBuf> {
+        self.staging_dir
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Creates a private staging temporary file in the configured staging
+    /// directory (or system temp dir), optionally checking free space first.
+    pub(crate) fn create_staging_file(
+        &self,
+        needed: Option<u64>,
+    ) -> crate::error::Result<crate::transfer::staging::StagingFile> {
+        let dir = self.staging_dir();
+        crate::transfer::staging::create_staging_file(dir.as_deref(), needed)
+    }
+
+    pub(super) fn multi_range_threshold(&self) -> u64 {
+        self.multi_range_threshold.load(Ordering::Acquire)
+    }
+
+    pub(super) fn streaming_single_put_max(&self) -> u64 {
+        self.streaming_single_put_max.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_multi_range_threshold(&self, bytes: u64) {
+        self.multi_range_threshold.store(bytes, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_streaming_memory_budget_kib(budget_kib: usize) -> Self {
+        let mut manager = Self::new();
+        manager.streaming_mem_budget = Arc::new(tokio::sync::Semaphore::new(budget_kib));
+        manager
     }
 }

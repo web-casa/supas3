@@ -167,6 +167,7 @@ impl JobFormSeed {
         let bandwidth_text = TransferSettings {
             concurrency: 1,
             bandwidth_kib,
+            staging_dir: None,
         }
         .bandwidth_text();
         Self {

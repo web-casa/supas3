@@ -147,7 +147,7 @@ impl Workspace {
             return None;
         }
         self.settings_dirty = false;
-        Some((self.settings, Settings::next_save_seq()))
+        Some((self.settings.clone(), Settings::next_save_seq()))
     }
 
     /// Saves `interface.json` on a background thread using monotonic sequence
@@ -155,7 +155,7 @@ impl Workspace {
     fn save_settings_in_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_bounds_save_task = None;
         self.settings_dirty = false;
-        let settings = self.settings;
+        let settings = self.settings.clone();
         let seq = Settings::next_save_seq();
         self.settings_save_task = Some(cx.spawn_in(window, async move |workspace, cx| {
             let result = cx
@@ -205,10 +205,11 @@ impl Workspace {
 
     /// Asks for the transfer limits, applies them and saves them.
     pub(super) fn show_transfer_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.settings.transfers;
+        let current = self.settings.transfers.clone();
         let dialog = cx.new(|cx| TransfersDialog::new(current, window, cx));
         cx.subscribe_in(&dialog, window, |_, dialog, event, window, cx| {
-            let TransfersDialogEvent::Submitted(limits) = *event;
+            let TransfersDialogEvent::Submitted(limits) = event;
+            let limits = limits.clone();
             let Some(requests) = AppBackend::requests(cx) else {
                 let message = t!("error.backend_stopped").into_owned();
                 dialog.update(cx, |dialog, cx| dialog.failed(message, cx));
@@ -216,7 +217,7 @@ impl Workspace {
             };
             let dialog = dialog.clone();
             cx.spawn_in(window, async move |workspace, cx| {
-                let result = requests.set_transfer_limits(limits).await;
+                let result = requests.set_transfer_limits(limits.clone()).await;
                 let _ = workspace.update_in(cx, |workspace, window, cx| match result {
                     Ok(()) => {
                         window.close_dialog(cx);

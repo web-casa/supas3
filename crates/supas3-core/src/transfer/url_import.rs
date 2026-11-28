@@ -165,7 +165,7 @@ pub async fn stage(
     source: &UrlSource,
     job: &super::TransferJob,
     manager: &super::TransferManager,
-) -> Result<tempfile::NamedTempFile> {
+) -> Result<super::staging::StagingFile> {
     stage_with_request(
         source,
         job,
@@ -204,7 +204,7 @@ async fn stage_with_request<F, Fut>(
     job: &super::TransferJob,
     manager: &super::TransferManager,
     request: F,
-) -> Result<tempfile::NamedTempFile>
+) -> Result<super::staging::StagingFile>
 where
     F: Fn(HeaderMap, HeaderMap) -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response>>,
@@ -215,7 +215,7 @@ where
                 .into(),
         ));
     }
-    let temporary = tempfile::NamedTempFile::new()?;
+    let temporary = manager.create_staging_file(None)?;
     let mut file = tokio::fs::File::from_std(temporary.reopen()?);
     let mut copied = 0u64;
     let mut expected = None;

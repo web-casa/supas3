@@ -38,7 +38,7 @@ impl TransferManager {
                 job.destination_etag(),
             )
             .await?;
-            let temporary = crate::transfer::url_import::stage(source, job, self).await?;
+            let temporary = Arc::new(crate::transfer::url_import::stage(source, job, self).await?);
             self.ensure_multipart_job_active(&job.id).await?;
             let mut prepared = job.clone();
             prepared.local_path = temporary.path().to_string_lossy().into_owned();
@@ -48,11 +48,12 @@ impl TransferManager {
             } else {
                 None
             };
-            self.upload_prepared(
+            self.upload_prepared_with_staging(
                 &client,
                 &prepared,
                 &crate::s3::infer_content_type(&job.key),
                 attributes.as_ref(),
+                Some(temporary),
             )
             .await?;
             s3_manager
@@ -115,12 +116,11 @@ impl TransferManager {
                     ServerRestoreOutcome::Completed => return Ok(()),
                     ServerRestoreOutcome::Unsupported(reason) => {
                         log::warn!(
-                            "Server-side version restore unsupported for s3://{}/{} ({reason}); falling back to staged copy",
+                            "Server-side version restore unsupported for s3://{}/{} ({reason}); falling back to client-side copy",
                             job.bucket,
                             job.key
                         );
-                        self.update_job_total_size(&job.id, source.size.saturating_mul(2))
-                            .await;
+                        self.update_job_total_size(&job.id, source.size).await;
                     }
                 }
             }
@@ -136,39 +136,42 @@ impl TransferManager {
             )
             .await?;
         }
-        let (temporary, mut attributes) =
-            crate::transfer::remote::stage(source_client, source, job, self).await?;
-        self.ensure_multipart_job_active(&job.id).await?;
-        if let Some(guard) = &job.restore_guard {
-            if let Some(etag) = &guard.current_etag {
-                let mut current = crate::transfer::sync::attributes(
-                    destination_client,
-                    &job.bucket,
-                    &job.key,
-                    etag,
-                )
-                .await?;
-                if current.head.version_id() != Some(guard.current_version.as_str()) {
-                    return Err(crate::error::AppError::S3Error(
-                        "Current version changed. Refresh history and confirm again.".into(),
-                    ));
-                }
-                current.head.content_type = attributes.head.content_type;
-                current.head.cache_control = attributes.head.cache_control;
-                current.head.content_disposition = attributes.head.content_disposition;
-                current.head.content_encoding = attributes.head.content_encoding;
-                current.head.content_language = attributes.head.content_language;
-                current.head.metadata = attributes.head.metadata;
-                attributes = current;
+
+        // Prefer bounded in-memory streaming; fall back to staging directory
+        // only when needed (oversized part plan, source ignoring Range, or
+        // unguarded multi-range source without version_id).
+        let prefetched_full_body = match self
+            .try_stream_remote_copy(source_client, destination_client, source, job)
+            .await?
+        {
+            super::stream_copy::StreamCopyOutcome::Completed => return Ok(()),
+            super::stream_copy::StreamCopyOutcome::FallbackToStaging(output) => output,
+        };
+
+        self.set_job_phase(&job.id, "Staging source", source.size, 0)
+            .await;
+        let (temporary, attributes) = match prefetched_full_body {
+            Some(output) => {
+                crate::transfer::remote::stage_from_output(*output, source, job, self).await?
             }
-        }
+            None => crate::transfer::remote::stage(source_client, source, job, self).await?,
+        };
+        self.ensure_multipart_job_active(&job.id).await?;
+        let attributes =
+            super::stream_copy::merge_restore_attributes(destination_client, job, attributes)
+                .await?;
+        self.set_job_phase(&job.id, "Uploading to S3", source.size, 0)
+            .await;
         let mut prepared = job.clone();
+        prepared.phase = Some("Uploading to S3".into());
+        prepared.total_bytes = source.size;
         prepared.local_path = temporary.path().to_string_lossy().into_owned();
-        self.upload_prepared(
+        self.upload_prepared_with_staging(
             destination_client,
             &prepared,
             "application/octet-stream",
             Some(&attributes),
+            Some(Arc::new(temporary)),
         )
         .await?;
         Ok(())
@@ -291,8 +294,20 @@ impl TransferManager {
                 }
             }
             TransferType::Download => {
-                // supaS3: a kept part of this download is gone on with while
-                // the object is unchanged.
+                // supaS3: resume a kept chunked multi-range download if present.
+                let has_chunked_resume = matches!(
+                    self.get_job(&job.id).await.and_then(|j| j.resume),
+                    Some(crate::transfer::resume::ResumeState::ChunkedDownload(_))
+                );
+                if has_chunked_resume {
+                    match self.resume_chunked_download(&client, job).await? {
+                        super::download_chunked::ChunkedResumeAction::Completed => return Ok(()),
+                        super::download_chunked::ChunkedResumeAction::RestartFresh => {}
+                    }
+                }
+
+                // supaS3: a kept part of a single-stream download is gone on with
+                // while the object is unchanged (also preserves old journal compat).
                 let resumed = self.resumed_download(&client, job).await?;
                 let (mut output, mut download, mut downloaded, resumed_total) = match resumed {
                     Some(resumed) => (
@@ -302,72 +317,108 @@ impl TransferManager {
                         Some(resumed.total),
                     ),
                     None => {
-                        let result = tokio::time::timeout(
-                            METADATA_REQUEST_TIMEOUT,
-                            client
-                                .get_object()
-                                .bucket(&job.bucket)
-                                .key(&job.key)
-                                .set_version_id(job.version_id.clone())
-                                .send(),
-                        )
-                        .await;
-
-                        let output = match result {
-                            Ok(Ok(output)) => output,
-                            Err(_) => {
-                                return Err(crate::error::AppError::S3Error(format!(
-                            "Download timed out after {}s for s3://{}/{} with no response from S3 \
-                             (check the endpoint, region, network/proxy, and TLS configuration)",
-                            METADATA_REQUEST_TIMEOUT.as_secs(),
-                            job.bucket,
-                            job.key
-                        )));
-                            }
-                            Ok(Err(err)) => {
-                                log::warn!(
-                                    "download transfer failed, attempting region discovery: {}",
-                                    DisplayErrorContext(&err)
-                                );
-
-                                if let Some(new_region) = detect_region.await? {
-                                    let retry_client = {
-                                        let s3 = s3_manager.read().await;
-                                        s3.get_client_for_region(profile, &new_region)
-                                            .await?
-                                            .clone()
-                                    };
-
-                                    tokio::time::timeout(
-                                METADATA_REQUEST_TIMEOUT,
-                                retry_client
-                                    .get_object()
-                                    .bucket(&job.bucket)
-                                    .key(&job.key)
-                                    .set_version_id(job.version_id.clone())
-                                    .send(),
+                        let fresh_action = self
+                            .try_fresh_chunked_download(
+                                &client,
+                                job,
+                                &s3_manager,
+                                profile,
+                                resolved_region.as_deref(),
                             )
-                            .await
-                            .map_err(|_| {
-                                crate::error::AppError::S3Error(format!(
-                                    "Retry download timed out after {}s for s3://{}/{} with no response \
-                                     from S3 (check the endpoint, region, network/proxy, and TLS configuration)",
-                                    METADATA_REQUEST_TIMEOUT.as_secs(),
-                                    job.bucket,
-                                    job.key
-                                ))
-                            })?
-                            .map_err(|e| {
-                                crate::error::AppError::S3Error(format!(
-                                    "Retry download failed: {}",
-                                    DisplayErrorContext(&e)
-                                ))
-                                })?
-                                } else {
-                                    return Err(crate::error::AppError::S3Error(format!(
-                                        "{}",
-                                        DisplayErrorContext(&err)
-                                    )));
+                            .await?;
+                        let output = match fresh_action {
+                            super::download_chunked::FreshDownloadAction::Completed => {
+                                return Ok(());
+                            }
+                            super::download_chunked::FreshDownloadAction::ReuseSingleStreamResponse(
+                                output,
+                            ) => *output,
+                            super::download_chunked::FreshDownloadAction::SingleStream(
+                                active_client,
+                            ) => {
+                                let notified = job.cancel_notify.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if job.progress.lock().unwrap().cancelled {
+                                    return Err(crate::error::AppError::ConfigError(
+                                        "The download was stopped".into(),
+                                    ));
+                                }
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = notified => {
+                                        return Err(crate::error::AppError::ConfigError(
+                                            "The download was stopped".into(),
+                                        ));
+                                    }
+                                    res = tokio::time::timeout(
+                                        METADATA_REQUEST_TIMEOUT,
+                                        active_client
+                                            .get_object()
+                                            .bucket(&job.bucket)
+                                            .key(&job.key)
+                                            .set_version_id(job.version_id.clone())
+                                            .send(),
+                                    ) => res,
+                                };
+
+                                match result {
+                                    Ok(Ok(output)) => output,
+                                    Err(_) => {
+                                        return Err(crate::error::AppError::S3Error(format!(
+                                            "Download timed out after {}s for s3://{}/{} with no response from S3 \
+                                             (check the endpoint, region, network/proxy, and TLS configuration)",
+                                            METADATA_REQUEST_TIMEOUT.as_secs(),
+                                            job.bucket,
+                                            job.key
+                                        )));
+                                    }
+                                    Ok(Err(err)) => {
+                                        log::warn!(
+                                            "download transfer failed, attempting region discovery: {}",
+                                            DisplayErrorContext(&err)
+                                        );
+
+                                        if let Some(new_region) = detect_region.await? {
+                                            let retry_client = {
+                                                let s3 = s3_manager.read().await;
+                                                s3.get_client_for_region(profile, &new_region)
+                                                    .await?
+                                                    .clone()
+                                            };
+
+                                            tokio::time::timeout(
+                                                METADATA_REQUEST_TIMEOUT,
+                                                retry_client
+                                                    .get_object()
+                                                    .bucket(&job.bucket)
+                                                    .key(&job.key)
+                                                    .set_version_id(job.version_id.clone())
+                                                    .send(),
+                                            )
+                                            .await
+                                            .map_err(|_| {
+                                                crate::error::AppError::S3Error(format!(
+                                                    "Retry download timed out after {}s for s3://{}/{} with no response \
+                                                     from S3 (check the endpoint, region, network/proxy, and TLS configuration)",
+                                                    METADATA_REQUEST_TIMEOUT.as_secs(),
+                                                    job.bucket,
+                                                    job.key
+                                                ))
+                                            })?
+                                            .map_err(|e| {
+                                                crate::error::AppError::S3Error(format!(
+                                                    "Retry download failed: {}",
+                                                    DisplayErrorContext(&e)
+                                                ))
+                                            })?
+                                        } else {
+                                            return Err(crate::error::AppError::S3Error(format!(
+                                                "{}",
+                                                DisplayErrorContext(&err)
+                                            )));
+                                        }
+                                    }
                                 }
                             }
                         };
@@ -379,10 +430,10 @@ impl TransferManager {
                             let answered = output.version_id().unwrap_or("null");
                             if answered != expected {
                                 return Err(crate::error::AppError::S3Error(format!(
-                            "The service returned a different version of s3://{}/{} than the one \
-                             asked for; nothing was saved.",
-                            job.bucket, job.key
-                        )));
+                                    "The service returned a different version of s3://{}/{} than the one \
+                                     asked for; nothing was saved.",
+                                    job.bucket, job.key
+                                )));
                             }
                         }
                         let destination = job.download_destination.as_ref().ok_or_else(|| {
@@ -403,9 +454,10 @@ impl TransferManager {
                     .or_else(|| output.content_length().map(|length| length.max(0) as u64));
                 let mut cut_off = false;
                 let read: crate::error::Result<()> = async {
-                    while let Some(bytes) = crate::transfer::resume::next_chunk(
+                    while let Some(bytes) = crate::transfer::resume::next_chunk_cancellable(
                         &mut output.body,
                         &job.progress,
+                        &job.cancel_notify,
                         METADATA_REQUEST_TIMEOUT,
                     )
                     .await
@@ -447,8 +499,8 @@ impl TransferManager {
                 }
                 download.finish_writing().await?;
                 {
-                    let jobs = self.jobs.read().await;
-                    let current = jobs.get(&job.id).ok_or_else(|| {
+                    let mut jobs = self.jobs.write().await;
+                    let current = jobs.get_mut(&job.id).ok_or_else(|| {
                         crate::error::AppError::IoError("Download was removed".to_string())
                     })?;
                     // supaS3: paused after the last byte arrived: it is done.
@@ -460,20 +512,34 @@ impl TransferManager {
                             "Download was cancelled".to_string(),
                         ));
                     }
+                    current.committing = true;
                 }
-                tokio::task::spawn_blocking(move || download.commit())
+                let commit_result = tokio::task::spawn_blocking(move || download.commit())
                     .await
-                    .map_err(|error| crate::error::AppError::IoError(error.to_string()))??;
+                    .map_err(|error| crate::error::AppError::IoError(error.to_string()))
+                    .and_then(|res| res.map_err(crate::error::AppError::from));
                 let completed = {
                     let mut jobs = self.jobs.write().await;
-                    let current = jobs.get_mut(&job.id).ok_or_else(|| {
-                        crate::error::AppError::IoError("Download was removed".to_string())
-                    })?;
-                    current.status = TransferStatus::Completed;
-                    current.bytes_per_second = 0.0;
-                    current.finished_at = Some(chrono::Utc::now().timestamp_millis());
-                    self.mark_journal_dirty();
-                    current.clone()
+                    match commit_result {
+                        Ok(()) => {
+                            let current = jobs.get_mut(&job.id).ok_or_else(|| {
+                                crate::error::AppError::IoError("Download was removed".to_string())
+                            })?;
+                            current.committing = false;
+                            current.status = TransferStatus::Completed;
+                            current.resume = None;
+                            current.bytes_per_second = 0.0;
+                            current.finished_at = Some(chrono::Utc::now().timestamp_millis());
+                            self.mark_journal_dirty();
+                            current.clone()
+                        }
+                        Err(err) => {
+                            if let Some(current) = jobs.get_mut(&job.id) {
+                                current.committing = false;
+                            }
+                            return Err(err);
+                        }
+                    }
                 };
                 self.schedule_persist();
                 self.emit_update(&completed).await;

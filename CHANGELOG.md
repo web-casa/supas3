@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.5
+
+- **Concurrent multi-range downloads**: eligible large downloads (`>= 32 MiB`) now fetch up to 4 byte ranges concurrently (8 MiB chunks, scaling to 16 MiB for objects `>= 512 MiB`) through a single dedicated writer actor with bounded backpressure, shared per-transfer speed pacing, cooperative cancellation, and deterministic OS handle release before commit or cleanup.
+- **Chunked download resume & crash recovery**: multi-range downloads record independent `ChunkedDownload` checkpoints at synchronous barrier points and on clean pause/stop, guarding every range with `If-Match` strong ETags (plus optional `version_id` pinning), falling back cleanly to single-stream download on services without conditional ranged GET guarantees (such as unversioned IDrive e2) or servers that ignore `Range`, and verifying per-chunk SHA-256 digests when recovering from an interrupted in-flight checkpoint.
+- **Streaming cross-connection copy**: copying objects between two connections now forwards files `<= 8 MiB` directly in memory via `PutObject` and streams larger objects in concurrent multipart parts under a shared global 64 MiB memory budget (zero local staging disk usage for objects up to ~312 GiB), falling back safely to the staging directory (after explicitly aborting any destination multipart upload) only when part size exceeds 32 MiB, the source ignores `Range`, or conditional ranged reads are unsupported.
+- **Configurable staging directory**: added a custom temporary staging directory setting in Transfer Preferences (with native folder picker, reset-to-default, and live free-space display) shared by fallback cross-connection copies, URL imports, and folder sync snapshots, backed by no-follow directory-handle creation, free-space preflight checks, and verified-handle uploads.
+- **Transfer lifecycle hardening**: serialized final download commits against concurrent cancel/pause/remove, serialized kept-resume cleanup against concurrent resume continuation, preserved `upload_id` on failed multipart aborts, and added a bounded cancellation cleanup window for in-flight `CreateMultipartUpload` requests.
+
 ## 0.5.3
 
 - Dedicated **MinIO** service preset (`Provider::Minio` / `Service::Minio`) with path-style addressing, optional region (defaulting to `us-east-1`), dotted bucket name support, and write-guard behavior calibrated against MinIO `RELEASE.2025-04-22T22-12-26Z`.

@@ -36,11 +36,14 @@ impl TransferManager {
         // Sync uploads use a verified, immutable disk snapshot. Ordinary uploads retain
         // their existing path and no-overwrite behavior.
         let snapshot = if let Some(source) = job.sync_source.clone() {
-            Some(
-                tokio::task::spawn_blocking(move || crate::transfer::sync::snapshot(&source))
-                    .await
-                    .map_err(|e| crate::error::AppError::IoError(e.to_string()))??,
-            )
+            let staging_dir = self.staging_dir();
+            Some(Arc::new(
+                tokio::task::spawn_blocking(move || {
+                    crate::transfer::sync::snapshot_in(&source, staging_dir.as_deref())
+                })
+                .await
+                .map_err(|e| crate::error::AppError::IoError(e.to_string()))??,
+            ))
         } else {
             None
         };
@@ -58,10 +61,11 @@ impl TransferManager {
         } else {
             None
         };
-        self.upload_prepared(client, job, content_type, attributes.as_ref())
+        self.upload_prepared_with_staging(client, job, content_type, attributes.as_ref(), snapshot)
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn upload_prepared(
         &self,
         client: &Client,
@@ -69,8 +73,27 @@ impl TransferManager {
         content_type: &str,
         attributes: Option<&crate::transfer::sync::Attributes>,
     ) -> crate::error::Result<()> {
+        self.upload_prepared_with_staging(client, job, content_type, attributes, None)
+            .await
+    }
+
+    pub(super) async fn upload_prepared_with_staging(
+        &self,
+        client: &Client,
+        job: &TransferJob,
+        content_type: &str,
+        attributes: Option<&crate::transfer::sync::Attributes>,
+        staged: Option<Arc<crate::transfer::staging::StagingFile>>,
+    ) -> crate::error::Result<()> {
         let expected_etag = job.destination_etag();
-        let offset = job.remote_source.as_ref().map_or(0, |s| s.size);
+        let offset = if job.phase.is_some() {
+            0
+        } else {
+            job.remote_source
+                .as_ref()
+                .filter(|s| job.total_bytes == s.size.saturating_mul(2))
+                .map_or(0, |s| s.size)
+        };
         crate::s3::guard::before_write(
             client,
             &job.bucket,
@@ -79,22 +102,31 @@ impl TransferManager {
             crate::s3::guard::Operation::Put,
         )
         .await?;
-        let metadata = tokio::fs::metadata(&job.local_path)
-            .await
-            .map_err(|error| {
+        let file_size = if let Some(staging_file) = &staged {
+            let meta = staging_file.as_file().metadata().map_err(|error| {
                 crate::error::AppError::IoError(format!(
-                    "Cannot read upload file '{}': {error}",
-                    job.local_path
+                    "Cannot read staged upload file '{}': {error}",
+                    staging_file.path().display()
                 ))
             })?;
-        if !metadata.is_file() {
-            return Err(crate::error::AppError::IoError(format!(
-                "Upload source '{}' is not a regular file",
-                job.local_path
-            )));
-        }
-
-        let file_size = metadata.len();
+            meta.len()
+        } else {
+            let metadata = tokio::fs::metadata(&job.local_path)
+                .await
+                .map_err(|error| {
+                    crate::error::AppError::IoError(format!(
+                        "Cannot read upload file '{}': {error}",
+                        job.local_path
+                    ))
+                })?;
+            if !metadata.is_file() {
+                return Err(crate::error::AppError::IoError(format!(
+                    "Upload source '{}' is not a regular file",
+                    job.local_path
+                )));
+            }
+            metadata.len()
+        };
         if job.remote_source.is_none() && job.total_bytes != file_size {
             self.update_job_total_size(&job.id, file_size).await;
         }
@@ -104,16 +136,32 @@ impl TransferManager {
                 crate::s3::versions::validate_restore(client, &job.bucket, &job.key, guard).await?;
                 self.ensure_multipart_job_active(&job.id).await?;
             }
-            let body = file_body(&job.local_path, job.bandwidth_limit.unwrap_or(0))
-                .await
-                .map_err(|error| crate::error::AppError::IoError(error.to_string()))?;
-            let body = crate::transfer::speed::track_limited(
-                body,
-                job.progress.clone(),
-                offset,
-                job.bandwidth_limit.unwrap_or(0),
-            );
-            let timeout = upload_timeout_for(file_size, job.bandwidth_limit.unwrap_or(0));
+            let rate = job.bandwidth_limit.unwrap_or(0);
+            let open_whole_body = || async {
+                if let Some(staging_file) = &staged {
+                    let reopened = staging_file.reopen_read_only().map_err(|error| {
+                        crate::error::AppError::IoError(format!(
+                            "Cannot open verified staging file '{}': {error}",
+                            staging_file.path().display()
+                        ))
+                    })?;
+                    ByteStream::read_from()
+                        .file(tokio::fs::File::from_std(reopened))
+                        .length(Length::Exact(file_size))
+                        .buffer_size(if rate == 0 { 1024 * 1024 } else { 16 * 1024 })
+                        .build()
+                        .await
+                        .map_err(|error| crate::error::AppError::IoError(error.to_string()))
+                } else {
+                    file_body(&job.local_path, rate)
+                        .await
+                        .map_err(|error| crate::error::AppError::IoError(error.to_string()))
+                }
+            };
+            let body = open_whole_body().await?;
+            let body =
+                crate::transfer::speed::track_limited(body, job.progress.clone(), offset, rate);
+            let timeout = upload_timeout_for(file_size, rate);
             let mut request = client
                 .put_object()
                 .bucket(&job.bucket)
@@ -135,9 +183,7 @@ impl TransferManager {
                 request = request.set_metadata(Some(metadata.clone()));
             }
             let without_acl = if let Some(attributes) = &attributes {
-                let body = file_body(&job.local_path, job.bandwidth_limit.unwrap_or(0))
-                    .await
-                    .map_err(|e| crate::error::AppError::IoError(e.to_string()))?;
+                let body = open_whole_body().await?;
                 let request = client
                     .put_object()
                     .bucket(&job.bucket)
@@ -221,7 +267,7 @@ impl TransferManager {
             .await?;
         }
 
-        self.multipart_upload_file(client, job, content_type, file_size, attributes)
+        self.multipart_upload_file(client, job, content_type, file_size, attributes, staged)
             .await
     }
 
@@ -232,6 +278,7 @@ impl TransferManager {
         content_type: &str,
         file_size: u64,
         attributes: Option<&crate::transfer::sync::Attributes>,
+        staged: Option<Arc<crate::transfer::staging::StagingFile>>,
     ) -> crate::error::Result<()> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PartErrorKind {
@@ -254,8 +301,10 @@ impl TransferManager {
         let plan = plan_multipart_upload(file_size)?;
         // supaS3: go on with the parts an earlier attempt kept, while the
         // file is unchanged and the service still has them.
-        let started_as =
-            crate::fsutil::FileIdentity::of(std::path::Path::new(&job.local_path)).ok();
+        let started_as = match &staged {
+            Some(staging_file) => crate::fsutil::FileIdentity::of_file(staging_file.as_file()).ok(),
+            None => crate::fsutil::FileIdentity::of(std::path::Path::new(&job.local_path)).ok(),
+        };
         let resumed = self.resumed_upload(client, job, started_as).await?;
         let plan = match &resumed {
             Some(kept) => crate::transfer::resume::plan_of(file_size, kept.part_size),
@@ -362,7 +411,14 @@ impl TransferManager {
 
         let upload_result: crate::error::Result<()> = async {
             self.ensure_multipart_job_active(&job.id).await?;
-            let offset = job.remote_source.as_ref().map_or(0, |s| s.size);
+            let offset = if job.phase.is_some() {
+                0
+            } else {
+                job.remote_source
+                    .as_ref()
+                    .filter(|s| job.total_bytes == s.size.saturating_mul(2))
+                    .map_or(0, |s| s.size)
+            };
             let mut uploaded_bytes: u64 = completed_map.values().map(|part| part.length).sum();
             {
                 let mut progress = job.progress.lock().unwrap();
@@ -408,6 +464,7 @@ impl TransferManager {
                     let bucket = job.bucket.clone();
                     let key = job.key.clone();
                     let local_path = job.local_path.clone();
+                    let staged_clone = staged.clone();
                     let upload_id = guard.upload_id().to_string();
                     let progress = job.progress.clone();
                     let limiter = limiter.clone();
@@ -416,24 +473,60 @@ impl TransferManager {
 
                     in_flight.spawn(async move {
                         let _slot = slot;
-                        let body = match ByteStream::read_from()
-                            .path(&local_path)
-                            .offset(part.offset)
-                            .length(Length::Exact(part.length))
-                            .buffer_size(buffer_size)
-                            .build()
-                            .await
-                        {
-                            Ok(body) => body,
-                            Err(error) => {
-                                return PartOutcome::Failed {
-                                    part_number: part.number,
-                                    kind: PartErrorKind::Definitive,
-                                    error: crate::error::AppError::IoError(format!(
-                                        "Could not read part {} from '{}': {error}",
-                                        part.number, local_path
-                                    )),
-                                };
+                        let body = if let Some(staging_file) = staged_clone {
+                            let reopened = match staging_file.reopen_read_only() {
+                                Ok(file) => file,
+                                Err(error) => {
+                                    return PartOutcome::Failed {
+                                        part_number: part.number,
+                                        kind: PartErrorKind::Definitive,
+                                        error: crate::error::AppError::IoError(format!(
+                                            "Could not open verified staging file for part {}: {error}",
+                                            part.number
+                                        )),
+                                    };
+                                }
+                            };
+                            match ByteStream::read_from()
+                                .file(tokio::fs::File::from_std(reopened))
+                                .offset(part.offset)
+                                .length(Length::Exact(part.length))
+                                .buffer_size(buffer_size)
+                                .build()
+                                .await
+                            {
+                                Ok(body) => body,
+                                Err(error) => {
+                                    return PartOutcome::Failed {
+                                        part_number: part.number,
+                                        kind: PartErrorKind::Definitive,
+                                        error: crate::error::AppError::IoError(format!(
+                                            "Could not read part {} from verified staging file: {error}",
+                                            part.number
+                                        )),
+                                    };
+                                }
+                            }
+                        } else {
+                            match ByteStream::read_from()
+                                .path(&local_path)
+                                .offset(part.offset)
+                                .length(Length::Exact(part.length))
+                                .buffer_size(buffer_size)
+                                .build()
+                                .await
+                            {
+                                Ok(body) => body,
+                                Err(error) => {
+                                    return PartOutcome::Failed {
+                                        part_number: part.number,
+                                        kind: PartErrorKind::Definitive,
+                                        error: crate::error::AppError::IoError(format!(
+                                            "Could not read part {} from '{}': {error}",
+                                            part.number, local_path
+                                        )),
+                                    };
+                                }
                             }
                         };
                         let body = crate::transfer::speed::track_part_limited(

@@ -107,16 +107,20 @@ impl MultipartUploadGuard {
             .expect("multipart upload guard must be armed")
     }
 
+    pub fn is_armed(&self) -> bool {
+        self.upload_id.is_some()
+    }
+
     pub fn disarm(&mut self) {
         self.upload_id = None;
     }
 
     pub async fn abort(&mut self) -> Result<()> {
-        let Some(upload_id) = self.upload_id.take() else {
+        let Some(upload_id) = self.upload_id.clone() else {
             return Ok(());
         };
 
-        tokio::time::timeout(
+        let response = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             self.client
                 .abort_multipart_upload()
@@ -130,17 +134,30 @@ impl MultipartUploadGuard {
             AppError::S3Error(format!(
                 "Aborting multipart upload {upload_id} timed out after 60 seconds"
             ))
-        })?
-        .map_err(|error| {
-            AppError::S3Error(format!(
-                "Failed to abort multipart upload {upload_id} for s3://{}/{}: {}",
-                self.bucket,
-                self.key,
-                aws_sdk_s3::error::DisplayErrorContext(&error)
-            ))
         })?;
 
-        Ok(())
+        match response {
+            Ok(_) => {
+                self.upload_id = None;
+                Ok(())
+            }
+            Err(error) => {
+                use aws_sdk_s3::error::ProvideErrorMetadata as _;
+                let status = error.raw_response().map(|raw| raw.status().as_u16());
+                if error.code() == Some("NoSuchUpload") || status == Some(404) {
+                    self.upload_id = None;
+                    return Ok(());
+                }
+                // Retain `self.upload_id` so the caller can retry or Drop can
+                // issue a best-effort background cleanup.
+                Err(AppError::S3Error(format!(
+                    "Failed to abort multipart upload {upload_id} for s3://{}/{}: {}",
+                    self.bucket,
+                    self.key,
+                    aws_sdk_s3::error::DisplayErrorContext(&error)
+                )))
+            }
+        }
     }
 }
 
@@ -204,13 +221,22 @@ mod tests {
             "file",
             "upload".into(),
         );
-        let task = tokio::spawn(async move { guard.abort().await });
+        let task = tokio::spawn(async move {
+            let err = guard.abort().await.unwrap_err();
+            let still_armed = guard.is_armed();
+            guard.disarm();
+            (err, still_armed)
+        });
         received.await.unwrap();
         tokio::time::pause();
-        let error = task.await.unwrap().unwrap_err();
+        let (error, still_armed) = task.await.unwrap();
         tokio::time::resume();
         server.abort();
         assert!(error.to_string().contains("timed out"));
+        assert!(
+            still_armed,
+            "failed abort must retain upload_id so callers or Drop can retry"
+        );
     }
 
     #[test]

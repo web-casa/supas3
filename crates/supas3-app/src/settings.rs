@@ -116,7 +116,7 @@ pub enum Appearance {
 
 /// Preferences saved in the configuration directory. Unknown or missing
 /// values fall back to following the system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
@@ -154,13 +154,17 @@ pub const CONCURRENCY: std::ops::RangeInclusive<u32> = 1..=20;
 pub const BANDWIDTH_KIB: std::ops::RangeInclusive<u64> = 64..=1_048_576;
 
 /// Limits applied to transfers queued from now on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransferSettings {
     /// Transfers running at once.
     pub concurrency: u32,
     /// Speed of each transfer in KiB/s; 0 is unlimited.
     pub bandwidth_kib: u64,
+    /// Optional custom directory for staging large temporary files (cross-connection
+    /// fallback, URL imports, sync snapshots). `None` uses the system temp dir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_dir: Option<String>,
 }
 
 impl Default for TransferSettings {
@@ -168,6 +172,7 @@ impl Default for TransferSettings {
         Self {
             concurrency: 5,
             bandwidth_kib: 0,
+            staging_dir: None,
         }
     }
 }
@@ -193,6 +198,10 @@ impl TransferSettings {
     /// defaults, for a file edited by hand.
     pub fn sanitized(self) -> Self {
         let default = Self::default();
+        let staging_dir = self
+            .staging_dir
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty());
         Self {
             concurrency: if CONCURRENCY.contains(&self.concurrency) {
                 self.concurrency
@@ -205,6 +214,7 @@ impl TransferSettings {
             } else {
                 default.bandwidth_kib
             },
+            staging_dir,
         }
     }
 
@@ -213,9 +223,29 @@ impl TransferSettings {
         self.bandwidth_kib * 1024
     }
 
+    /// Configured staging directory as a `PathBuf`, or `None` for the system
+    /// default temporary directory.
+    pub fn staging_path(&self) -> Option<PathBuf> {
+        self.staging_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+
     /// Reads what the user typed: a whole number of transfers, and a speed
     /// in MiB/s that may have decimals, empty for unlimited.
+    #[cfg(test)]
     pub fn parse(concurrency: &str, bandwidth_mib: &str) -> Result<Self, TransferProblem> {
+        Self::parse_with_staging(concurrency, bandwidth_mib, "")
+    }
+
+    /// Reads concurrency, bandwidth (MiB/s), and optional staging directory path.
+    pub fn parse_with_staging(
+        concurrency: &str,
+        bandwidth_mib: &str,
+        staging_dir: &str,
+    ) -> Result<Self, TransferProblem> {
         let concurrency = concurrency
             .trim()
             .parse::<u32>()
@@ -235,9 +265,14 @@ impl TransferSettings {
                 .filter(|kib| BANDWIDTH_KIB.contains(kib))
                 .ok_or(TransferProblem::Bandwidth)?
         };
+        let staging_dir = {
+            let trimmed = staging_dir.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
         Ok(Self {
             concurrency,
             bandwidth_kib,
+            staging_dir,
         })
     }
 
@@ -333,6 +368,7 @@ mod tests {
             transfers: TransferSettings {
                 concurrency: 3,
                 bandwidth_kib: 2048,
+                staging_dir: Some("/tmp/supas3-stage".into()),
             },
             window: WindowPlacement {
                 width: 1440,
@@ -444,7 +480,8 @@ mod tests {
             Settings::load(&dir).transfers,
             TransferSettings {
                 concurrency: 2,
-                bandwidth_kib: 0
+                bandwidth_kib: 0,
+                staging_dir: None,
             }
         );
         let _ = std::fs::remove_dir_all(dir);

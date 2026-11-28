@@ -57,15 +57,39 @@ pub async fn release_kept(
     s3_state: State<'_, S3State>,
     transfer_state: State<'_, TransferState>,
 ) -> Result<()> {
-    let Some(kept) = transfer_state.take_resume(&job_id).await else {
+    // Wait for any stopping attempt to finish writing its resume state and close
+    // OS handles, then atomically take the resume record only while the job is
+    // still stopped (serialized with `continue_job` under the jobs write lock).
+    let Some(kept) = transfer_state
+        .take_stopped_resume(&job_id, std::time::Duration::from_secs(5))
+        .await?
+    else {
         return Ok(());
     };
     match &kept {
         ResumeState::Download(download) => {
-            if let Err(error) = crate::transfer::resume::discard_download(download) {
-                log::warn!("Could not remove a kept download's temporary file: {error}");
+            match crate::transfer::resume::discard_download(download) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => {
+                    transfer_state.restore_resume(&job_id, kept).await;
+                    Err(crate::error::AppError::IoError(format!(
+                        "Could not remove kept download temporary file: {error}"
+                    )))
+                }
             }
-            Ok(())
+        }
+        ResumeState::ChunkedDownload(download) => {
+            match crate::transfer::resume::discard_chunked_download(download) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => {
+                    transfer_state.restore_resume(&job_id, kept).await;
+                    Err(crate::error::AppError::IoError(format!(
+                        "Could not remove kept chunked download temporary file: {error}"
+                    )))
+                }
+            }
         }
         ResumeState::Upload(upload) => {
             let Some(job) = transfer_state.get_job(&job_id).await else {

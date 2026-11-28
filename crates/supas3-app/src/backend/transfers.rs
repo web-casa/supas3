@@ -566,7 +566,7 @@ impl Requests {
             }) {
                 // One that kept part of the file goes on with it; if it
                 // cannot, what it kept goes and it starts afresh.
-                if matches!(job.resume, Some(ResumeState::Download(_))) {
+                if job.resume.as_ref().is_some_and(ResumeState::is_download) {
                     if continue_kept(&core, &job).await? {
                         return Ok(Some(id));
                     }

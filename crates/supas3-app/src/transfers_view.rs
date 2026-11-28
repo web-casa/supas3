@@ -19,6 +19,9 @@ pub enum TransfersDialogEvent {
 pub struct TransfersDialog {
     concurrency: Entity<InputState>,
     bandwidth: Entity<InputState>,
+    staging_dir: Entity<InputState>,
+    staging_info: Option<(std::path::PathBuf, Option<u64>)>,
+    staging_info_task: Option<Task<()>>,
     problem: Option<TransferProblem>,
     busy: bool,
     error: Option<String>,
@@ -38,7 +41,13 @@ impl TransfersDialog {
                 .placeholder(t!("transfers.unlimited").into_owned())
                 .default_value(current.bandwidth_text())
         });
-        let changes = [&concurrency, &bandwidth]
+        let initial_staging = current.staging_dir.clone().unwrap_or_default();
+        let staging_dir = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("transfers.staging_default").into_owned())
+                .default_value(initial_staging)
+        });
+        let mut changes: Vec<Subscription> = [&concurrency, &bandwidth]
             .into_iter()
             .map(|input| {
                 cx.subscribe(
@@ -55,15 +64,95 @@ impl TransfersDialog {
                 )
             })
             .collect();
-        Self {
+        changes.push(cx.subscribe(
+            &staging_dir,
+            |dialog: &mut Self, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    dialog.problem = None;
+                    dialog.error = None;
+                    dialog.refresh_staging_info(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => dialog.submit(cx),
+                _ => {}
+            },
+        ));
+        let mut dialog = Self {
             concurrency,
             bandwidth,
+            staging_dir,
+            staging_info: None,
+            staging_info_task: None,
             problem: None,
             busy: false,
             error: None,
             focus_pending: true,
             _changes: changes,
+        };
+        dialog.refresh_staging_info(cx);
+        dialog
+    }
+
+    fn refresh_staging_info(&mut self, cx: &mut Context<Self>) {
+        let raw = self.staging_dir.read(cx).value().to_string();
+        let custom = {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
+        };
+        self.staging_info_task = Some(cx.spawn(async move |dialog, cx| {
+            let info = cx
+                .background_executor()
+                .spawn(async move { supas3_core::transfer::staging::dir_info(custom.as_deref()) })
+                .await;
+            let _ = dialog.update(cx, |dialog, cx| {
+                dialog.staging_info = Some(info);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn browse_staging_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
         }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t!("transfers.staging_choose_title").into_owned().into()),
+        });
+        cx.spawn_in(window, async move |dialog, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = folder.display().to_string();
+            let _ = dialog.update_in(cx, |dialog, window, cx| {
+                dialog.staging_dir.update(cx, |input, cx| {
+                    input.set_value(path_str, window, cx);
+                });
+                dialog.problem = None;
+                dialog.error = None;
+                dialog.refresh_staging_info(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reset_staging_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.staging_dir.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+        });
+        self.problem = None;
+        self.error = None;
+        self.refresh_staging_info(cx);
+        cx.notify();
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
@@ -72,7 +161,8 @@ impl TransfersDialog {
         }
         let concurrency = self.concurrency.read(cx).value().to_string();
         let bandwidth = self.bandwidth.read(cx).value().to_string();
-        match TransferSettings::parse(&concurrency, &bandwidth) {
+        let staging_dir = self.staging_dir.read(cx).value().to_string();
+        match TransferSettings::parse_with_staging(&concurrency, &bandwidth, &staging_dir) {
             Ok(limits) => {
                 self.busy = true;
                 self.error = None;
@@ -156,6 +246,72 @@ impl Render for TransfersDialog {
                 TransferProblem::Bandwidth,
             ))
             .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(t!("transfers.staging_dir").into_owned()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.staging_dir)
+                                        .id("transfers-staging-dir")
+                                        .disabled(self.busy),
+                                ),
+                            )
+                            .child(
+                                Button::new("browse-staging-dir")
+                                    .outline()
+                                    .label(t!("transfers.staging_browse").into_owned())
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|dialog, _, window, cx| {
+                                        dialog.browse_staging_dir(window, cx);
+                                    })),
+                            )
+                            .when(
+                                !self.staging_dir.read(cx).value().trim().is_empty(),
+                                |this| {
+                                    this.child(
+                                        Button::new("reset-staging-dir")
+                                            .outline()
+                                            .label(t!("transfers.staging_reset").into_owned())
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(|dialog, _, window, cx| {
+                                                dialog.reset_staging_dir(window, cx);
+                                            })),
+                                    )
+                                },
+                            ),
+                    )
+                    .when_some(self.staging_info.as_ref(), |this, (path, free)| {
+                        let summary = match free {
+                            Some(bytes) => t!(
+                                "transfers.staging_space",
+                                path = path.display().to_string(),
+                                free = supas3_core::s3::format_size(*bytes)
+                            )
+                            .into_owned(),
+                            None => t!(
+                                "transfers.staging_path_only",
+                                path = path.display().to_string()
+                            )
+                            .into_owned(),
+                        };
+                        this.child(div().text_xs().text_color(muted).child(summary))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("transfers.staging_note").into_owned()),
+                    ),
+            )
+            .child(
                 div()
                     .text_sm()
                     .text_color(muted)
@@ -228,7 +384,7 @@ mod tests {
                         cx.new(|cx| TransfersDialog::new(TransferSettings::default(), window, cx));
                     let events = cx.subscribe(&dialog, |host: &mut Host, _, event, _| {
                         let TransfersDialogEvent::Submitted(limits) = event;
-                        host.submitted.push(*limits);
+                        host.submitted.push(limits.clone());
                     });
                     Host {
                         dialog,
@@ -278,12 +434,50 @@ mod tests {
                 vec![TransferSettings {
                     concurrency: 8,
                     bandwidth_kib: 2560,
+                    staging_dir: None,
                 }]
             );
             assert!(
                 host.dialog.read(cx).is_busy(),
                 "a second save waits for this one"
             );
+        });
+
+        // Recover from a simulated apply failure, enter a custom staging directory,
+        // verify it is submitted, then reset it back to default.
+        cx.update_window(window, |_, window, cx| {
+            let dialog = host.read(cx).dialog.clone();
+            dialog.update(cx, |dialog, cx| dialog.failed("try again".into(), cx));
+            window.render_frame(cx);
+            window.click("transfers-staging-dir", cx);
+            window.input("/tmp/custom-stage", cx);
+            window.click("save-transfers", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, Duration::from_secs(1), |_, cx| {
+            host.read(cx).submitted.len() == 2
+        })
+        .await;
+        cx.update(|cx| {
+            assert_eq!(
+                host.read(cx).submitted[1].staging_dir.as_deref(),
+                Some("/tmp/custom-stage")
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            let dialog = host.read(cx).dialog.clone();
+            dialog.update(cx, |dialog, cx| dialog.failed("reset".into(), cx));
+            window.render_frame(cx);
+            window.click("reset-staging-dir", cx);
+            window.click("save-transfers", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, Duration::from_secs(1), |_, cx| {
+            host.read(cx).submitted.len() == 3
+        })
+        .await;
+        cx.update(|cx| {
+            assert_eq!(host.read(cx).submitted[2].staging_dir, None);
         });
     }
 }

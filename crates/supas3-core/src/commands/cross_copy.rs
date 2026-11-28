@@ -223,7 +223,7 @@ pub async fn queue_between_profiles(
                     Some(destination_region.clone()),
                     target,
                     PathBuf::new(),
-                    size * 2,
+                    size,
                 )
                 .with_group(
                     group.clone(),

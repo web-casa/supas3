@@ -93,6 +93,30 @@ impl Protection {
             Self::Custom(_) => false,
         }
     }
+
+    /// Whether the service enforces `If-Match` on `GetObject` (including ranged
+    /// reads), so multi-range downloads and streaming range copies cannot
+    /// silently splice bytes across a concurrent overwrite.
+    ///
+    /// Measured: AWS S3, OSS, COS, R2, and MinIO return 412 on mismatch.
+    /// IDrive e2 and unverified `CheckFirst` services fail closed here and
+    /// require an explicit `version_id` or single-stream transfer.
+    pub(crate) fn enforces_conditional_get(self) -> bool {
+        match self {
+            Self::Native => true,
+            Self::Custom(
+                WriteGuard::Conditional
+                | WriteGuard::OssForbidOverwrite
+                | WriteGuard::CosForbidOverwrite,
+            ) => true,
+            Self::Custom(WriteGuard::IdriveE2 | WriteGuard::CheckFirst) => false,
+        }
+    }
+}
+
+/// Whether `client` enforces `If-Match` on ranged `GetObject` requests.
+pub(crate) fn enforces_conditional_get(client: &Client) -> bool {
+    Protection::of(client).enforces_conditional_get()
 }
 
 /// Metadata IDrive e2 sets on each object; never written by a client.

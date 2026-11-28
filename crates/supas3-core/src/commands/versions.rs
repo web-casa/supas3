@@ -145,7 +145,7 @@ pub async fn restore_object_version(
         Some(region.clone()),
         key.clone(),
         PathBuf::new(),
-        size * 2,
+        size,
     )
     .with_group(uuid::Uuid::new_v4().to_string(), "Version restore".into());
     job.remote_source = Some(RemoteSource {

@@ -594,6 +594,13 @@ pub async fn set_transfer_bandwidth(
     transfer_state.set_bandwidth_limit(bytes_per_second)
 }
 
+pub async fn set_transfer_staging_dir(
+    staging_dir: Option<PathBuf>,
+    transfer_state: State<'_, TransferState>,
+) -> Result<()> {
+    transfer_state.set_staging_dir(staging_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::safe_relative_download_path;

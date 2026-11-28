@@ -64,6 +64,7 @@ fn transfers_recover_from_a_cut_network() {
             .set_transfer_limits(crate::settings::TransferSettings {
                 concurrency: 4,
                 bandwidth_kib: 4096,
+                staging_dir: None,
             })
             .await
             .unwrap();
@@ -429,6 +430,7 @@ fn transfers_go_on_where_they_stopped() {
             .set_transfer_limits(crate::settings::TransferSettings {
                 concurrency: 2,
                 bandwidth_kib: 32 * 1024,
+                staging_dir: None,
             })
             .await
             .unwrap();
@@ -495,14 +497,15 @@ fn transfers_go_on_where_they_stopped() {
             .as_ref()
             .and_then(|job| job.resume.clone())
         {
-            Some(ResumeState::Upload(upload)) => upload.parts.len(),
-            _ => 0,
+            Some(ResumeState::Upload(upload)) => (upload.parts.len(), upload.done_bytes()),
+            _ => (0, 0),
         };
         let kept_bytes = |job: &Option<supas3_core::transfer::TransferJob>| match job
             .as_ref()
             .and_then(|job| job.resume.clone())
         {
             Some(ResumeState::Download(download)) => download.bytes,
+            Some(ResumeState::ChunkedDownload(download)) => download.done_bytes(),
             _ => 0,
         };
         let size_of = |key: &str| {
@@ -532,7 +535,7 @@ fn transfers_go_on_where_they_stopped() {
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         std::fs::write(&control, "cut").unwrap();
         let failed = wait_for(id.clone(), ended).await;
-        let parts = kept_parts(&failed);
+        let (parts, kept_up_bytes) = kept_parts(&failed);
         steps.push((
             format!("a cut upload keeps its sent parts ({parts})"),
             check(parts >= 1, format!("{:?}", failed.map(|job| job.status))),
@@ -552,7 +555,7 @@ fn transfers_go_on_where_they_stopped() {
             check(
                 done.as_ref()
                     .is_some_and(|job| job.status == TransferStatus::Completed)
-                    && sent < 300 - 128 * parts as u64 + 20,
+                    && sent < (size.saturating_sub(kept_up_bytes)) / MIB + 24,
                 format!("{:?}", done.map(|job| job.status)),
             ),
         ));
@@ -569,7 +572,7 @@ fn transfers_go_on_where_they_stopped() {
         let stopped = wait_for(id.clone(), paused).await;
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let stopped = job_of(id.clone()).await.or(stopped);
-        let parts = kept_parts(&stopped);
+        let (parts, kept_up_bytes) = kept_parts(&stopped);
         steps.push((
             format!("a paused upload keeps its parts ({parts})"),
             check(pause == Ok(true) && parts >= 1, format!("{pause:?}")),
@@ -586,7 +589,7 @@ fn transfers_go_on_where_they_stopped() {
                     && done
                         .as_ref()
                         .is_some_and(|job| job.status == TransferStatus::Completed)
-                    && sent < 300 - 128 * parts as u64 + 20,
+                    && sent < (size.saturating_sub(kept_up_bytes)) / MIB + 24,
                 format!("{continued:?} {:?}", done.map(|job| job.status)),
             ),
         ));
@@ -757,7 +760,10 @@ fn transfers_go_on_where_they_stopped() {
             .await
             .ok()
             .flatten();
-        let kept = matches!(job.as_ref().and_then(|job| job.resume.clone()), Some(ResumeState::Download(kept)) if kept.bytes > 0);
+        let kept = job
+            .as_ref()
+            .and_then(|job| job.resume.as_ref())
+            .is_some_and(|resume| resume.is_download() && resume.done_bytes() > 0);
         steps.push((
             "after quitting, the download is paused and kept its file".into(),
             check(
@@ -1039,11 +1045,12 @@ fn pause_and_continue_on_real_storage() {
         .await;
         let paused = requests.pause_transfer(id.clone()).await;
         let stopped = wait(id.clone(), |job| {
-            matches!(job.resume, Some(ResumeState::Download(_))) || ended(job)
+            job.resume.as_ref().is_some_and(ResumeState::is_download) || ended(job)
         })
         .await;
         let kept = match stopped.and_then(|job| job.resume) {
             Some(ResumeState::Download(download)) => download.bytes,
+            Some(ResumeState::ChunkedDownload(download)) => download.done_bytes(),
             _ => 0,
         };
         steps.push((
@@ -1164,6 +1171,7 @@ fn a_stalled_download_fails() {
             .set_transfer_limits(crate::settings::TransferSettings {
                 concurrency: 2,
                 bandwidth_kib: 2048,
+                staging_dir: None,
             })
             .await
             .unwrap();

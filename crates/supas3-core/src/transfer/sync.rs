@@ -170,10 +170,19 @@ pub fn scan(root: &Path, prefix: &str) -> Result<Vec<LocalFile>> {
 
 /// Freeze exactly the bytes approved in the preview. The temporary file stays alive for
 /// the whole upload, including retries, and is removed on completion or cancellation.
-pub fn snapshot(source: &SyncSource) -> Result<tempfile::NamedTempFile> {
+pub fn snapshot(source: &SyncSource) -> Result<super::staging::StagingFile> {
+    snapshot_in(source, None)
+}
+
+/// Freeze exactly the bytes approved in the preview inside `staging_dir` (or
+/// the system temp dir when `None`), pre-checking free disk space before writing.
+pub fn snapshot_in(
+    source: &SyncSource,
+    staging_dir: Option<&Path>,
+) -> Result<super::staging::StagingFile> {
     let root =
         Dir::open_ambient_dir(&source.root, cap_std::ambient_authority()).map_err(io_error)?;
-    let mut temp = tempfile::NamedTempFile::new().map_err(io_error)?;
+    let mut temp = super::staging::create_staging_file(staging_dir, Some(source.size))?;
     let (size, digest, _) = hash_file(
         open_source(&root, &source.relative)?,
         Some(temp.as_file_mut()),

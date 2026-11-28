@@ -336,7 +336,7 @@ fn main() {
     let sink = events.sink();
     let started = config_dir.and_then(|dir| backend::Backend::start(dir, sink));
     if let Ok(backend) = &started {
-        backend.apply_transfer_limits(settings.transfers);
+        backend.apply_transfer_limits(settings.transfers.clone());
     }
 
     let application = gpui_kit::application().with_assets(AppAssets);
@@ -344,6 +344,7 @@ fn main() {
     // clicked while no window is left, show the window again when the backend
     // still runs, and otherwise finish quitting so the next click starts anew.
     let reopen_events = events.clone();
+    let fallback_settings = settings.clone();
     application.on_reopen(move |cx| {
         if !cx.windows().is_empty() {
             return;
@@ -352,7 +353,7 @@ fn main() {
             // Preferences changed since launch are on disk.
             let settings = backend::default_config_dir()
                 .map(|dir| Settings::load(&dir))
-                .unwrap_or(settings);
+                .unwrap_or_else(|_| fallback_settings.clone());
             open_main_window(settings, reopen_events.clone(), cx);
         } else {
             cx.quit();

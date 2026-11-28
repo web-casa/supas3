@@ -931,7 +931,7 @@ async fn multipart_sync_conflict_aborts_without_unconditional_completion() {
     let manager = TransferManager::new();
     manager.add_job(job.clone()).await;
     assert!(manager
-        .multipart_upload_file(&client, &job, "text/plain", 5, None)
+        .multipart_upload_file(&client, &job, "text/plain", 5, None, None)
         .await
         .is_err());
     let requests = server.await.unwrap();
@@ -961,7 +961,7 @@ async fn multipart_restore_rechecks_versioning_and_aborts_before_completion() {
     let manager = TransferManager::new();
     manager.add_job(job.clone()).await;
     assert!(manager
-        .multipart_upload_file(&client, &job, "text/plain", 5, None)
+        .multipart_upload_file(&client, &job, "text/plain", 5, None, None)
         .await
         .is_err());
     let requests = server.await.unwrap();
@@ -1729,6 +1729,7 @@ async fn multipart_upload_round_trips_against_s3_endpoint() {
                     "application/octet-stream",
                     cancel_size,
                     None,
+                    None,
                 )
                 .await
         })
@@ -1881,6 +1882,7 @@ async fn concurrent_multipart_upload_completes_sorted_parts_and_retains_resume_o
             "application/octet-stream",
             32 * 1024 * 1024,
             None,
+            None,
         )
         .await
         .is_err());
@@ -1916,6 +1918,7 @@ async fn concurrent_multipart_upload_completes_sorted_parts_and_retains_resume_o
             &job,
             "application/octet-stream",
             32 * 1024 * 1024,
+            None,
             None,
         )
         .await
