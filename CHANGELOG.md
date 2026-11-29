@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+- **Toolchain & UI framework upgrade**: upgraded the Rust toolchain from `1.96.0` to `1.100.1` and `gpui-kit` from `0.7.1` (`gpui-pre 0.3.8`) to `0.11.0` (`gpui-pre 0.3.14`), bringing faster large-document soft wrap, reduced accessibility text-run memory, IME composition and focus/context-menu fixes, and OS-aware primary shortcut binding registration with regression test coverage.
+- **Storage, runtime, and security supply-chain refresh**: upgraded `tokio` (`1.53.2` → `1.54.1`), `rustix` (`1.1.5` → `1.1.6`), `aws-sdk-s3` (`1.152.0` → `1.162.0`), `aws-config` (`1.12.0` → `1.13.4`), `trash` (`5.2.9` → `5.4.0`), `async-executor` (`1.14.0` → `1.14.1`), and `heapless` (`0.9.3` → `0.9.4`), clearing all `unsound` and `yanked` warnings in `cargo audit` (zero vulnerabilities, zero unsound or yanked crates).
+- **CI hygiene**: updated pinned CI build/compliance tools (`Swatinem/rust-cache` `v2.9.3`, `cargo-about` `0.9.3`, `cargo-audit` `0.23.0`) and ensured version-aware installation checks when binary caches are restored.
+
 ## 0.6.0
 
 - **Standard desktop multi-selection & identity-based selection restore**: file tables now support standard desktop multi-selection (`Click`, `Cmd/Ctrl+Click` with clean focus relocation on deselect, `Shift+Click` range extend/shrink, `Shift+Up/Down`, `Cmd/Ctrl+A` scoped to visible rows without intercepting inputs or editors, right-click preserving multi-selection on selected rows and switching on unselected rows, clean double-click open, and isolated `MARK` column checkbox/cell clicking). Selections and focus are preserved by stable row identity (`EntryId`, preferring exact remote prefixes) across same-location reloads, sorts, filters, and incremental pagination while cancelling pending restoration immediately upon manual user selection.

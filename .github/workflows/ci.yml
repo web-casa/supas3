@@ -36,13 +36,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: licenses
           cache-bin: true
 
       - name: Install cargo-about
-        run: command -v cargo-about || cargo install --locked --features cli cargo-about@0.9.0
+        run: |
+          if ! cargo about --version 2>/dev/null | grep -Fxq 'cargo-about 0.9.3'; then
+            cargo install --locked --force --features cli cargo-about@0.9.3
+          fi
 
       - name: Generate the license list
         run: |
@@ -70,15 +73,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: audit
           cache-bin: true
 
       - name: Install cargo-audit
         run: |
-          if ! cargo audit --version 2>/dev/null | grep -q 'cargo-audit 0.22.2'; then
-            cargo install --locked --force cargo-audit@0.22.2
+          if ! cargo audit --version 2>/dev/null | grep -Eq '^cargo-audit(-audit)? 0\.23\.0$'; then
+            cargo install --locked --force cargo-audit@0.23.0
           fi
 
       - name: Audit dependencies
@@ -131,7 +134,7 @@ jobs:
       - name: Show toolchain
         run: rustc --version --verbose
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.os == 'Linux'
         with:
           key: ubuntu-22.04-${{ matrix.target }}
@@ -139,7 +142,7 @@ jobs:
             . -> target
             . -> target-compat
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.os != 'Linux'
         with:
           key: ${{ matrix.target }}

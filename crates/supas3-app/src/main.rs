@@ -480,24 +480,34 @@ fn main() {
     });
 }
 
-/// The app's shortcuts. "secondary" is Command on macOS and Control
+/// The app's shortcuts. Primary shortcuts use Command on macOS and Control
 /// elsewhere.
 fn bind_keys(cx: &mut App) {
+    let is_mac = cx.platform_info().is_mac();
+    let primary = |mac: &'static str, other: &'static str| if is_mac { mac } else { other };
     cx.bind_keys([
-        KeyBinding::new("secondary-q", Quit, None),
-        KeyBinding::new("secondary-w", CloseWindow, None),
-        KeyBinding::new("secondary-b", ToggleSidebar, None),
-        KeyBinding::new("secondary-i", ToggleDetails, None),
-        KeyBinding::new("secondary-shift-n", NewFolder, Some("Workspace && !Input")),
-        KeyBinding::new("f2", RenameSelection, Some("Workspace && !Input")),
-        KeyBinding::new("secondary-f", FilterRows, Some("Workspace && !Input")),
+        KeyBinding::new(primary("cmd-q", "ctrl-q"), Quit, None),
+        KeyBinding::new(primary("cmd-w", "ctrl-w"), CloseWindow, None),
+        KeyBinding::new(primary("cmd-b", "ctrl-b"), ToggleSidebar, None),
+        KeyBinding::new(primary("cmd-i", "ctrl-i"), ToggleDetails, None),
         KeyBinding::new(
-            "secondary-shift-c",
+            primary("cmd-shift-n", "ctrl-shift-n"),
+            NewFolder,
+            Some("Workspace && !Input"),
+        ),
+        KeyBinding::new("f2", RenameSelection, Some("Workspace && !Input")),
+        KeyBinding::new(
+            primary("cmd-f", "ctrl-f"),
+            FilterRows,
+            Some("Workspace && !Input"),
+        ),
+        KeyBinding::new(
+            primary("cmd-shift-c", "ctrl-shift-c"),
             CopyToOther,
             Some("Workspace && !Input"),
         ),
         KeyBinding::new(
-            "secondary-shift-m",
+            primary("cmd-shift-m", "ctrl-shift-m"),
             MoveToOther,
             Some("Workspace && !Input"),
         ),
@@ -521,16 +531,17 @@ fn bind_keys(cx: &mut App) {
             Some("Workspace > DataTable"),
         ),
     ]);
-    #[cfg(target_os = "macos")]
-    cx.bind_keys([
-        KeyBinding::new("cmd-m", Minimize, None),
-        KeyBinding::new("ctrl-tab", workspace::FocusNextRegion, Some("Workspace")),
-        KeyBinding::new(
-            "ctrl-shift-tab",
-            workspace::FocusPreviousRegion,
-            Some("Workspace"),
-        ),
-    ]);
+    if is_mac {
+        cx.bind_keys([
+            KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new("ctrl-tab", workspace::FocusNextRegion, Some("Workspace")),
+            KeyBinding::new(
+                "ctrl-shift-tab",
+                workspace::FocusPreviousRegion,
+                Some("Workspace"),
+            ),
+        ]);
+    }
 }
 
 fn open_main_window(settings: Settings, events: std::sync::Arc<tasks::EventQueue>, cx: &mut App) {
@@ -624,5 +635,64 @@ mod tests {
                 "{path} is not bundled"
             );
         }
+    }
+
+    /// Startup keybindings parse cleanly on the host OS without panicking.
+    #[gpui_kit::test]
+    async fn bind_keys_registers_shortcuts_without_panicking(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::bind_keys(cx);
+            let is_mac = cx.platform_info().is_mac();
+            let bindings = cx.key_bindings();
+            let keymap = bindings.borrow();
+            let quit = keymap
+                .bindings_for_action(&super::Quit)
+                .next()
+                .expect("Quit binding must be registered");
+            let mods = quit.keystrokes()[0].inner().modifiers;
+            assert_eq!(mods.platform, is_mac);
+            assert_eq!(mods.control, !is_mac);
+            assert!(keymap
+                .bindings_for_action(&super::CloseWindow)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::ToggleSidebar)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::ToggleDetails)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::NewFolder)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::RenameSelection)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::FilterRows)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::CopyToOther)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::MoveToOther)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::workspace::FocusNextRegion)
+                .next()
+                .is_some());
+            assert!(keymap
+                .bindings_for_action(&super::workspace::FocusPreviousRegion)
+                .next()
+                .is_some());
+        });
     }
 }

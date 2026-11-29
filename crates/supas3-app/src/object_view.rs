@@ -748,7 +748,7 @@ impl ObjectView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        if keystroke.key == "s" && keystroke.modifiers.secondary() && self.is_editable() {
+        if keystroke.key == "s" && keystroke.modifiers.secondary(cx) && self.is_editable() {
             self.save(cx);
             cx.stop_propagation();
             return;
@@ -767,7 +767,7 @@ impl ObjectView {
             _ => None,
         };
         if let Some(size) = active_image_size {
-            if !keystroke.modifiers.secondary() {
+            if !keystroke.modifiers.secondary(cx) {
                 return;
             }
             let fit = self.fit_scale(size);
@@ -1419,7 +1419,7 @@ fn decode_gif_bounded(bytes: &[u8]) -> Result<DecodedGif, GifError> {
         }
         cumulative_pixels = next_pixels;
         // GPUI RenderImage expects BGRA pixel order.
-        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+        for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         frames.push(frame);

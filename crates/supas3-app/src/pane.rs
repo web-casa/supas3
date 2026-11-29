@@ -510,8 +510,8 @@ impl Pane {
                         }
                         Some(click) if click.modifiers.shift => table
                             .delegate_mut()
-                            .select_range_to(row, click.modifiers.secondary(), prev_focus),
-                        Some(click) if click.modifiers.secondary() => {
+                            .select_range_to(row, click.modifiers.secondary(cx), prev_focus),
+                        Some(click) if click.modifiers.secondary(cx) => {
                             table.delegate_mut().toggle_select(row, prev_focus)
                         }
                         _ => table.delegate_mut().select_only(row),
@@ -1302,7 +1302,7 @@ impl Pane {
         let keystroke = &event.keystroke;
         let plain = !keystroke.modifiers.modified();
         let shift_only = keystroke.modifiers.shift
-            && !keystroke.modifiers.secondary()
+            && !keystroke.modifiers.secondary(cx)
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.control;
         let filter_focused = self
@@ -1316,7 +1316,7 @@ impl Pane {
                 cx.notify();
             }
             _ if self.editing_path => return,
-            "a" if keystroke.modifiers.secondary()
+            "a" if keystroke.modifiers.secondary(cx)
                 && !keystroke.modifiers.shift
                 && !keystroke.modifiers.alt
                 && !filter_focused =>
@@ -1351,7 +1351,7 @@ impl Pane {
                 }
             }
             // The row menu, from the keyboard.
-            "f10" if keystroke.modifiers.shift && !keystroke.modifiers.secondary() => {
+            "f10" if keystroke.modifiers.shift && !keystroke.modifiers.secondary(cx) => {
                 self.show_row_menu(window, cx)
             }
             "menu" | "contextmenu" if plain => self.show_row_menu(window, cx),
@@ -1406,18 +1406,18 @@ impl Pane {
                 self.go_up(cx)
             }
             "f5" => self.refresh(cx),
-            "r" if keystroke.modifiers.secondary()
+            "r" if keystroke.modifiers.secondary(cx)
                 && !keystroke.modifiers.shift
                 && !keystroke.modifiers.alt =>
             {
                 self.refresh(cx)
             }
-            "f" if keystroke.modifiers.secondary() && !keystroke.modifiers.shift => {
+            "f" if keystroke.modifiers.secondary(cx) && !keystroke.modifiers.shift => {
                 self.open_filter(window, cx);
             }
             "escape" if self.filtering => self.close_filter(window, cx),
             "f2" if plain => self.rename_selected(cx),
-            "n" if keystroke.modifiers.secondary() && keystroke.modifiers.shift => {
+            "n" if keystroke.modifiers.secondary(cx) && keystroke.modifiers.shift => {
                 self.new_folder(cx);
             }
             _ => return,
@@ -2615,7 +2615,7 @@ mod tests {
         ];
         let (window, pane, log) = open_pane_with_rows(cx, loc, rows);
 
-        let secondary = Modifiers::secondary_key();
+        let secondary = cx.read(Modifiers::secondary_key);
 
         // 1. Plain click selects only row 1.
         cx.update_window(window, |_, window, cx| {

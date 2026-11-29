@@ -89,6 +89,8 @@ pub(crate) fn list_version_of(client: &Client) -> ListVersion {
 /// instead on clients marked for it. The V1 answer is returned in V2 shape so
 /// every caller pages the same way: its marker travels as the continuation
 /// token.
+// Matches `ListObjectsV2FluentBuilder::send()`'s return type directly.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn send(
     client: &Client,
     request: ListObjectsV2FluentBuilder,
