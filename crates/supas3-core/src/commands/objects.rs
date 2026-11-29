@@ -936,11 +936,11 @@ async fn presign_batch_with_snapshot(
                     ));
             }
             Some(expiry) => {
-                let deadline = start_time
+                let expires_early = start_time
                     .checked_add(requested_lifetime)
-                    .unwrap_or(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::MAX / 2));
+                    .is_none_or(|deadline| expiry < deadline);
                 let formatted = chrono::DateTime::<chrono::Utc>::from(expiry).to_rfc3339();
-                (Some(formatted), expiry < deadline)
+                (Some(formatted), expires_early)
             }
             None => (None, false),
         };
