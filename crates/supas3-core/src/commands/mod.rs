@@ -1,4 +1,5 @@
 pub mod bucket_admin;
+pub mod bucket_config;
 pub mod bucket_management;
 pub mod buckets;
 pub mod cross_copy;

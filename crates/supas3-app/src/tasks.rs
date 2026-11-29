@@ -24,6 +24,15 @@ pub enum TaskKind {
     Rename,
     /// The access of every object in a folder changed.
     Access,
+    /// Batch updates of object tags or properties across explicitly selected objects.
+    BatchProperties,
+}
+
+/// One per-item failure captured by a batch application job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFailure {
+    pub key: String,
+    pub reason: String,
 }
 
 /// Who runs a task, and so who is asked to cancel or forget it.
@@ -112,6 +121,13 @@ pub struct Task {
     /// means unknown (for example app-managed multi-location jobs).
     pub affected: Vec<Location>,
     pub created_at: i64,
+    /// Optional concise summary of settled batch results (succeeded/skipped/failed).
+    pub outcome_summary: Option<String>,
+    /// Per-item failure details for batch jobs so TaskCenter can expand them.
+    pub failures: Vec<TaskFailure>,
+    /// Number of remote/local items actually modified by this job (triggers
+    /// refresh even if the batch ended with partial failures or cancellation).
+    pub modified_count: usize,
 }
 
 fn parent_prefix(key: &str) -> String {
@@ -192,6 +208,9 @@ impl Task {
             origin: TaskOrigin::Transfer,
             affected: affected_locations(job),
             created_at: job.created_at,
+            outcome_summary: None,
+            failures: Vec::new(),
+            modified_count: 0,
         }
     }
 
@@ -358,10 +377,10 @@ impl Tasks {
     pub fn affected_by(&self, ended: &[(String, TaskState)]) -> Option<Vec<Location>> {
         let mut locations = Vec::new();
         for (id, state) in ended {
-            if *state != TaskState::Completed {
+            let task = self.by_id.get(id)?;
+            if *state != TaskState::Completed && task.modified_count == 0 {
                 continue;
             }
-            let task = self.by_id.get(id)?;
             if task.affected.is_empty() {
                 return None;
             }
@@ -587,7 +606,10 @@ impl Tasks {
                     counts.active += 1;
                     if !matches!(
                         task.kind,
-                        TaskKind::Move | TaskKind::Rename | TaskKind::Access
+                        TaskKind::Move
+                            | TaskKind::Rename
+                            | TaskKind::Access
+                            | TaskKind::BatchProperties
                     ) {
                         done += task.processed;
                         total += task.total;
@@ -629,7 +651,10 @@ impl Tasks {
                 task.state.is_active()
                     && !matches!(
                         task.kind,
-                        TaskKind::Move | TaskKind::Rename | TaskKind::Access
+                        TaskKind::Move
+                            | TaskKind::Rename
+                            | TaskKind::Access
+                            | TaskKind::BatchProperties
                     )
             })
             .fold((0, 0, 0.0), |(done, total, speed), task| {
@@ -829,8 +854,10 @@ pub fn format_speed(bytes_per_second: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_speed, EventQueue, Task, TaskFilter, TaskKind, TaskOrigin, TaskState, Tasks,
+        format_speed, EventQueue, Task, TaskFailure, TaskFilter, TaskKind, TaskOrigin, TaskState,
+        Tasks,
     };
+    use crate::location::Location;
     use std::path::PathBuf;
     use std::sync::Arc;
     use supas3_core::host::Event;
@@ -1319,6 +1346,9 @@ mod tests {
             origin: TaskOrigin::App,
             affected: Vec::new(),
             created_at: 3,
+            outcome_summary: None,
+            failures: Vec::new(),
+            modified_count: 0,
         });
         assert!(tasks
             .affected_by(&[("app-1".into(), TaskState::Completed)])
@@ -1348,8 +1378,72 @@ mod tests {
             origin: TaskOrigin::App,
             affected: Vec::new(),
             created_at: 2,
+            outcome_summary: None,
+            failures: Vec::new(),
+            modified_count: 0,
+        });
+        // BatchProperties also counts objects, not bytes, and must not skew byte throughput.
+        tasks.upsert_app(Task {
+            id: "batch-1".into(),
+            kind: TaskKind::BatchProperties,
+            name: "batch".into(),
+            source: "s3://b/".into(),
+            target: "10 objects".into(),
+            state: TaskState::Running,
+            processed: 4,
+            total: 10,
+            bytes_per_second: 0.0,
+            group: None,
+            group_name: None,
+            retryable: false,
+            pausable: false,
+            kept: false,
+            origin: TaskOrigin::App,
+            affected: Vec::new(),
+            created_at: 3,
+            outcome_summary: None,
+            failures: Vec::new(),
+            modified_count: 0,
         });
         assert_eq!(tasks.active_progress(), (40, 100, 10.0));
+    }
+
+    #[test]
+    fn affected_by_includes_partially_failed_or_cancelled_jobs_with_modifications() {
+        let mut tasks = Tasks::default();
+        let loc = Location::objects("p", "b", "docs/");
+        tasks.upsert_app(Task {
+            id: "batch-partial".into(),
+            kind: TaskKind::BatchProperties,
+            name: "batch".into(),
+            source: "s3://b/docs/".into(),
+            target: "3 objects".into(),
+            state: TaskState::Failed("2 updated, 1 failed".into()),
+            processed: 3,
+            total: 3,
+            bytes_per_second: 0.0,
+            group: None,
+            group_name: None,
+            retryable: false,
+            pausable: false,
+            kept: false,
+            origin: TaskOrigin::App,
+            affected: vec![loc.clone()],
+            created_at: 1,
+            outcome_summary: Some("2 updated, 1 failed".into()),
+            failures: vec![TaskFailure {
+                key: "docs/c.txt".into(),
+                reason: "AccessDenied".into(),
+            }],
+            modified_count: 2,
+        });
+        assert_eq!(
+            tasks.affected_by(&[(
+                "batch-partial".into(),
+                TaskState::Failed("2 updated, 1 failed".into())
+            )]),
+            Some(vec![loc])
+        );
     }
 
     #[test]

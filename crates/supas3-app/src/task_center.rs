@@ -101,6 +101,8 @@ pub struct TaskCenter {
     row_limit: usize,
     /// The last request that failed, shown until the next action.
     error: Option<String>,
+    /// Batch task IDs whose per-item failure list is currently expanded.
+    expanded_failures: std::collections::HashSet<String>,
     /// Derived counts, progress and sorted row IDs cached per `(revision, filter)`
     /// so repaints avoid repeated full-map scans and sorts while preserving
     /// variable-height multi-line error rows.
@@ -212,6 +214,7 @@ impl TaskCenter {
             resizing: None,
             row_limit: ROWS_PER_STEP,
             error: None,
+            expanded_failures: std::collections::HashSet::new(),
             cache: None,
             _subscriptions: subscriptions,
         }
@@ -287,10 +290,13 @@ impl TaskCenter {
         if ended.is_empty() {
             return;
         }
-        if ended
-            .iter()
-            .any(|(_, state)| *state == TaskState::Completed)
-        {
+        if ended.iter().any(|(id, state)| {
+            *state == TaskState::Completed
+                || self
+                    .tasks
+                    .get(id)
+                    .is_some_and(|task| task.modified_count > 0)
+        }) {
             let locations = self.tasks.affected_by(&ended);
             let settled = self.tasks.counts().active == 0;
             cx.emit(TaskCenterEvent::TransfersFinished { locations, settled });
@@ -386,7 +392,10 @@ impl TaskCenter {
                         jobs.cancel(&id);
                     }
                 }
-                TaskAction::Remove => self.tasks.remove(&id),
+                TaskAction::Remove => {
+                    self.tasks.remove(&id);
+                    self.expanded_failures.remove(&id);
+                }
                 TaskAction::Retry | TaskAction::Pause | TaskAction::Continue => {}
             }
             cx.notify();
@@ -412,7 +421,10 @@ impl TaskCenter {
             };
             let _ = center.update(cx, |center, cx| {
                 match result {
-                    Ok(_) if action == TaskAction::Remove => center.tasks.remove(&id),
+                    Ok(_) if action == TaskAction::Remove => {
+                        center.tasks.remove(&id);
+                        center.expanded_failures.remove(&id);
+                    }
                     Ok(true) => {}
                     Ok(false) if action == TaskAction::Pause => {
                         center.error = Some(t!("tasks.cannot_pause").into_owned())
@@ -456,6 +468,7 @@ impl TaskCenter {
     /// new id.
     pub fn forget(&mut self, id: &str, cx: &mut Context<Self>) {
         self.tasks.remove(id);
+        self.expanded_failures.remove(id);
         cx.notify();
     }
 
@@ -519,6 +532,7 @@ impl TaskCenter {
             .partition(|(_, origin)| *origin == TaskOrigin::Transfer);
         for (id, _) in app {
             self.tasks.remove(&id);
+            self.expanded_failures.remove(&id);
         }
         let ids: Vec<String> = ids.into_iter().map(|(id, _)| id).collect();
         self.error = None;
@@ -530,6 +544,7 @@ impl TaskCenter {
                     Ok((removed, kept)) => {
                         for id in &removed {
                             center.tasks.remove(id);
+                            center.expanded_failures.remove(id);
                         }
                         center.error = kept;
                     }
@@ -671,6 +686,7 @@ impl TaskCenter {
             TaskKind::Move => (IconName::ArrowRight, t!("tasks.move")),
             TaskKind::Rename => (IconName::Replace, t!("tasks.rename")),
             TaskKind::Access => (IconName::Settings, t!("tasks.access")),
+            TaskKind::BatchProperties => (IconName::Settings, t!("tasks.batch_properties")),
         };
         let failed_message = match &task.state {
             TaskState::Failed(message) => Some(message.clone()),
@@ -698,10 +714,20 @@ impl TaskCenter {
                 .into_owned(),
                 None => t!("tasks.state_paused").into_owned(),
             },
-            TaskState::Completed => t!("tasks.state_completed").into_owned(),
-            TaskState::Cancelled => t!("tasks.state_cancelled").into_owned(),
+            TaskState::Completed => task
+                .outcome_summary
+                .clone()
+                .unwrap_or_else(|| t!("tasks.state_completed").into_owned()),
+            TaskState::Cancelled => task
+                .outcome_summary
+                .clone()
+                .unwrap_or_else(|| t!("tasks.state_cancelled").into_owned()),
             TaskState::Failed(_) => String::new(),
         };
+        let has_failures = !task.failures.is_empty();
+        let failures_open = self.expanded_failures.contains(&task.id);
+        let failure_items = task.failures.clone();
+        let toggle_id = task.id.clone();
         let action = |name: &str, label: String, action: TaskAction, cx: &mut Context<Self>| {
             let id = id.clone();
             Button::new(button_id(name))
@@ -755,6 +781,85 @@ impl TaskCenter {
                                 message,
                             )
                             .danger(),
+                        )
+                    })
+                    .when(has_failures, |this| {
+                        let label = if failures_open {
+                            t!("tasks.hide_failures").into_owned()
+                        } else {
+                            t!("tasks.show_failures", count = failure_items.len()).into_owned()
+                        };
+                        let id_for_click = toggle_id.clone();
+                        this.child(
+                            v_flex()
+                                .gap_1()
+                                .pt_1()
+                                .child(
+                                    h_flex().child(
+                                        Button::new(SharedString::from(format!(
+                                            "task-failures-toggle-{}",
+                                            task.id
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(label)
+                                        .on_click(
+                                            cx.listener(move |center, _, _, cx| {
+                                                if !center.expanded_failures.remove(&id_for_click) {
+                                                    center
+                                                        .expanded_failures
+                                                        .insert(id_for_click.clone());
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                                )
+                                .when(failures_open, |this| {
+                                    let muted = cx.theme().muted_foreground;
+                                    let danger_color = cx.theme().danger;
+                                    this.child(
+                                        v_flex()
+                                            .gap_1()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(cx.theme().radius)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .children(failure_items.iter().take(50).map(|item| {
+                                                h_flex()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .font_family(
+                                                                cx.theme().mono_font_family.clone(),
+                                                            )
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(item.key.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_color(danger_color)
+                                                            .whitespace_normal()
+                                                            .child(item.reason.clone()),
+                                                    )
+                                            }))
+                                            .when(failure_items.len() > 50, |this| {
+                                                this.child(
+                                                    div().text_xs().text_color(muted).child(
+                                                        t!(
+                                                            "tasks.more_failures",
+                                                            count = failure_items.len() - 50
+                                                        )
+                                                        .into_owned(),
+                                                    ),
+                                                )
+                                            }),
+                                    )
+                                }),
                         )
                     }),
             )

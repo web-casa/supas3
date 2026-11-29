@@ -1,6 +1,14 @@
 use aws_sdk_s3::Client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    let head = request.split_once("\r\n\r\n").map_or(request, |(h, _)| h);
+    head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
 pub async fn scripted_endpoint(
     responses: Vec<String>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -64,6 +72,12 @@ pub fn response(status: u16, headers: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
         body.len()
+    )
+}
+
+pub fn head_response(status: u16, content_length: u64, headers: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} Test\r\nContent-Length: {content_length}\r\nConnection: close\r\n{headers}\r\n"
     )
 }
 

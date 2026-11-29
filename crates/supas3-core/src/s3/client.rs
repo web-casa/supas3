@@ -260,13 +260,27 @@ pub(crate) fn client_from_sdk_config(
     Client::from_conf(build_s3_config(sdk_config, profile))
 }
 
+pub(crate) async fn build_s3_client_with_provider(
+    profile: &Profile,
+    override_region: Option<String>,
+) -> Result<(
+    Client,
+    Option<aws_credential_types::provider::SharedCredentialsProvider>,
+)> {
+    validate_profile_compat(profile)?;
+    let sdk_config = load_sdk_config(profile, override_region).await;
+    let provider = sdk_config.credentials_provider();
+    Ok((client_from_sdk_config(&sdk_config, profile), provider))
+}
+
+#[cfg(test)]
 pub(crate) async fn build_s3_client(
     profile: &Profile,
     override_region: Option<String>,
 ) -> Result<Client> {
-    validate_profile_compat(profile)?;
-    let sdk_config = load_sdk_config(profile, override_region).await;
-    Ok(client_from_sdk_config(&sdk_config, profile))
+    build_s3_client_with_provider(profile, override_region)
+        .await
+        .map(|(client, _)| client)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,9 +298,17 @@ pub struct FolderContent {
     pub common_prefixes: Vec<String>,
 }
 
+#[derive(Clone)]
+struct CachedClient {
+    client: Client,
+    /// Retained from `SdkConfig::credentials_provider()` because
+    /// `aws_sdk_s3::Config::credentials_provider()` is deprecated and always returns `None`.
+    credentials_provider: Option<aws_credential_types::provider::SharedCredentialsProvider>,
+}
+
 #[derive(Default)]
 struct ClientCache {
-    clients: HashMap<(String, String), Client>,
+    clients: HashMap<(String, String), CachedClient>,
     /// Tracks which profile ID owns each cached `(cache_identity, region)` key.
     owners: HashMap<(String, String), String>,
     profile_generations: HashMap<String, u64>,
@@ -310,7 +332,7 @@ struct FolderCache {
 }
 
 type InFlightKey = (String, String, u64, u64);
-type InFlightCell = Arc<tokio::sync::OnceCell<std::result::Result<Client, String>>>;
+type InFlightCell = Arc<tokio::sync::OnceCell<std::result::Result<CachedClient, String>>>;
 
 /// S3 Client Manager - creates and caches S3 clients per profile and region.
 ///
@@ -335,9 +357,8 @@ impl S3ClientManager {
         }
     }
 
-    /// Get or create an S3 client for the given profile's default region.
-    pub async fn get_client(&self, profile: &Profile) -> Result<Client> {
-        let region = match &profile.credential_type {
+    fn default_region_key(profile: &Profile) -> String {
+        match &profile.credential_type {
             // Preserve None so SharedConfig / Environment can resolve region from
             // AWS_REGION / ~/.aws/config before falling back to us-east-1.
             CredentialType::SharedConfig { .. } | CredentialType::Environment => {
@@ -346,18 +367,65 @@ impl S3ClientManager {
             _ => {
                 non_empty_region(profile.region.clone()).unwrap_or_else(|| "us-east-1".to_string())
             }
-        };
+        }
+    }
+
+    /// Get or create an S3 client for the given profile's default region.
+    pub async fn get_client(&self, profile: &Profile) -> Result<Client> {
+        let region = Self::default_region_key(profile);
         self.get_client_for_region(profile, &region).await
+    }
+
+    /// Get or create an S3 client and its underlying credentials provider for
+    /// the given profile's default region.
+    pub(crate) async fn get_client_with_provider(
+        &self,
+        profile: &Profile,
+    ) -> Result<(
+        Client,
+        Option<aws_credential_types::provider::SharedCredentialsProvider>,
+    )> {
+        let region = Self::default_region_key(profile);
+        self.get_client_with_provider_for_region(profile, &region)
+            .await
     }
 
     #[cfg(test)]
     pub(crate) fn insert_test_client(&self, profile: &Profile, region: &str, client: Client) {
+        self.insert_test_client_entry(profile, region, client, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_client_with_provider(
+        &self,
+        profile: &Profile,
+        region: &str,
+        client: Client,
+        provider: aws_credential_types::provider::SharedCredentialsProvider,
+    ) {
+        self.insert_test_client_entry(profile, region, client, Some(provider));
+    }
+
+    #[cfg(test)]
+    fn insert_test_client_entry(
+        &self,
+        profile: &Profile,
+        region: &str,
+        client: Client,
+        credentials_provider: Option<aws_credential_types::provider::SharedCredentialsProvider>,
+    ) {
         let key = (profile.cache_identity(), region.to_string());
         let mut cache = self
             .clients
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.clients.insert(key.clone(), client);
+        cache.clients.insert(
+            key.clone(),
+            CachedClient {
+                client,
+                credentials_provider,
+            },
+        );
         cache.owners.insert(key, profile.id.clone());
     }
 
@@ -365,6 +433,20 @@ impl S3ClientManager {
     /// Fast path holds only a short read lock; misses build off-lock using
     /// per-`(identity, region, generation)` single-flight coalescing.
     pub async fn get_client_for_region(&self, profile: &Profile, region: &str) -> Result<Client> {
+        self.get_client_with_provider_for_region(profile, region)
+            .await
+            .map(|(client, _)| client)
+    }
+
+    /// Get or create an S3 client together with its retained credentials provider.
+    pub(crate) async fn get_client_with_provider_for_region(
+        &self,
+        profile: &Profile,
+        region: &str,
+    ) -> Result<(
+        Client,
+        Option<aws_credential_types::provider::SharedCredentialsProvider>,
+    )> {
         let identity = profile.cache_identity();
         let key = (identity.clone(), region.to_string());
 
@@ -373,8 +455,8 @@ impl S3ClientManager {
                 .clients
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(client) = cache.clients.get(&key) {
-                return Ok(client.clone());
+            if let Some(cached) = cache.clients.get(&key) {
+                return Ok((cached.client.clone(), cached.credentials_provider.clone()));
             }
             (
                 cache
@@ -406,7 +488,7 @@ impl S3ClientManager {
         let override_region = non_empty_region(Some(region.to_string()));
         let built = cell
             .get_or_init(|| async {
-                self.build_client(profile, override_region)
+                self.build_client_entry(profile, override_region)
                     .await
                     .map_err(|error| error.to_string())
             })
@@ -426,9 +508,9 @@ impl S3ClientManager {
             }
         }
 
-        let client = built.map_err(AppError::S3Error)?;
-        self.store_built_client(profile, key, profile_gen, global_gen, client.clone());
-        Ok(client)
+        let cached = built.map_err(AppError::S3Error)?;
+        self.store_built_client(profile, key, profile_gen, global_gen, cached.clone());
+        Ok((cached.client, cached.credentials_provider))
     }
 
     fn store_built_client(
@@ -437,7 +519,7 @@ impl S3ClientManager {
         key: (String, String),
         observed_profile_gen: u64,
         observed_global_gen: u64,
-        client: Client,
+        cached: CachedClient,
     ) {
         let mut cache = self
             .clients
@@ -469,17 +551,22 @@ impl S3ClientManager {
             cache.clients.remove(&stale);
             cache.owners.remove(&stale);
         }
-        cache.clients.entry(key.clone()).or_insert(client);
+        cache.clients.entry(key.clone()).or_insert(cached);
         cache.owners.insert(key, profile.id.clone());
     }
 
-    /// Build a new S3 client for the given profile.
-    async fn build_client(
+    /// Build a new S3 client + credentials provider entry for the given profile.
+    async fn build_client_entry(
         &self,
         profile: &Profile,
         override_region: Option<String>,
-    ) -> Result<Client> {
-        build_s3_client(profile, override_region).await
+    ) -> Result<CachedClient> {
+        let (client, credentials_provider) =
+            build_s3_client_with_provider(profile, override_region).await?;
+        Ok(CachedClient {
+            client,
+            credentials_provider,
+        })
     }
 
     /// Evicts cached clients, bucket regions, and sorted listings for a
@@ -1179,7 +1266,10 @@ mod tests {
             (p2.cache_identity(), "us-east-1".into()),
             1,
             global_gen,
-            dummy_client("us-east-1"),
+            super::CachedClient {
+                client: dummy_client("us-east-1"),
+                credentials_provider: None,
+            },
         );
         // Late completion of p1 at stale_gen=0 must NOT insert p1 or evict p2.
         manager.store_built_client(
@@ -1187,7 +1277,10 @@ mod tests {
             (p1.cache_identity(), "us-east-1".into()),
             stale_gen,
             global_gen,
-            dummy_client("us-east-1"),
+            super::CachedClient {
+                client: dummy_client("us-east-1"),
+                credentials_provider: None,
+            },
         );
         {
             let cache = manager.clients.read().unwrap();

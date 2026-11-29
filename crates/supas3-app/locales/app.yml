@@ -2143,3 +2143,379 @@ upload.choose_files:
 upload.choose_folder:
   en: Choose Folder to Upload
   zh-CN: 选择要上传的文件夹
+
+action.share_links_ellipsis:
+  en: Share links…
+  zh-CN: 批量分享链接…
+action.batch_properties_ellipsis:
+  en: Batch properties…
+  zh-CN: 批量编辑属性…
+
+bucket.cors_ellipsis:
+  en: CORS rules…
+  zh-CN: CORS 规则…
+bucket.lifecycle_ellipsis:
+  en: Lifecycle rules…
+  zh-CN: 生命周期规则…
+
+tags.section_title:
+  en: Tags
+  zh-CN: 标签
+tags.edit_ellipsis:
+  en: Edit tags…
+  zh-CN: 编辑标签…
+tags.title:
+  en: "Tags — %{name}"
+  zh-CN: "标签 — %{name}"
+tags.empty:
+  en: No tags
+  zh-CN: 无标签
+tags.access_denied:
+  en: Permission denied to read tags.
+  zh-CN: 无权限读取标签。
+tags.unsupported:
+  en: This service does not support object tags.
+  zh-CN: 当前服务不支持对象标签。
+tags.version_mismatch:
+  en: Version changed while reading tags. Refresh to inspect the latest version.
+  zh-CN: 读取标签时对象版本已变化，请刷新后再查看最新版本。
+tags.key:
+  en: Key
+  zh-CN: 键
+tags.value:
+  en: Value
+  zh-CN: 值
+tags.add:
+  en: Add tag
+  zh-CN: 添加标签
+tags.remove:
+  en: Remove
+  zh-CN: 移除
+tags.clear_all:
+  en: Clear all
+  zh-CN: 清空全部
+tags.count:
+  en: "%{used} / %{max} tags"
+  zh-CN: "%{used} / %{max} 个标签"
+tags.pinned_version:
+  en: "Pinned to version %{version}"
+  zh-CN: "已锁定版本 %{version}"
+tags.empty_key:
+  en: Tag key cannot be empty.
+  zh-CN: 标签键不能为空。
+tags.unchanged:
+  en: No tag changes to save.
+  zh-CN: 标签未修改，无需保存。
+tags.changed:
+  en: Tags changed since they were loaded. Close and reopen to review the latest tags before saving.
+  zh-CN: 标签自读取后已被其他操作修改，请重新打开查看最新标签后再保存。
+tags.concurrency_note:
+  en: S3 object tag updates are not atomic; concurrent writes from another client may overwrite changes.
+  zh-CN: S3 对象标签更新不是原子操作；如果其他客户端同时修改，更改可能会互相覆盖。
+tags.concurrency_note_versioned:
+  en: Saving updates only this pinned version; concurrent tag writes on the same version are still non-atomic in S3.
+  zh-CN: 保存仅作用于当前锁定版本；但在 S3 中同一版本的并发标签写入仍非原子操作。
+
+storage_class.change:
+  en: Change storage class…
+  zh-CN: 更改存储类型…
+storage_class.title:
+  en: "Storage class — %{name}"
+  zh-CN: "存储类型 — %{name}"
+storage_class.current:
+  en: Current
+  zh-CN: 当前
+storage_class.presets:
+  en: Common classes
+  zh-CN: 常用存储类型
+storage_class.custom_label:
+  en: Storage class name
+  zh-CN: 存储类型名称
+storage_class.unchanged:
+  en: Choose a different storage class.
+  zh-CN: 请选择不同的存储类型。
+storage_class.changed:
+  en: The object changed since it was shown. Refresh and try again.
+  zh-CN: 对象自展示后已发生变化，请刷新后重试。
+storage_class.cost_warning:
+  en: Changing storage class copies the object in place and may incur transition fees or minimum storage duration charges.
+  zh-CN: 更改存储类型会执行原地复制，可能产生转换请求费用或最低存储时长费用。
+storage_class.concurrency_aws:
+  en: Protected by source and destination ETag checks on Amazon S3.
+  zh-CN: 在 Amazon S3 上受源与目标 ETag 条件校验保护。
+storage_class.concurrency_custom:
+  en: Verified against the object’s source ETag before copying; some S3-compatible services do not support destination-side conditional copy.
+  zh-CN: 复制前会校验源对象 ETag；部分 S3 兼容服务不支持目标端条件复制。
+
+properties.restore_status:
+  en: Archive status
+  zh-CN: 归档状态
+properties.archive_state_archived:
+  en: Archived (restore required)
+  zh-CN: 已归档（需先恢复）
+properties.archive_state_restoring:
+  en: Restoring in progress
+  zh-CN: 正在恢复中
+properties.archive_state_restored:
+  en: Restored copy available
+  zh-CN: 已恢复（临时可读）
+properties.archive_state_restored_until:
+  en: "Restored until %{date}"
+  zh-CN: "已恢复，有效期至 %{date}"
+properties.archive_state_expired:
+  en: "Restore expired (%{date})"
+  zh-CN: "恢复副本已过期（%{date}）"
+properties.restoring:
+  en: This object is currently being restored from archive and cannot be copied yet.
+  zh-CN: 该对象正在从归档恢复，恢复完成前无法执行复制或属性修改。
+properties.restore_expired:
+  en: The temporary restored copy has expired. Restore the object again before changing properties.
+  zh-CN: 该对象的临时恢复副本已过期，需重新恢复后才能修改属性。
+properties.archive_unknown:
+  en: Unable to determine archive restore status safely; in-place copy is disabled.
+  zh-CN: 无法可靠确认归档恢复状态，已禁用原地复制修改。
+
+bucket_config.cors_title:
+  en: "CORS rules — %{name}"
+  zh-CN: "CORS 规则 — %{name}"
+bucket_config.lifecycle_title:
+  en: "Lifecycle rules — %{name}"
+  zh-CN: "生命周期规则 — %{name}"
+bucket_config.cors_unreadable:
+  en: "Couldn’t read bucket CORS configuration. %{detail}"
+  zh-CN: "无法读取存储桶 CORS 配置。%{detail}"
+bucket_config.lifecycle_unreadable:
+  en: "Couldn’t read bucket Lifecycle configuration. %{detail}"
+  zh-CN: "无法读取存储桶生命周期配置。%{detail}"
+bucket_config.cors_saved:
+  en: Bucket CORS configuration saved.
+  zh-CN: 存储桶 CORS 配置已保存。
+bucket_config.cors_removed:
+  en: Bucket CORS configuration removed.
+  zh-CN: 存储桶 CORS 配置已清空。
+bucket_config.lifecycle_saved:
+  en: Bucket Lifecycle configuration saved.
+  zh-CN: 存储桶生命周期配置已保存。
+bucket_config.lifecycle_removed:
+  en: Bucket Lifecycle configuration removed.
+  zh-CN: 存储桶生命周期配置已清空。
+bucket_config.readonly_title:
+  en: Read-only inspection
+  zh-CN: 只读查看模式
+bucket_config.empty_summary:
+  en: No rules configured yet. Pick a template or enter JSON below, or leave empty to clear.
+  zh-CN: 当前尚未配置规则。可套用下方模板或直接输入 JSON，留空保存将清空配置。
+bucket_config.rule_count:
+  en: "%{count} rule(s)"
+  zh-CN: "共 %{count} 条规则"
+bucket_config.more_rules:
+  en: "…and %{count} more rule(s)"
+  zh-CN: "…其余 %{count} 条规则"
+bucket_config.enabled:
+  en: Enabled
+  zh-CN: 已启用
+bucket_config.disabled:
+  en: Disabled
+  zh-CN: 已禁用
+bucket_config.templates:
+  en: Templates
+  zh-CN: 常用模板
+bucket_config.clear:
+  en: Clear JSON
+  zh-CN: 清空内容
+bucket_config.unchanged:
+  en: No configuration changes to save.
+  zh-CN: 配置未修改，无需保存。
+bucket_config.concurrency_note:
+  en: Configuration is re-verified live before saving; saving is blocked if another client modified it meanwhile.
+  zh-CN: 保存前会实时重新校验当前配置；若期间被其他客户端改动，保存将被拒绝。
+bucket_config.tpl_browser_read_only:
+  en: Browser read-only
+  zh-CN: 浏览器只读
+bucket_config.tpl_browser_upload_and_read:
+  en: Browser upload & read
+  zh-CN: 浏览器直传与读取
+bucket_config.tpl_abort_incomplete_mpu_7d:
+  en: Abort incomplete uploads (7d)
+  zh-CN: 7 天清理未完成分片
+bucket_config.tpl_expire_prefix_30d:
+  en: Expire logs/ (30d)
+  zh-CN: 30 天过期 logs/
+bucket_config.tpl_tier_ia_30d_glacier_90d:
+  en: Tier IA (30d) → Glacier (90d)
+  zh-CN: 30 天低频 → 90 天归档
+
+batch.no_files_selected:
+  en: Select at least one file object. Folders are not modified automatically.
+  zh-CN: 请至少选择一个文件对象（不会自动递归修改文件夹）。
+batch.mixed_bucket:
+  en: Batch actions require all selected objects to be in the same connection and bucket.
+  zh-CN: 批量操作要求所选对象位于同一连接和同一存储桶。
+
+share.batch_title:
+  en: "Share links (%{count} files)"
+  zh-CN: "批量分享链接（%{count} 个文件）"
+share.batch_header:
+  en: "%{count} file(s) in %{bucket}"
+  zh-CN: "%{bucket} 中的 %{count} 个文件"
+share.skipped_folders:
+  en: "%{count} selected folder(s) skipped (files only)."
+  zh-CN: "已跳过 %{count} 个所选文件夹（仅处理文件）。"
+share.batch_summary:
+  en: "%{ok} signed, %{failed} failed"
+  zh-CN: "成功 %{ok} 个，失败 %{failed} 个"
+share.more_items:
+  en: "…and %{count} more link(s) (use Copy all or Export)"
+  zh-CN: "…其余 %{count} 条链接（请使用“全部复制”或导出）"
+share.copy_all:
+  en: Copy all
+  zh-CN: 全部复制
+share.export_txt:
+  en: Export .txt…
+  zh-CN: 导出 .txt…
+share.export_csv:
+  en: Export .csv…
+  zh-CN: 导出 .csv…
+share.format_urls:
+  en: URLs only
+  zh-CN: 仅链接
+share.format_key_url:
+  en: Key + URL
+  zh-CN: 键名 + 链接
+share.early_expiry_exact:
+  en: "Current session credentials expire at %{at}; links will stop working after that."
+  zh-CN: "当前会话凭据将于 %{at} 过期，届时链接也会提前失效。"
+share.csv_safety_note:
+  en: CSV cells are formula-neutralized for spreadsheets; TXT export and clipboard keep raw keys and URLs unchanged.
+  zh-CN: 导出 CSV 时会对单元格进行表格公式转义防护；导出 TXT 与剪贴板保留原始键名和 URL。
+share.exported:
+  en: "Saved links to %{path}"
+  zh-CN: "链接已导出到 %{path}"
+share.export_failed:
+  en: "Couldn’t export links. %{detail}"
+  zh-CN: "无法导出链接。%{detail}"
+share.no_objects:
+  en: No signed links available.
+  zh-CN: 没有可导出的已签名链接。
+share.too_many:
+  en: "Selected %{count} files, which exceeds the single-batch limit of %{limit}."
+  zh-CN: "已选择 %{count} 个文件，超过单次批量生成上限（%{limit} 个）。"
+
+batch_props.title:
+  en: "Batch properties (%{count} files)"
+  zh-CN: "批量编辑属性（%{count} 个文件）"
+batch_props.target_count:
+  en: "Target: %{count} selected file(s)"
+  zh-CN: "目标：已选中的 %{count} 个文件"
+batch_props.skipped_folders:
+  en: "%{count} selected folder(s) will be skipped."
+  zh-CN: "将跳过已选中的 %{count} 个文件夹。"
+batch_props.tab_tags:
+  en: Tags
+  zh-CN: 标签
+batch_props.tab_content_type:
+  en: Content-Type
+  zh-CN: Content-Type
+batch_props.tab_storage_class:
+  en: Storage class
+  zh-CN: 存储类型
+batch_props.tab_metadata:
+  en: Metadata
+  zh-CN: 元数据
+batch_props.mode_merge:
+  en: Merge / overwrite keys
+  zh-CN: 合并 / 覆盖键
+batch_props.mode_remove:
+  en: Remove keys
+  zh-CN: 移除指定键
+batch_props.mode_replace:
+  en: Replace all
+  zh-CN: 全部替换
+batch_props.remove_keys_placeholder:
+  en: Comma-separated keys to remove
+  zh-CN: 输入要移除的键名，多个用逗号分隔
+batch_props.remove_keys_required:
+  en: Enter at least one key to remove.
+  zh-CN: 请至少输入一个要移除的键名。
+batch_props.tags_required:
+  en: Add at least one tag to merge.
+  zh-CN: 请至少添加一个要合并的标签。
+batch_props.tags_invalid_key:
+  en: Tag keys cannot contain control characters.
+  zh-CN: 标签键不能包含控制字符。
+batch_props.tags_note:
+  en: Uses S3 Tagging API directly without copying object data (works on archived objects and files over 5 GiB).
+  zh-CN: 直接调用 S3 标签接口，不复制对象内容（支持归档对象及超过 5 GiB 的文件）。
+batch_props.safety_note:
+  en: Copies each object in place while strictly preserving existing headers, tags, ACLs, and encryption. Objects over 5 GiB, archived, or SSE-C encrypted fail safely without modification.
+  zh-CN: 将逐个执行原地复制，并严格保留现有响应头、标签、ACL 与加密设置。超过 5 GiB、已归档或使用 SSE-C 加密的对象会安全跳过报错，不会造成损坏。
+batch_props.meta_empty_key:
+  en: Metadata key cannot be empty.
+  zh-CN: 元数据键不能为空。
+batch_props.meta_required:
+  en: Add at least one metadata entry to merge.
+  zh-CN: 请至少添加一条要合并的元数据。
+batch_props.meta_protected_key:
+  en: "Metadata key “%{key}” is managed by supaS3 or the provider and cannot be edited."
+  zh-CN: "元数据键“%{key}”由 supaS3 或存储服务托管，禁止修改。"
+batch_props.meta_invalid_key:
+  en: "Metadata key “%{key}” must use lowercase ASCII letters, digits, or hyphens."
+  zh-CN: "元数据键“%{key}”只能包含小写 ASCII 字母、数字或连字符。"
+batch_props.meta_invalid_value:
+  en: "Metadata value for “%{key}” must contain printable ASCII characters without line breaks."
+  zh-CN: "元数据“%{key}”的值只能包含可打印 ASCII 字符且不能换行。"
+batch_props.meta_too_large:
+  en: "User metadata size (%{bytes} bytes) exceeds the 2,048-byte S3 limit."
+  zh-CN: "自定义元数据总大小（%{bytes} 字节）超过 S3 的 2,048 字节上限。"
+batch_props.apply:
+  en: "Apply to %{count} file(s)"
+  zh-CN: "应用到 %{count} 个文件"
+batch_props.too_many:
+  en: "Selected %{count} files, which exceeds the single-batch limit of %{limit}."
+  zh-CN: "已选择 %{count} 个文件，超过单次批量修改上限（%{limit} 个）。"
+batch_props.job_name:
+  en: "Batch update (%{count} files)"
+  zh-CN: "批量更新（%{count} 个文件）"
+batch_props.target_tags:
+  en: Update tags
+  zh-CN: 更新标签
+batch_props.target_content_type:
+  en: Update Content-Type
+  zh-CN: 更新 Content-Type
+batch_props.target_storage_class:
+  en: Change storage class
+  zh-CN: 更改存储类型
+batch_props.target_metadata:
+  en: Update metadata
+  zh-CN: 更新元数据
+batch_props.target_properties:
+  en: Update properties
+  zh-CN: 更新属性
+batch_props.started:
+  en: "Started batch update for %{count} file(s). Track progress in the task panel."
+  zh-CN: "已开始批量更新 %{count} 个文件，可在任务面板查看进度。"
+batch_props.summary_done:
+  en: "Updated %{succeeded} file(s)."
+  zh-CN: "已更新 %{succeeded} 个文件。"
+batch_props.summary_done_skipped:
+  en: "Updated %{succeeded}, %{skipped} already matched."
+  zh-CN: "已更新 %{succeeded} 个，%{skipped} 个无需变更。"
+batch_props.summary_partial:
+  en: "Updated %{succeeded}, skipped %{skipped}, %{failed} failed."
+  zh-CN: "成功 %{succeeded} 个，跳过 %{skipped} 个，失败 %{failed} 个。"
+batch_props.summary_cancelled:
+  en: "Cancelled — updated %{succeeded}, skipped %{skipped}, %{failed} failed, %{unstarted} not started."
+  zh-CN: "已取消 — 成功 %{succeeded} 个，跳过 %{skipped} 个，失败 %{failed} 个，未开始 %{unstarted} 个。"
+
+tasks.batch_properties:
+  en: Batch properties
+  zh-CN: 批量属性
+tasks.show_failures:
+  en: "Show %{count} failure(s)"
+  zh-CN: "查看 %{count} 项失败"
+tasks.hide_failures:
+  en: Hide failures
+  zh-CN: 收起失败列表
+tasks.more_failures:
+  en: "…and %{count} more failure(s)"
+  zh-CN: "…其余 %{count} 项失败"

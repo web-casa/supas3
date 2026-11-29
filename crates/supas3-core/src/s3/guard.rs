@@ -86,7 +86,7 @@ impl Protection {
     /// Whether the service itself enforces `If-Match` for this write. Measured:
     /// OSS rejects the header on uploads, COS ignores it on uploads but honours
     /// it on DeleteObject, and generic endpoints ignored it on deletes.
-    fn enforces_if_match(self, operation: Operation) -> bool {
+    pub(crate) fn enforces_if_match(self, operation: Operation) -> bool {
         match self {
             Self::Native => true,
             Self::Custom(WriteGuard::CosForbidOverwrite) => operation == Operation::Delete,
@@ -117,6 +117,12 @@ impl Protection {
 /// Whether `client` enforces `If-Match` on ranged `GetObject` requests.
 pub(crate) fn enforces_conditional_get(client: &Client) -> bool {
     Protection::of(client).enforces_conditional_get()
+}
+
+/// Whether `client` talks to native AWS S3 (no custom endpoint configured in
+/// the profile, environment, or shared AWS config).
+pub(crate) fn is_native_aws(client: &Client) -> bool {
+    Protection::of(client) == Protection::Native
 }
 
 /// Metadata IDrive e2 sets on each object; never written by a client.
@@ -346,7 +352,7 @@ impl Intercept for WriteGuardInterceptor {
         _config: &mut ConfigBag,
     ) -> Result<(), BoxError> {
         let request = context.request_mut();
-        add_content_md5_to_batch_delete(request);
+        ensure_content_md5_for_custom_xml_write(request)?;
         // Reads keep their conditions: every measured service honours
         // If-Match on GET and HEAD.
         let method = request.method().to_string();
@@ -365,7 +371,21 @@ impl Intercept for WriteGuardInterceptor {
                 headers.remove(*internal);
             }
         }
+        let operation = if method == "DELETE" {
+            Operation::Delete
+        } else if method == "PUT" && headers.contains_key("x-amz-copy-source") {
+            Operation::Copy
+        } else {
+            Operation::Put
+        };
         if self.guard == WriteGuard::Conditional {
+            // Conditional endpoints keep `If-None-Match` on PutObject, but none
+            // of them are verified to enforce destination `If-Match` on CopyObject.
+            if operation == Operation::Copy
+                && !Protection::Custom(self.guard).enforces_if_match(operation)
+            {
+                headers.remove("if-match");
+            }
             return Ok(());
         }
         // e2 honours If-None-Match on PutObject; elsewhere it is ignored and
@@ -377,11 +397,6 @@ impl Intercept for WriteGuardInterceptor {
         }
         // Replaced by the ETag comparison in `before_write`, except where the
         // service enforces it itself.
-        let operation = if method == "DELETE" {
-            Operation::Delete
-        } else {
-            Operation::Put
-        };
         if !Protection::Custom(self.guard).enforces_if_match(operation) {
             headers.remove("if-match");
         }
@@ -389,25 +404,49 @@ impl Intercept for WriteGuardInterceptor {
     }
 }
 
-/// OSS, COS and OBS still require `Content-MD5` on DeleteObjects, which the
-/// SDK no longer sends. Every measured service accepts it, so it is added for
-/// all custom endpoints.
-fn add_content_md5_to_batch_delete(request: &mut aws_sdk_s3::config::http::HttpRequest) {
+fn has_query_param(uri: &str, name: &str) -> bool {
+    let Some((_, query)) = uri.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    query.split('&').any(|part| {
+        part == name
+            || part
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
+}
+
+/// OSS, COS, OBS, and other S3-compatible services still require `Content-MD5`
+/// on XML write subresources (`?delete`, `?tagging`, `?cors`, `?lifecycle`),
+/// which modern AWS SDK versions no longer attach automatically. Every measured
+/// service accepts it, so it is injected deterministically on custom endpoints.
+///
+/// Fails closed if the request body is not buffered in memory so a required
+/// `Content-MD5` is never silently omitted.
+fn ensure_content_md5_for_custom_xml_write(
+    request: &mut aws_sdk_s3::config::http::HttpRequest,
+) -> Result<(), BoxError> {
     use md5::Digest;
-    let is_batch_delete = request.method() == "POST"
-        && request.uri().split_once('?').is_some_and(|(_, query)| {
-            query
-                .split('&')
-                .any(|part| part == "delete" || part == "delete=")
-        });
-    if !is_batch_delete || request.headers().contains_key("content-md5") {
-        return;
+    let method = request.method();
+    let uri = request.uri();
+    let needs_md5 = (method == "POST" && has_query_param(uri, "delete"))
+        || (method == "PUT"
+            && (has_query_param(uri, "tagging")
+                || has_query_param(uri, "cors")
+                || has_query_param(uri, "lifecycle")));
+    if !needs_md5 || request.headers().contains_key("content-md5") {
+        return Ok(());
     }
     let Some(body) = request.body().bytes() else {
-        return;
+        return Err(
+            "Cannot compute required Content-MD5 for custom endpoint XML write: request body is not buffered in memory"
+                .into(),
+        );
     };
     let digest = aws_smithy_types::base64::encode(md5::Md5::digest(body));
     request.headers_mut().insert("content-md5", digest);
+    Ok(())
 }
 
 /// Marker stored in an [`aws_sdk_s3::config::http::HttpRequest`]'s extension
@@ -1208,5 +1247,186 @@ mod tests {
             "{}",
             aws_sdk_s3::error::DisplayErrorContext(&err_copy)
         );
+    }
+
+    #[tokio::test]
+    async fn custom_xml_writes_tagging_cors_lifecycle_carry_exact_content_md5() {
+        use aws_sdk_s3::types::{
+            BucketLifecycleConfiguration, CorsConfiguration, CorsRule, ExpirationStatus,
+            LifecycleExpiration, LifecycleRule, Tag, Tagging,
+        };
+        use md5::Digest;
+
+        let (client, server) = client_with(
+            Some(WriteGuard::OssForbidOverwrite),
+            vec![
+                response(200, "", ""),
+                response(200, "", ""),
+                response(200, "", ""),
+            ],
+        )
+        .await;
+
+        client
+            .put_object_tagging()
+            .bucket("b")
+            .key("k")
+            .version_id("v1")
+            .tagging(
+                Tagging::builder()
+                    .tag_set(Tag::builder().key("env").value("prod").build().unwrap())
+                    .build()
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+
+        client
+            .put_bucket_cors()
+            .bucket("b")
+            .cors_configuration(
+                CorsConfiguration::builder()
+                    .cors_rules(
+                        CorsRule::builder()
+                            .allowed_origins("https://example.com")
+                            .allowed_methods("GET")
+                            .build()
+                            .unwrap(),
+                    )
+                    .build()
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+
+        client
+            .put_bucket_lifecycle_configuration()
+            .bucket("b")
+            .lifecycle_configuration(
+                BucketLifecycleConfiguration::builder()
+                    .rules(
+                        LifecycleRule::builder()
+                            .status(ExpirationStatus::Enabled)
+                            .expiration(LifecycleExpiration::builder().days(30).build())
+                            .build()
+                            .unwrap(),
+                    )
+                    .build()
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        for req in &requests {
+            let body = req.split_once("\r\n\r\n").unwrap().1;
+            let expected = aws_smithy_types::base64::encode(md5::Md5::digest(body.as_bytes()));
+            assert_eq!(
+                header(req, "content-md5"),
+                Some(expected.as_str()),
+                "request missing/wrong Content-MD5: {req}"
+            );
+        }
+        assert!(request_target(&requests[0]).contains("tagging"));
+        assert!(request_target(&requests[0]).contains("versionId=v1"));
+        assert!(request_target(&requests[1]).contains("cors"));
+        assert!(request_target(&requests[2]).contains("lifecycle"));
+    }
+
+    #[test]
+    fn content_md5_helper_preserves_existing_header_matches_exact_query_and_fails_closed_on_stream()
+    {
+        use aws_sdk_s3::config::http::HttpRequest;
+        use aws_smithy_types::body::SdkBody;
+
+        // Exact query parameter matching avoids substring false positives.
+        assert!(has_query_param("/b/k?tagging&versionId=1", "tagging"));
+        assert!(has_query_param("/b?cors=", "cors"));
+        assert!(has_query_param("/b?x=1&lifecycle", "lifecycle"));
+        assert!(!has_query_param("/b?prefix=cors", "cors"));
+        assert!(!has_query_param("/b?mytagging=1", "tagging"));
+        assert!(!has_query_param("/b/lifecycle", "lifecycle"));
+
+        // Preserves an already-supplied Content-MD5 header untouched.
+        let mut req = HttpRequest::new(SdkBody::from("<CORSConfiguration/>"));
+        req.set_method("PUT").unwrap();
+        req.set_uri("https://s3.example.com/b?cors").unwrap();
+        req.headers_mut().insert("content-md5", "PREEXISTING==");
+        ensure_content_md5_for_custom_xml_write(&mut req).unwrap();
+        assert_eq!(req.headers().get("content-md5"), Some("PREEXISTING=="));
+
+        // Non-matching query parameter gets no Content-MD5.
+        let mut non_matching = HttpRequest::new(SdkBody::from("hello"));
+        non_matching.set_method("PUT").unwrap();
+        non_matching
+            .set_uri("https://s3.example.com/b/k?prefix=tagging")
+            .unwrap();
+        ensure_content_md5_for_custom_xml_write(&mut non_matching).unwrap();
+        assert_eq!(non_matching.headers().get("content-md5"), None);
+
+        // Non-in-memory streaming body MUST fail closed rather than silently omitting Content-MD5.
+        let mut streaming = HttpRequest::new(SdkBody::taken());
+        streaming.set_method("PUT").unwrap();
+        streaming
+            .set_uri("https://s3.example.com/b/k?tagging")
+            .unwrap();
+        let err = ensure_content_md5_for_custom_xml_write(&mut streaming).unwrap_err();
+        assert!(
+            err.to_string().contains("Content-MD5"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_object_destination_if_match_kept_on_native_and_stripped_on_custom_endpoints() {
+        let copy_xml = "<CopyObjectResult><ETag>\"new\"</ETag></CopyObjectResult>";
+
+        let (native, native_server) = client_with(None, vec![response(200, "", copy_xml)]).await;
+        native
+            .copy_object()
+            .bucket("b")
+            .key("k")
+            .copy_source("b/k")
+            .if_match("\"expected\"")
+            .copy_source_if_match("\"expected\"")
+            .send()
+            .await
+            .unwrap();
+        let native_reqs = native_server.await.unwrap();
+        assert_eq!(header(&native_reqs[0], "if-match"), Some("\"expected\""));
+        assert_eq!(
+            header(&native_reqs[0], "x-amz-copy-source-if-match"),
+            Some("\"expected\"")
+        );
+
+        for guard in [
+            WriteGuard::Conditional,
+            WriteGuard::OssForbidOverwrite,
+            WriteGuard::CosForbidOverwrite,
+            WriteGuard::CheckFirst,
+        ] {
+            let (custom, server) =
+                client_with(Some(guard), vec![response(200, "", copy_xml)]).await;
+            custom
+                .copy_object()
+                .bucket("b")
+                .key("k")
+                .copy_source("b/k")
+                .if_match("\"expected\"")
+                .copy_source_if_match("\"expected\"")
+                .send()
+                .await
+                .unwrap();
+            let reqs = server.await.unwrap();
+            assert_eq!(
+                header(&reqs[0], "if-match"),
+                None,
+                "custom guard {guard:?} must strip unsupported destination If-Match on CopyObject"
+            );
+        }
     }
 }

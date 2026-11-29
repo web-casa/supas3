@@ -2,6 +2,9 @@
 
 use super::{Side, Workspace, FORM_WIDTH, WIDE_WIDTH};
 use crate::app_state::AppBackend;
+use crate::bucket_config_view::{
+    BucketConfigDialog, BucketConfigEvent, BucketConfigKind, InitialBucketConfig,
+};
 use crate::bucket_views::{BucketEvent, CreateBucketDialog, DeleteBucketDialog, PolicyDialog};
 use crate::connection::Service;
 use crate::location::Location;
@@ -368,6 +371,151 @@ impl Workspace {
                 let title: SharedString = t!("policy.title", name = bucket.as_str())
                     .into_owned()
                     .into();
+                let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |modal, _, cx| {
+                    let busy = dialog.read(cx).is_busy();
+                    modal
+                        .title(title.clone())
+                        .width(width)
+                        .keyboard(!busy)
+                        .overlay_closable(!busy)
+                        .close_button(!busy)
+                        .on_ok(|_, _, _| false)
+                        .child(dialog.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Reads a bucket's CORS or Lifecycle configuration and opens it in the
+    /// lossless editor (or read-only inspector when unknown fields/XML exist).
+    pub(super) fn show_bucket_config(
+        &mut self,
+        profile_id: String,
+        bucket: String,
+        kind: BucketConfigKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(requests) = AppBackend::requests(cx) else {
+            let message = t!("error.backend_stopped").into_owned();
+            Self::notify(NotificationType::Error, message, window, cx);
+            return;
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let initial = match kind {
+                BucketConfigKind::Cors => requests
+                    .bucket_cors(profile_id.clone(), bucket.clone())
+                    .await
+                    .map(InitialBucketConfig::Cors),
+                BucketConfigKind::Lifecycle => requests
+                    .bucket_lifecycle(profile_id.clone(), bucket.clone())
+                    .await
+                    .map(InitialBucketConfig::Lifecycle),
+            };
+            let _ = cx.update(|window, cx| {
+                let initial = match initial {
+                    Ok(config) => config,
+                    Err(error) => {
+                        let key = match kind {
+                            BucketConfigKind::Cors => "bucket_config.cors_unreadable",
+                            BucketConfigKind::Lifecycle => "bucket_config.lifecycle_unreadable",
+                        };
+                        let message = t!(key, detail = brief_error(&error)).into_owned();
+                        Self::notify(NotificationType::Error, message, window, cx);
+                        return;
+                    }
+                };
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let dialog = cx.new(|cx| BucketConfigDialog::new(initial, window, cx));
+                let requests = requests.clone();
+                let subscription_dialog = dialog.clone();
+                let (profile_id, bucket2) = (profile_id.clone(), bucket.clone());
+                window
+                    .subscribe(
+                        &subscription_dialog,
+                        cx,
+                        move |dialog, event: &BucketConfigEvent, window, cx| {
+                            let BucketConfigEvent::Save {
+                                kind,
+                                config_json,
+                                expected,
+                            } = event;
+                            let removing = config_json.is_none();
+                            let (requests, kind, config_json, expected, profile_id, bucket) = (
+                                requests.clone(),
+                                *kind,
+                                config_json.clone(),
+                                expected.clone(),
+                                profile_id.clone(),
+                                bucket2.clone(),
+                            );
+                            let dialog = dialog.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let result = match kind {
+                                        BucketConfigKind::Cors => {
+                                            requests
+                                                .put_bucket_cors(
+                                                    profile_id,
+                                                    bucket,
+                                                    config_json,
+                                                    expected,
+                                                )
+                                                .await
+                                        }
+                                        BucketConfigKind::Lifecycle => {
+                                            requests
+                                                .put_bucket_lifecycle(
+                                                    profile_id,
+                                                    bucket,
+                                                    config_json,
+                                                    expected,
+                                                )
+                                                .await
+                                        }
+                                    };
+                                    let _ = cx.update(|window, cx| match result {
+                                        Ok(()) => {
+                                            window.close_dialog(cx);
+                                            let key = match (kind, removing) {
+                                                (BucketConfigKind::Cors, false) => {
+                                                    "bucket_config.cors_saved"
+                                                }
+                                                (BucketConfigKind::Cors, true) => {
+                                                    "bucket_config.cors_removed"
+                                                }
+                                                (BucketConfigKind::Lifecycle, false) => {
+                                                    "bucket_config.lifecycle_saved"
+                                                }
+                                                (BucketConfigKind::Lifecycle, true) => {
+                                                    "bucket_config.lifecycle_removed"
+                                                }
+                                            };
+                                            Self::notify(
+                                                NotificationType::Success,
+                                                t!(key).into_owned(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        Err(error) => {
+                                            dialog.update(cx, |dialog, cx| dialog.failed(error, cx))
+                                        }
+                                    });
+                                })
+                                .detach();
+                        },
+                    )
+                    .detach();
+                let title_key = match kind {
+                    BucketConfigKind::Cors => "bucket_config.cors_title",
+                    BucketConfigKind::Lifecycle => "bucket_config.lifecycle_title",
+                };
+                let title: SharedString = t!(title_key, name = bucket.as_str()).into_owned().into();
                 let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
                 window.open_dialog(cx, move |modal, _, cx| {
                     let busy = dialog.read(cx).is_busy();

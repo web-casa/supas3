@@ -8,13 +8,12 @@ use crate::entries_table::RowAction;
 use crate::error_details::ErrorDetails;
 use crate::listing::{format_modified, format_size, Entry};
 use crate::location::Location;
-use crate::object_actions::{
-    access_of, brief_error, needs_restore, Access, Grant, ObjectRef, CONTENT_TYPE_LIMIT,
-};
+use crate::object_actions::{access_of, brief_error, Access, Grant, ObjectRef, CONTENT_TYPE_LIMIT};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
 };
@@ -23,7 +22,10 @@ use gpui_kit::*;
 use rust_i18n::t;
 use std::time::Duration;
 use supas3_core::commands::bucket_admin::Versioning;
-use supas3_core::commands::operations::{ObjectMetadata, ObjectPermissions, SeenProperties};
+use supas3_core::commands::operations::{
+    classify_archive_state_now, ArchiveState, ObjectMetadata, ObjectPermissions, ObjectTag,
+    ObjectTags, SeenProperties,
+};
 
 /// How long the selection must stay on an object before it is asked about,
 /// so moving through a list does not send a request per row.
@@ -67,6 +69,16 @@ pub enum DetailsEvent {
         profile_id: String,
         bucket: String,
     },
+    /// Show and edit a bucket's CORS configuration.
+    EditCors {
+        profile_id: String,
+        bucket: String,
+    },
+    /// Show and edit a bucket's Lifecycle configuration.
+    EditLifecycle {
+        profile_id: String,
+        bucket: String,
+    },
     /// Give every object under a folder this ACL.
     FolderAccess {
         profile_id: String,
@@ -78,6 +90,28 @@ pub enum DetailsEvent {
     EditMetadata {
         object: ObjectRef,
         seen: SeenProperties,
+    },
+    /// Change the object's storage class in place.
+    ChangeStorageClass {
+        object: ObjectRef,
+        name: String,
+        seen: SeenProperties,
+    },
+    /// Edit the object's S3 tags, pinning `version_id` when versioned.
+    EditTags {
+        object: ObjectRef,
+        tags: Vec<ObjectTag>,
+        version_id: Option<String>,
+    },
+    /// Generate presigned links for multiple explicitly selected objects.
+    ShareMany {
+        objects: Vec<ObjectRef>,
+        skipped_folders: usize,
+    },
+    /// Batch edit tags or properties across explicitly selected objects.
+    BatchProperties {
+        objects: Vec<ObjectRef>,
+        skipped_folders: usize,
     },
     /// Give the object this ACL; it now reads as `current`, and has the
     /// ETag, if one was read.
@@ -125,7 +159,14 @@ impl Permissions {
 enum Metadata {
     None,
     Loading,
-    Loaded(ObjectMetadata),
+    Loaded(Box<ObjectMetadata>),
+    Failed(String),
+}
+
+enum Tags {
+    None,
+    Loading,
+    Loaded(ObjectTags),
     Failed(String),
 }
 
@@ -138,6 +179,7 @@ pub struct DetailsPanel {
     connection: Option<ConnectionInfo>,
     metadata: Metadata,
     permissions: Permissions,
+    tags: Tags,
     /// A bucket's versioning, read for a bucket shown.
     versioning: Option<Result<Versioning, String>>,
     /// Counts subjects shown; an answer about an earlier one is dropped.
@@ -155,6 +197,7 @@ impl DetailsPanel {
             connection: None,
             metadata: Metadata::None,
             permissions: Permissions::None,
+            tags: Tags::None,
             versioning: None,
             generation: 0,
         }
@@ -203,6 +246,7 @@ impl DetailsPanel {
         let generation = self.generation;
         self.metadata = Metadata::None;
         self.permissions = Permissions::None;
+        self.tags = Tags::None;
         self.versioning = None;
         if let Some(Subject::Bucket { profile_id, bucket }) = &self.subject {
             let (profile_id, bucket) = (profile_id.clone(), bucket.clone());
@@ -229,39 +273,68 @@ impl DetailsPanel {
         if let Some(Subject::Object { object, .. }) = &self.subject {
             self.metadata = Metadata::Loading;
             self.permissions = Permissions::Loading;
+            self.tags = Tags::Loading;
             let object = object.clone();
             let custom_endpoint = self
                 .connection
                 .as_ref()
                 .is_some_and(|connection| connection.endpoint.is_some());
             if let Some(requests) = AppBackend::requests(cx) {
+                // Wait once for selection to settle, then dispatch properties,
+                // permissions, and tags concurrently as three independent tasks
+                // so a slow endpoint never blocks faster sections from rendering.
                 cx.spawn(async move |panel, cx| {
                     cx.background_executor().timer(settle).await;
-                    let current = panel
-                        .read_with(cx, |panel, _| panel.generation == generation)
-                        .unwrap_or(false);
-                    if !current {
-                        return;
-                    }
-                    let result = requests.object_properties(object.clone()).await;
                     let _ = panel.update(cx, |panel, cx| {
-                        if panel.generation == generation {
-                            panel.metadata = match result {
-                                Ok(metadata) => Metadata::Loaded(metadata),
-                                Err(error) => Metadata::Failed(error),
-                            };
-                            cx.notify();
+                        if panel.generation != generation {
+                            return;
                         }
-                    });
-                    let result = requests.object_permissions(object).await;
-                    let _ = panel.update(cx, |panel, cx| {
-                        if panel.generation == generation {
-                            panel.permissions = match result {
-                                Ok(permissions) => Permissions::from(permissions, custom_endpoint),
-                                Err(error) => Permissions::Failed(error),
-                            };
-                            cx.notify();
-                        }
+                        let (req_meta, obj_meta) = (requests.clone(), object.clone());
+                        cx.spawn(async move |panel, cx| {
+                            let result = req_meta.object_properties(obj_meta).await;
+                            let _ = panel.update(cx, |panel, cx| {
+                                if panel.generation == generation {
+                                    panel.metadata = match result {
+                                        Ok(metadata) => Metadata::Loaded(Box::new(metadata)),
+                                        Err(error) => Metadata::Failed(error),
+                                    };
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+
+                        let (req_perm, obj_perm) = (requests.clone(), object.clone());
+                        cx.spawn(async move |panel, cx| {
+                            let result = req_perm.object_permissions(obj_perm).await;
+                            let _ = panel.update(cx, |panel, cx| {
+                                if panel.generation == generation {
+                                    panel.permissions = match result {
+                                        Ok(permissions) => {
+                                            Permissions::from(permissions, custom_endpoint)
+                                        }
+                                        Err(error) => Permissions::Failed(error),
+                                    };
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+
+                        let (req_tags, obj_tags) = (requests.clone(), object.clone());
+                        cx.spawn(async move |panel, cx| {
+                            let result = req_tags.object_tags(obj_tags, None).await;
+                            let _ = panel.update(cx, |panel, cx| {
+                                if panel.generation == generation {
+                                    panel.tags = match result {
+                                        Ok(tags) => Tags::Loaded(tags),
+                                        Err(error) => Tags::Failed(error),
+                                    };
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
                     });
                 })
                 .detach();
@@ -323,6 +396,7 @@ impl DetailsPanel {
             etag,
             content_type: metadata.content_type.clone(),
             metadata: metadata.user_metadata.clone(),
+            storage_class: metadata.storage_class.clone(),
             last_modified: metadata.last_modified.clone(),
         };
         let object = object.clone();
@@ -334,7 +408,142 @@ impl DetailsPanel {
         })))
     }
 
-    /// A bucket's versioning with the choice to change it, and its policy.
+    /// The storage class's change button, subject to the same copy/archive guards.
+    fn storage_class_button(
+        &self,
+        object: &ObjectRef,
+        name: &str,
+        metadata: &ObjectMetadata,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        let etag = metadata.e_tag.clone()?;
+        let size = u64::try_from(metadata.size).ok()?;
+        let button = Button::new("details-storage-class")
+            .small()
+            .outline()
+            .label(t!("storage_class.change").into_owned());
+        if let Some(refusal) = copy_refusal(size, metadata) {
+            return Some(button.disabled(true).tooltip(refusal));
+        }
+        let seen = SeenProperties {
+            etag,
+            content_type: metadata.content_type.clone(),
+            metadata: metadata.user_metadata.clone(),
+            storage_class: metadata.storage_class.clone(),
+            last_modified: metadata.last_modified.clone(),
+        };
+        let (object, name) = (object.clone(), name.to_string());
+        Some(button.on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(DetailsEvent::ChangeStorageClass {
+                object: object.clone(),
+                name: name.clone(),
+                seen: seen.clone(),
+            });
+        })))
+    }
+
+    /// Renders the object's S3 tags section with edit entry.
+    fn render_tags(&self, object: &ObjectRef, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let heading = div()
+            .text_sm()
+            .font_semibold()
+            .child(t!("tags.section_title").into_owned());
+        let metadata_version = match &self.metadata {
+            Metadata::Loaded(m) => m.version_id.clone(),
+            _ => None,
+        };
+        match &self.tags {
+            Tags::None => div().into_any_element(),
+            Tags::Loading => v_flex()
+                .gap_1()
+                .child(heading)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(t!("view.loading").into_owned()),
+                )
+                .into_any_element(),
+            Tags::Failed(error) => v_flex()
+                .gap_1()
+                .child(heading)
+                .child(ErrorDetails::new("tags-load-error", error.clone()))
+                .into_any_element(),
+            Tags::Loaded(loaded) => match loaded.status.as_str() {
+                "available" => {
+                    let metadata_loading = matches!(self.metadata, Metadata::Loading);
+                    let version_mismatch = loaded.version_id.is_some()
+                        && metadata_version.is_some()
+                        && loaded.version_id != metadata_version;
+                    let pinned_version = loaded.version_id.clone().or(metadata_version);
+                    let tags_vec = loaded.tags.clone();
+                    let obj = object.clone();
+                    let edit_btn = Button::new("details-edit-tags")
+                        .small()
+                        .outline()
+                        .label(t!("tags.edit_ellipsis").into_owned())
+                        .disabled(metadata_loading || version_mismatch)
+                        .when(version_mismatch, |b| {
+                            b.tooltip(t!("tags.version_mismatch").into_owned())
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(DetailsEvent::EditTags {
+                                object: obj.clone(),
+                                tags: tags_vec.clone(),
+                                version_id: pinned_version.clone(),
+                            });
+                        }));
+                    v_flex()
+                        .gap_2()
+                        .child(heading)
+                        .when(loaded.tags.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(t!("tags.empty").into_owned()),
+                            )
+                        })
+                        .when(!loaded.tags.is_empty(), |this| {
+                            this.child(h_flex().flex_wrap().gap_1().children(
+                                loaded.tags.iter().map(|tag| {
+                                    Tag::new()
+                                        .with_variant(TagVariant::Secondary)
+                                        .child(format!("{} = {}", tag.key, tag.value))
+                                }),
+                            ))
+                        })
+                        .child(h_flex().child(edit_btn))
+                        .into_any_element()
+                }
+                "unsupported" => v_flex()
+                    .gap_1()
+                    .child(heading)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .whitespace_normal()
+                            .child(t!("tags.unsupported").into_owned()),
+                    )
+                    .into_any_element(),
+                _ => v_flex()
+                    .gap_1()
+                    .child(heading)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .whitespace_normal()
+                            .child(t!("tags.access_denied").into_owned()),
+                    )
+                    .into_any_element(),
+            },
+        }
+    }
+
+    /// A bucket's versioning with the choice to change it, and its policy / CORS / Lifecycle.
     fn render_bucket(&self, profile_id: &str, bucket: &str, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let event = |enabled: bool| DetailsEvent::SetVersioning {
@@ -369,6 +578,14 @@ impl DetailsPanel {
             profile_id: profile_id.to_string(),
             bucket: bucket.to_string(),
         };
+        let cors = DetailsEvent::EditCors {
+            profile_id: profile_id.to_string(),
+            bucket: bucket.to_string(),
+        };
+        let lifecycle = DetailsEvent::EditLifecycle {
+            profile_id: profile_id.to_string(),
+            bucket: bucket.to_string(),
+        };
         v_flex()
             .gap_2()
             .child(
@@ -397,6 +614,20 @@ impl DetailsPanel {
                             .outline()
                             .label(t!("bucket.policy_ellipsis").into_owned())
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(policy.clone()))),
+                    )
+                    .child(
+                        Button::new("bucket-cors")
+                            .small()
+                            .outline()
+                            .label(t!("bucket.cors_ellipsis").into_owned())
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(cors.clone()))),
+                    )
+                    .child(
+                        Button::new("bucket-lifecycle")
+                            .small()
+                            .outline()
+                            .label(t!("bucket.lifecycle_ellipsis").into_owned())
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(lifecycle.clone()))),
                     ),
             )
             .into_any_element()
@@ -594,14 +825,45 @@ impl DetailsPanel {
 }
 
 /// Why an object cannot be copied onto itself to change its properties
-/// here, if it cannot.
+/// here, if it cannot. Uses the shared `supas3-core` archive classifier.
 fn copy_refusal(size: u64, metadata: &ObjectMetadata) -> Option<String> {
     if size > CONTENT_TYPE_LIMIT {
-        Some(t!("properties.too_large").into_owned())
-    } else if needs_restore(metadata.storage_class.as_deref()) {
-        Some(t!("properties.archived").into_owned())
-    } else {
-        None
+        return Some(t!("properties.too_large").into_owned());
+    }
+    let state = classify_archive_state_now(
+        metadata.storage_class.as_deref(),
+        metadata.archive_status.as_deref(),
+        metadata.restore_status.as_deref(),
+    );
+    match state {
+        ArchiveState::NotArchived | ArchiveState::Restored { .. } => None,
+        ArchiveState::Archived => Some(t!("properties.archived").into_owned()),
+        ArchiveState::Restoring => Some(t!("properties.restoring").into_owned()),
+        ArchiveState::RestoreExpired { .. } => Some(t!("properties.restore_expired").into_owned()),
+        ArchiveState::Unknown(_) => Some(t!("properties.archive_unknown").into_owned()),
+    }
+}
+
+fn archive_status_label(metadata: &ObjectMetadata) -> Option<String> {
+    let state = classify_archive_state_now(
+        metadata.storage_class.as_deref(),
+        metadata.archive_status.as_deref(),
+        metadata.restore_status.as_deref(),
+    );
+    match state {
+        ArchiveState::NotArchived => None,
+        ArchiveState::Archived => Some(t!("properties.archive_state_archived").into_owned()),
+        ArchiveState::Restoring => Some(t!("properties.archive_state_restoring").into_owned()),
+        ArchiveState::Restored {
+            expires_at: Some(exp),
+        } => Some(t!("properties.archive_state_restored_until", date = exp).into_owned()),
+        ArchiveState::Restored { expires_at: None } => {
+            Some(t!("properties.archive_state_restored").into_owned())
+        }
+        ArchiveState::RestoreExpired { expired_at } => {
+            Some(t!("properties.archive_state_expired", date = expired_at).into_owned())
+        }
+        ArchiveState::Unknown(detail) => Some(detail),
     }
 }
 
@@ -707,6 +969,8 @@ impl Render for DetailsPanel {
                 count,
                 size,
                 unsized_rows,
+                objects,
+                skipped_folders,
             }) => {
                 let mut items = list()
                     .item(
@@ -726,7 +990,63 @@ impl Render for DetailsPanel {
                         1,
                     );
                 }
-                items.into_any_element()
+                let share_objects = objects.clone();
+                let batch_objects = objects.clone();
+                v_flex()
+                    .gap_3()
+                    .child(items)
+                    .when(!objects.is_empty(), |this| {
+                        this.child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("details-batch-share")
+                                                .small()
+                                                .outline()
+                                                .label(
+                                                    t!("action.share_links_ellipsis").into_owned(),
+                                                )
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(DetailsEvent::ShareMany {
+                                                        objects: share_objects.clone(),
+                                                        skipped_folders,
+                                                    });
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("details-batch-props")
+                                                .small()
+                                                .outline()
+                                                .label(
+                                                    t!("action.batch_properties_ellipsis")
+                                                        .into_owned(),
+                                                )
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(DetailsEvent::BatchProperties {
+                                                        objects: batch_objects.clone(),
+                                                        skipped_folders,
+                                                    });
+                                                })),
+                                        ),
+                                )
+                                .when(skipped_folders > 0, |this| {
+                                    this.child(
+                                        div().text_xs().text_color(muted).child(
+                                            t!(
+                                                "batch_props.skipped_folders",
+                                                count = skipped_folders
+                                            )
+                                            .into_owned(),
+                                        ),
+                                    )
+                                }),
+                        )
+                    })
+                    .into_any_element()
             }
             Some(Subject::Bucket { profile_id, bucket }) => {
                 let mut items = list().item(
@@ -908,6 +1228,13 @@ impl Render for DetailsPanel {
                                 1,
                             )
                             .item("ETag", etag_el, 1);
+                        if let Some(restore_label) = archive_status_label(metadata) {
+                            items = items.item(
+                                t!("properties.restore_status").into_owned(),
+                                restore_label,
+                                1,
+                            );
+                        }
                         let mut user: Vec<_> = metadata.user_metadata.iter().collect();
                         user.sort();
                         for (idx, (name, value)) in user.into_iter().enumerate() {
@@ -918,11 +1245,20 @@ impl Render for DetailsPanel {
                             );
                         }
                         let change = self.content_type_button(&object, &entry.name, metadata, cx);
+                        let storage_class_btn =
+                            self.storage_class_button(&object, &entry.name, metadata, cx);
                         let edit = self.metadata_button(&object, metadata, cx);
                         v_flex()
                             .gap_2()
                             .child(items)
-                            .child(h_flex().flex_wrap().gap_1().children(change).children(edit))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(change)
+                                    .children(storage_class_btn)
+                                    .children(edit),
+                            )
                             .into_any_element()
                     }
                     Metadata::Failed(error) => {
@@ -979,9 +1315,8 @@ impl Render for DetailsPanel {
                     .when(matches!(self.metadata, Metadata::Loading), |this| {
                         this.child(note(t!("view.loading").into_owned()))
                     })
-                    .when(!matches!(self.metadata, Metadata::Loading), |this| {
-                        this.child(self.render_access(&object, cx))
-                    })
+                    .child(self.render_tags(&object, cx))
+                    .child(self.render_access(&object, cx))
                     .into_any_element()
             }
         };
@@ -1032,5 +1367,172 @@ impl Render for DetailsPanel {
                     .p_3()
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{archive_status_label, copy_refusal, DetailsEvent, DetailsPanel};
+    use crate::details::Subject;
+    use crate::location::Location;
+    use crate::object_actions::ObjectRef;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        div, px, size, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _,
+        Point, Render, Styled as _, Subscription, TestAppContext, Window, WindowBounds,
+        WindowOptions,
+    };
+    use std::collections::HashMap;
+    use supas3_core::commands::operations::ObjectMetadata;
+
+    fn sample_meta(
+        storage_class: Option<&str>,
+        archive_status: Option<&str>,
+        restore_status: Option<&str>,
+    ) -> ObjectMetadata {
+        ObjectMetadata {
+            key: "a.bin".into(),
+            size: 100,
+            last_modified: None,
+            content_type: Some("application/octet-stream".into()),
+            e_tag: Some("\"abc\"".into()),
+            storage_class: storage_class.map(str::to_string),
+            user_metadata: HashMap::new(),
+            server_side_encryption: None,
+            version_id: None,
+            restore_status: restore_status.map(str::to_string),
+            archive_status: archive_status.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn copy_refusal_and_archive_label_follow_unified_classifier() {
+        let std = sample_meta(Some("STANDARD"), None, None);
+        assert!(copy_refusal(100, &std).is_none());
+        assert!(archive_status_label(&std).is_none());
+
+        let archived = sample_meta(Some("GLACIER"), None, None);
+        assert!(copy_refusal(100, &archived).is_some());
+        assert!(archive_status_label(&archived).is_some());
+
+        let int_archived = sample_meta(Some("INTELLIGENT_TIERING"), Some("ARCHIVE_ACCESS"), None);
+        assert!(copy_refusal(100, &int_archived).is_some());
+        assert!(archive_status_label(&int_archived).is_some());
+
+        let restoring = sample_meta(Some("GLACIER"), None, Some(r#"ongoing-request="true""#));
+        assert!(copy_refusal(100, &restoring).is_some());
+        assert!(archive_status_label(&restoring).is_some());
+
+        let restored = sample_meta(
+            Some("GLACIER"),
+            None,
+            Some(r#"ongoing-request="false", expiry-date="Thu, 31 Dec 2099 00:00:00 GMT""#),
+        );
+        assert!(copy_refusal(100, &restored).is_none());
+        assert!(archive_status_label(&restored)
+            .unwrap()
+            .contains("31 Dec 2099"));
+
+        let expired = sample_meta(
+            Some("GLACIER"),
+            None,
+            Some(r#"ongoing-request="false", expiry-date="Wed, 01 Jan 2020 00:00:00 GMT""#),
+        );
+        assert!(copy_refusal(100, &expired).is_some());
+        assert!(archive_status_label(&expired).is_some());
+    }
+
+    struct Host {
+        panel: Entity<DetailsPanel>,
+        events: Vec<&'static str>,
+        _sub: Subscription,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.panel.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn details_panel_many_selection_triggers_batch_events(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, host) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(360.), px(640.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |_, cx| {
+                cx.new(|cx| {
+                    let panel = cx.new(DetailsPanel::new);
+                    let sub = cx.subscribe(&panel, |host: &mut Host, _, event, _| match event {
+                        DetailsEvent::ShareMany {
+                            objects,
+                            skipped_folders,
+                        } => {
+                            assert_eq!(objects.len(), 2);
+                            assert_eq!(*skipped_folders, 1);
+                            host.events.push("share_many");
+                        }
+                        DetailsEvent::BatchProperties {
+                            objects,
+                            skipped_folders,
+                        } => {
+                            assert_eq!(objects.len(), 2);
+                            assert_eq!(*skipped_folders, 1);
+                            host.events.push("batch_props");
+                        }
+                        _ => {}
+                    });
+                    Host {
+                        panel,
+                        events: Vec::new(),
+                        _sub: sub,
+                    }
+                })
+            })
+            .expect("open test window")
+        });
+
+        let objs = vec![
+            ObjectRef {
+                profile_id: "p1".into(),
+                bucket: "b1".into(),
+                key: "dir/a.txt".into(),
+            },
+            ObjectRef {
+                profile_id: "p1".into(),
+                bucket: "b1".into(),
+                key: "dir/b.txt".into(),
+            },
+        ];
+        cx.update_window(window, |_, window, cx| {
+            let panel = host.read(cx).panel.clone();
+            panel.update(cx, |panel, cx| {
+                panel.show(
+                    Location::objects("p1", "b1", "dir/"),
+                    Subject::Many {
+                        count: 3,
+                        size: 42,
+                        unsized_rows: 1,
+                        objects: objs,
+                        skipped_folders: 1,
+                    },
+                    None,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            window.click("details-batch-share", cx);
+            window.click("details-batch-props", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(host.read(cx).events, ["share_many", "batch_props"]);
+        });
     }
 }

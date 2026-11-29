@@ -1554,6 +1554,7 @@ fn properties_work_end_to_end_on_real_storage() {
                 etag: metadata.e_tag.clone().unwrap_or_default(),
                 content_type: metadata.content_type.clone(),
                 metadata: metadata.user_metadata.clone(),
+                storage_class: metadata.storage_class.clone(),
                 last_modified: metadata.last_modified.clone(),
             }
         };
@@ -2255,6 +2256,481 @@ fn file_operations_work_end_to_end_on_real_storage() {
         };
         steps.push(("delete", deleted));
         let _ = requests.delete_profile(profile.id).await;
+        steps
+    });
+    drop(backend);
+    let _ = std::fs::remove_dir_all(config);
+    let _ = std::fs::remove_dir_all(work);
+    for (step, result) in &report {
+        println!("{step}: {}", if result.is_ok() { "ok" } else { "FAILED" });
+    }
+    let failed: Vec<_> = report
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Phase 4 end-to-end test against real storage (MinIO / S3-compatible):
+/// - Object Tags CRUD + empty-tag delete + conflict check (exercises custom-endpoint Content-MD5)
+/// - Bucket Lifecycle put/get/conflict/delete + raw-XML lossless verification (+ CORS probe)
+/// - Batch presigned URLs with unified X-Amz-Date and real HTTP GET verification
+/// - Batch tag merge/remove and batch Content-Type CopyObject preserving metadata & tags
+#[test]
+#[ignore]
+fn phase4_work_end_to_end_on_real_storage() {
+    let _serial = one_backend_at_a_time();
+    use crate::connection::{Draft, Service};
+    use crate::object_actions::ObjectRef;
+    use crate::tasks::{EventQueue, Tasks};
+    use crate::transfer_plan::{plan, plan_deletion};
+    use std::collections::HashMap;
+    use std::sync::{atomic::AtomicBool, Arc};
+    use supas3_core::commands::bucket_config::{
+        lifecycle_templates, BucketConfigRead, ExpectedBucketConfig,
+    };
+    use supas3_core::commands::operations::{
+        BatchPropertyEdit, MetadataBatchEdit, ObjectTag, SeenProperties, TagBatchMode,
+    };
+
+    let key = |field: &str| {
+        let name = format!("SUPAS3_PANE1_{field}");
+        std::env::var(&name).unwrap_or_else(|_| panic!("{name} is required"))
+    };
+    let service = match key("SERVICE").as_str() {
+        "oss" => Service::Oss,
+        "cos" => Service::Cos,
+        "obs" => Service::Obs,
+        "e2" => Service::IdriveE2,
+        "minio" => Service::Minio,
+        _ => Service::Generic,
+    };
+    let draft = Draft {
+        name: "phase4".into(),
+        region: key("REGION"),
+        endpoint: key("ENDPOINT"),
+        access_key: key("ACCESS_KEY"),
+        secret_key: key("SECRET_KEY"),
+        bucket: key("BUCKET"),
+        ..Draft::new(service)
+    };
+    let config = test_dir("phase4");
+    let work = test_dir("phase4-data");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("alpha.txt"), b"alpha-body-v1").unwrap();
+    std::fs::write(work.join("beta.txt"), b"beta-body-v1").unwrap();
+
+    let queue = Arc::new(EventQueue::default());
+    let backend = Backend::start(config.clone(), queue.sink()).unwrap();
+    let requests = backend.requests().unwrap();
+    let run = format!("supas3-ui-phase4/{}/", std::process::id());
+    let temp_bucket = format!("supas3-p4-{}", std::process::id());
+
+    let report = futures_lite(async {
+        let mut steps: Vec<(&str, Result<(), String>)> = Vec::new();
+        let check = |ok: bool, detail: String| if ok { Ok(()) } else { Err(detail) };
+
+        let profile = requests
+            .save_profile(draft.to_profile(None), false)
+            .await
+            .unwrap();
+        let pid = profile.id.clone();
+        let bucket = draft.bucket.clone();
+        let here = Location::objects(&pid, &bucket, &run);
+        let local = Location::Local(work.clone());
+        let obj = |name: &str| ObjectRef {
+            profile_id: pid.clone(),
+            bucket: bucket.clone(),
+            key: format!("{run}{name}"),
+        };
+
+        let settle = || async {
+            let mut tasks = Tasks::default();
+            for _ in 0..200 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                if let Ok(jobs) = requests.transfers().await {
+                    tasks.merge_snapshot(&jobs);
+                    if tasks.counts().active == 0 {
+                        return tasks
+                            .list(crate::tasks::TaskFilter::Failed)
+                            .first()
+                            .map(|t| Err(format!("{}: {:?}", t.name, t.state)))
+                            .unwrap_or(Ok(()));
+                    }
+                }
+            }
+            Err("timed out".into())
+        };
+
+        // 1. Upload alpha.txt and beta.txt.
+        let rows = requests
+            .list(local.clone(), None, true, crate::listing::Sort::default())
+            .await
+            .unwrap()
+            .entries;
+        steps.push((
+            "upload phase4 fixtures",
+            requests
+                .execute(plan(&local, &rows, &here).unwrap())
+                .await
+                .map(|_| ()),
+        ));
+        steps.push(("upload settles", settle().await));
+
+        // Seed user metadata on alpha.txt so we verify preservation across tags & batch edits.
+        let meta_a = requests.object_properties(obj("alpha.txt")).await;
+        if let Ok(meta) = meta_a {
+            let seen = SeenProperties {
+                etag: meta.e_tag.clone().unwrap_or_default(),
+                content_type: meta.content_type.clone(),
+                metadata: meta.user_metadata.clone(),
+                storage_class: meta.storage_class.clone(),
+                last_modified: meta.last_modified.clone(),
+            };
+            let mut custom = HashMap::new();
+            custom.insert("author".into(), "alice".into());
+            steps.push((
+                "seed alpha metadata",
+                requests.set_metadata(obj("alpha.txt"), custom, seen).await,
+            ));
+        } else {
+            steps.push(("read alpha metadata", meta_a.map(|_| ())));
+        }
+
+        // 2. Object Tags CRUD + stale conflict + empty clear (exercises custom-endpoint Content-MD5).
+        let init_tags = requests.object_tags(obj("alpha.txt"), None).await;
+        steps.push((
+            "initial tags available and empty",
+            match &init_tags {
+                Ok(t) if t.status == "available" && t.tags.is_empty() => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        ));
+        let desired_tags = vec![
+            ObjectTag {
+                key: "env".into(),
+                value: "staging".into(),
+            },
+            ObjectTag {
+                key: "team".into(),
+                value: "core".into(),
+            },
+        ];
+        steps.push((
+            "put object tags",
+            requests
+                .put_object_tags(
+                    obj("alpha.txt"),
+                    None,
+                    desired_tags.clone(),
+                    Some(Vec::new()),
+                )
+                .await,
+        ));
+        let read_tags = requests.object_tags(obj("alpha.txt"), None).await;
+        steps.push((
+            "read back put tags",
+            match &read_tags {
+                Ok(t) if t.status == "available" && t.tags == desired_tags => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        ));
+        let stale_put = requests
+            .put_object_tags(obj("alpha.txt"), None, Vec::new(), Some(Vec::new()))
+            .await;
+        steps.push((
+            "stale expected tags rejected",
+            check(
+                stale_put.is_err(),
+                format!("expected conflict, got {stale_put:?}"),
+            ),
+        ));
+        steps.push((
+            "clear object tags via delete",
+            requests
+                .put_object_tags(obj("alpha.txt"), None, Vec::new(), Some(desired_tags))
+                .await,
+        ));
+        let cleared = requests.object_tags(obj("alpha.txt"), None).await;
+        steps.push((
+            "tags empty after clear",
+            match &cleared {
+                Ok(t) if t.status == "available" && t.tags.is_empty() => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        ));
+
+        // 3. Bucket Lifecycle lossless round-trip + conflict check + delete on temp bucket.
+        steps.push((
+            "create temp bucket for config",
+            requests
+                .create_bucket(pid.clone(), temp_bucket.clone(), draft.region.clone())
+                .await,
+        ));
+        let lc_empty = requests
+            .bucket_lifecycle(pid.clone(), temp_bucket.clone())
+            .await;
+        steps.push((
+            "new bucket lifecycle is empty",
+            check(
+                matches!(lc_empty, Ok(BucketConfigRead::Empty)),
+                format!("{lc_empty:?}"),
+            ),
+        ));
+        // MinIO supports Expiration lifecycle rules (not AbortIncompleteMultipartUpload),
+        // so exercise template #1 (`expire-logs-30d`) end-to-end with Content-MD5 + raw XML check.
+        let tpl = lifecycle_templates()[1].json.to_string();
+        steps.push((
+            "put bucket lifecycle template",
+            requests
+                .put_bucket_lifecycle(
+                    pid.clone(),
+                    temp_bucket.clone(),
+                    Some(tpl),
+                    ExpectedBucketConfig::Absent,
+                )
+                .await,
+        ));
+        let lc_read = requests
+            .bucket_lifecycle(pid.clone(), temp_bucket.clone())
+            .await;
+        let lc_json = match &lc_read {
+            Ok(BucketConfigRead::Editable { config, json })
+                if config.rules.len() == 1
+                    && config.rules[0].id.as_deref() == Some("expire-logs-30d") =>
+            {
+                steps.push(("read back lifecycle lossless editable", Ok(())));
+                Some(json.clone())
+            }
+            other => {
+                steps.push((
+                    "read back lifecycle lossless editable",
+                    Err(format!("{other:?}")),
+                ));
+                None
+            }
+        };
+        if let Some(current_json) = lc_json {
+            let stale_lc = requests
+                .put_bucket_lifecycle(
+                    pid.clone(),
+                    temp_bucket.clone(),
+                    None,
+                    ExpectedBucketConfig::Absent,
+                )
+                .await;
+            steps.push((
+                "stale lifecycle conflict rejected",
+                check(
+                    stale_lc.is_err(),
+                    format!("expected conflict: {stale_lc:?}"),
+                ),
+            ));
+            steps.push((
+                "delete bucket lifecycle",
+                requests
+                    .put_bucket_lifecycle(
+                        pid.clone(),
+                        temp_bucket.clone(),
+                        None,
+                        ExpectedBucketConfig::Present(current_json),
+                    )
+                    .await,
+            ));
+            let lc_after = requests
+                .bucket_lifecycle(pid.clone(), temp_bucket.clone())
+                .await;
+            steps.push((
+                "lifecycle empty after delete",
+                check(
+                    matches!(lc_after, Ok(BucketConfigRead::Empty)),
+                    format!("{lc_after:?}"),
+                ),
+            ));
+        }
+        // Probe CORS honestly (MinIO may return Empty or Unavailable/NotImplemented).
+        let cors_probe = requests.bucket_cors(pid.clone(), temp_bucket.clone()).await;
+        steps.push((
+            "bucket cors probe succeeds or reports unavailable",
+            check(
+                matches!(
+                    cors_probe,
+                    Ok(BucketConfigRead::Empty | BucketConfigRead::Unavailable(_))
+                ),
+                format!("{cors_probe:?}"),
+            ),
+        ));
+        steps.push((
+            "delete temp config bucket",
+            requests
+                .delete_bucket(pid.clone(), temp_bucket.clone(), temp_bucket.clone())
+                .await,
+        ));
+
+        // 4. Batch presigned URLs: unified X-Amz-Date + real HTTP GET of both objects.
+        let batch_keys = vec![format!("{run}alpha.txt"), format!("{run}beta.txt")];
+        let signed = requests
+            .signed_links_batch(
+                pid.clone(),
+                bucket.clone(),
+                batch_keys.clone(),
+                300,
+                Some(Arc::new(AtomicBool::new(false))),
+            )
+            .await;
+        match signed {
+            Ok(batch) => {
+                let all_ok = batch.items.len() == 2
+                    && batch
+                        .items
+                        .iter()
+                        .all(|i| i.url.is_some() && i.error.is_none());
+                steps.push((
+                    "batch presign returns 2 urls",
+                    check(all_ok, format!("{batch:?}")),
+                ));
+                if all_ok {
+                    let u0 = batch.items[0].url.as_deref().unwrap();
+                    let u1 = batch.items[1].url.as_deref().unwrap();
+                    let extract_date = |u: &str| {
+                        u.split('?')
+                            .nth(1)
+                            .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("X-Amz-Date=")))
+                            .map(str::to_string)
+                    };
+                    steps.push((
+                        "batch presign uses unified X-Amz-Date",
+                        check(
+                            extract_date(u0).is_some() && extract_date(u0) == extract_date(u1),
+                            format!("{u0} vs {u1}"),
+                        ),
+                    ));
+                    for (label, url, expected_body) in [
+                        ("batch presigned GET alpha", u0, &b"alpha-body-v1"[..]),
+                        ("batch presigned GET beta", u1, &b"beta-body-v1"[..]),
+                    ] {
+                        let fetched = std::process::Command::new("curl")
+                            .args(["-fsS", "--max-time", "30", url])
+                            .output()
+                            .map_err(|e| e.to_string())
+                            .and_then(|out| {
+                                if out.status.success() && out.stdout == expected_body {
+                                    Ok(())
+                                } else {
+                                    Err(format!(
+                                        "status {:?}, body {:?}",
+                                        out.status.code(),
+                                        String::from_utf8_lossy(&out.stdout)
+                                    ))
+                                }
+                            });
+                        steps.push((label, fetched));
+                    }
+                }
+            }
+            Err(err) => steps.push(("batch presign returns 2 urls", Err(err))),
+        }
+
+        // 5. Batch tags merge + batch Content-Type + metadata preservation.
+        let tag_merge = requests
+            .batch_update_object_properties(
+                pid.clone(),
+                bucket.clone(),
+                batch_keys.clone(),
+                BatchPropertyEdit::Tags {
+                    mode: TagBatchMode::Merge(vec![ObjectTag {
+                        key: "batch".into(),
+                        value: "yes".into(),
+                    }]),
+                },
+                Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+            )
+            .await;
+        steps.push((
+            "batch tag merge updates both objects",
+            match &tag_merge {
+                Ok(out) if out.succeeded == 2 && out.failed.is_empty() => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        ));
+
+        let prop_update = requests
+            .batch_update_object_properties(
+                pid.clone(),
+                bucket.clone(),
+                batch_keys.clone(),
+                BatchPropertyEdit::ObjectProperties {
+                    content_type: Some("text/markdown".into()),
+                    storage_class: None,
+                    metadata: Some(MetadataBatchEdit::Merge(HashMap::from([(
+                        "reviewed".into(),
+                        "true".into(),
+                    )]))),
+                },
+                Arc::new(AtomicBool::new(false)),
+                |_, _| {},
+            )
+            .await;
+        steps.push((
+            "batch properties updates content-type and merges metadata",
+            match &prop_update {
+                Ok(out) if out.succeeded == 2 && out.failed.is_empty() => Ok(()),
+                other => Err(format!("{other:?}")),
+            },
+        ));
+
+        let alpha_after = requests.object_properties(obj("alpha.txt")).await;
+        steps.push((
+            "alpha preserves author metadata and gets new content-type",
+            match &alpha_after {
+                Ok(m)
+                    if m.content_type.as_deref() == Some("text/markdown")
+                        && m.user_metadata.get("author").map(String::as_str) == Some("alice")
+                        && m.user_metadata.get("reviewed").map(String::as_str) == Some("true") =>
+                {
+                    Ok(())
+                }
+                Ok(m) => Err(format!(
+                    "ct={:?}, meta={:?}",
+                    m.content_type, m.user_metadata
+                )),
+                Err(err) => Err(err.clone()),
+            },
+        ));
+        let alpha_tags_after = requests.object_tags(obj("alpha.txt"), None).await;
+        steps.push((
+            "alpha preserves tags across batch copy",
+            match &alpha_tags_after {
+                Ok(t)
+                    if t.status == "available"
+                        && t.tags.len() == 1
+                        && t.tags[0].key == "batch"
+                        && t.tags[0].value == "yes" =>
+                {
+                    Ok(())
+                }
+                other => Err(format!("{other:?}")),
+            },
+        ));
+
+        // Clean up test prefix + profile.
+        let parent = here.parent().unwrap();
+        let own: Vec<_> = requests
+            .list(parent.clone(), None, true, crate::listing::Sort::default())
+            .await
+            .unwrap_or_default()
+            .entries
+            .into_iter()
+            .filter(|entry| entry.prefix.as_deref() == Some(run.as_str()))
+            .collect();
+        if let Ok(deletion) = plan_deletion(&parent, &own) {
+            steps.push((
+                "cleanup phase4 objects",
+                requests.delete(deletion).await.map(|_| ()),
+            ));
+        }
+        let _ = requests.delete_profile(pid).await;
         steps
     });
     drop(backend);

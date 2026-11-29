@@ -1711,6 +1711,229 @@ async fn futures_join<F: std::future::Future>(futures: impl Iterator<Item = F>) 
     results
 }
 
+async fn phase4(t: &Target, env: &HashMap<String, String>, run_id: &str) {
+    use aws_sdk_s3::types::{
+        AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, CorsConfiguration, CorsRule,
+        ExpirationStatus, LifecycleRule, LifecycleRuleFilter, MetadataDirective, TaggingDirective,
+    };
+
+    let rep = Report(&t.name);
+    if env.get(&t.ak).is_none_or(|v| v.is_empty()) {
+        rep.row("credentials", "MISSING, skipped");
+        return;
+    }
+    let b = t.bucket.as_str();
+    let mut chosen = None;
+    for (label, path) in [("virtual", false), ("path", true)] {
+        let candidate = client(t, env, path).await;
+        let r = candidate
+            .list_objects_v2()
+            .bucket(b)
+            .max_keys(1)
+            .send()
+            .await;
+        let r1 = if r.is_ok() {
+            None
+        } else {
+            Some(candidate.list_objects().bucket(b).max_keys(1).send().await)
+        };
+        if r.is_ok() || r1.as_ref().is_some_and(Result::is_ok) {
+            chosen = Some((label, candidate));
+            break;
+        }
+    }
+    let Some((style, c)) = chosen else {
+        rep.row("P4 suite", "SKIPPED, no addressing style worked");
+        return;
+    };
+    rep.row("P4 addressing", style);
+    let key = format!("supas3-probe/{run_id}-p4/obj.txt");
+
+    let put = c
+        .put_object()
+        .bucket(b)
+        .key(&key)
+        .content_type("text/plain")
+        .body(ByteStream::from_static(b"phase4-probe"))
+        .send()
+        .await;
+    let etag = put
+        .as_ref()
+        .ok()
+        .and_then(|o| o.e_tag().map(str::to_string));
+    rep.row("P4 PutObject seed", outcome(&put));
+
+    // 1. Object Tagging (with and without explicit Content-MD5)
+    let tagging = Tagging::builder()
+        .tag_set(Tag::builder().key("env").value("probe").build().unwrap())
+        .build()
+        .unwrap();
+    let r_tag_no_md5 = c
+        .put_object_tagging()
+        .bucket(b)
+        .key(&key)
+        .tagging(tagging.clone())
+        .send()
+        .await;
+    rep.row(
+        "P4 PutObjectTagging (no Content-MD5)",
+        outcome(&r_tag_no_md5),
+    );
+
+    let r_tag_md5 = c
+        .put_object_tagging()
+        .bucket(b)
+        .key(&key)
+        .tagging(tagging)
+        .customize()
+        .mutate_request(with_md5)
+        .send()
+        .await;
+    rep.row("P4 PutObjectTagging (+ Content-MD5)", outcome(&r_tag_md5));
+
+    let r_get_tag = c.get_object_tagging().bucket(b).key(&key).send().await;
+    rep.row(
+        "P4 GetObjectTagging",
+        match &r_get_tag {
+            Ok(o) => format!("OK count={} ver={:?}", o.tag_set().len(), o.version_id()),
+            Err(_) => outcome(&r_get_tag),
+        },
+    );
+
+    let r_del_tag = c.delete_object_tagging().bucket(b).key(&key).send().await;
+    rep.row("P4 DeleteObjectTagging", outcome(&r_del_tag));
+
+    // 2. CopyObject destination If-Match & empty TaggingDirective::Copy
+    if let Some(ref etag) = etag {
+        let wrong = c
+            .copy_object()
+            .bucket(b)
+            .key(&key)
+            .copy_source(format!("{b}/{}", enc(&key)))
+            .if_match("\"00000000000000000000000000000000\"")
+            .metadata_directive(MetadataDirective::Replace)
+            .tagging_directive(TaggingDirective::Copy)
+            .content_type("text/plain")
+            .send()
+            .await;
+        rep.expect_412("P4 CopyObject dest If-Match mismatch", &wrong);
+
+        let copy_empty_tags = c
+            .copy_object()
+            .bucket(b)
+            .key(&key)
+            .copy_source(format!("{b}/{}", enc(&key)))
+            .copy_source_if_match(etag)
+            .metadata_directive(MetadataDirective::Replace)
+            .tagging_directive(TaggingDirective::Copy)
+            .content_type("text/plain")
+            .send()
+            .await;
+        rep.row(
+            "P4 CopyObject empty TaggingDirective::Copy",
+            outcome(&copy_empty_tags),
+        );
+    }
+
+    // 3. Bucket CORS (read-check-write-rollback only if bucket had no existing CORS)
+    let orig_cors = c.get_bucket_cors().bucket(b).send().await;
+    rep.row("P4 GetBucketCors (initial)", outcome(&orig_cors));
+    let had_no_cors = orig_cors
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.code() == Some("NoSuchCORSConfiguration"));
+    if had_no_cors {
+        let cors_cfg = CorsConfiguration::builder()
+            .cors_rules(
+                CorsRule::builder()
+                    .id("supas3-probe-cors")
+                    .allowed_origins("https://example.invalid")
+                    .allowed_methods("GET")
+                    .max_age_seconds(60)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let put_cors = c
+            .put_bucket_cors()
+            .bucket(b)
+            .cors_configuration(cors_cfg)
+            .customize()
+            .mutate_request(with_md5)
+            .send()
+            .await;
+        rep.row("P4 PutBucketCors (+ Content-MD5)", outcome(&put_cors));
+        let get_cors = c.get_bucket_cors().bucket(b).send().await;
+        rep.row("P4 GetBucketCors (after put)", outcome(&get_cors));
+        let del_cors = c.delete_bucket_cors().bucket(b).send().await;
+        rep.row("P4 DeleteBucketCors (rollback)", outcome(&del_cors));
+    } else {
+        rep.row(
+            "P4 PutBucketCors",
+            "SKIPPED (bucket already has CORS or unreadable)",
+        );
+    }
+
+    // 4. Bucket Lifecycle (read-check-write-rollback only if bucket had no existing Lifecycle)
+    let orig_lc = c
+        .get_bucket_lifecycle_configuration()
+        .bucket(b)
+        .send()
+        .await;
+    rep.row("P4 GetBucketLifecycle (initial)", outcome(&orig_lc));
+    let had_no_lc = orig_lc
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.code() == Some("NoSuchLifecycleConfiguration"));
+    if had_no_lc {
+        let lc_cfg = BucketLifecycleConfiguration::builder()
+            .rules(
+                LifecycleRule::builder()
+                    .id("supas3-probe-abort-mpu")
+                    .status(ExpirationStatus::Enabled)
+                    .filter(
+                        LifecycleRuleFilter::builder()
+                            .prefix("supas3-probe/")
+                            .build(),
+                    )
+                    .abort_incomplete_multipart_upload(
+                        AbortIncompleteMultipartUpload::builder()
+                            .days_after_initiation(7)
+                            .build(),
+                    )
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let put_lc = c
+            .put_bucket_lifecycle_configuration()
+            .bucket(b)
+            .lifecycle_configuration(lc_cfg)
+            .customize()
+            .mutate_request(with_md5)
+            .send()
+            .await;
+        rep.row("P4 PutBucketLifecycle (+ Content-MD5)", outcome(&put_lc));
+        let get_lc = c
+            .get_bucket_lifecycle_configuration()
+            .bucket(b)
+            .send()
+            .await;
+        rep.row("P4 GetBucketLifecycle (after put)", outcome(&get_lc));
+        let del_lc = c.delete_bucket_lifecycle().bucket(b).send().await;
+        rep.row("P4 DeleteBucketLifecycle (rollback)", outcome(&del_lc));
+    } else {
+        rep.row(
+            "P4 PutBucketLifecycle",
+            "SKIPPED (bucket already has Lifecycle or unreadable)",
+        );
+    }
+
+    let _ = c.delete_object().bucket(b).key(&key).send().await;
+}
+
 #[tokio::main]
 async fn main() {
     let env = load_env();
@@ -1721,6 +1944,8 @@ async fn main() {
     only.retain(|a| a != "--conditions");
     let resuming = only.iter().any(|a| a == "--resume");
     only.retain(|a| a != "--resume");
+    let phase4_mode = only.iter().any(|a| a == "--phase4");
+    only.retain(|a| a != "--phase4");
     // `--seed N target...` writes demo data instead of probing.
     let seed_count = only.iter().position(|a| a == "--seed").map(|index| {
         only.remove(index);
@@ -1740,6 +1965,8 @@ async fn main() {
         if only.is_empty() || only.contains(&t.name) {
             if let Some(count) = seed_count {
                 seed(t, &env, count).await;
+            } else if phase4_mode {
+                phase4(t, &env, &run_id).await
             } else if resuming {
                 resume(t, &env, &run_id).await
             } else if detailed {

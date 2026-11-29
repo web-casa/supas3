@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::{Workspace, FORM_WIDTH, WIDE_WIDTH};
-use crate::app_jobs::{AppJobs, JobLabel};
+use crate::app_jobs::{AppJobs, JobLabel, JobOutcome};
 use crate::app_state::AppBackend;
 use crate::backend::Requests;
+use crate::batch_properties_view::{BatchPropertiesDialog, BatchPropertiesEvent};
+use crate::bucket_config_view::BucketConfigKind;
 use crate::connection::Service;
 use crate::content_type_view::{ContentTypeDialog, ContentTypeEvent};
 use crate::details_view::{ConnectionInfo, DetailsEvent};
@@ -13,14 +15,18 @@ use crate::listing::Entry;
 use crate::location::Location;
 use crate::metadata_view::{MetadataDialog, MetadataEvent};
 use crate::object_actions::{access_of, brief_error, Access, Grant, ObjectRef};
-use crate::tasks::TaskKind;
+use crate::storage_class_view::{StorageClassDialog, StorageClassEvent};
+use crate::tags_view::{TagsDialog, TagsEvent};
+use crate::tasks::{TaskFailure, TaskKind, TaskState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
-use supas3_core::commands::operations::SeenProperties;
+use supas3_core::commands::operations::{
+    BatchPropertyEdit, ObjectTag, SeenProperties, MAX_BATCH_PROPERTY_OBJECTS,
+};
 
 impl Workspace {
     /// Says what this application is, which version, and under what terms.
@@ -139,8 +145,48 @@ impl Workspace {
             DetailsEvent::EditPolicy { profile_id, bucket } => {
                 self.show_policy(profile_id.clone(), bucket.clone(), window, cx);
             }
+            DetailsEvent::EditCors { profile_id, bucket } => {
+                self.show_bucket_config(
+                    profile_id.clone(),
+                    bucket.clone(),
+                    BucketConfigKind::Cors,
+                    window,
+                    cx,
+                );
+            }
+            DetailsEvent::EditLifecycle { profile_id, bucket } => {
+                self.show_bucket_config(
+                    profile_id.clone(),
+                    bucket.clone(),
+                    BucketConfigKind::Lifecycle,
+                    window,
+                    cx,
+                );
+            }
             DetailsEvent::EditMetadata { object, seen } => {
                 self.show_metadata(object.clone(), seen.clone(), window, cx);
+            }
+            DetailsEvent::ChangeStorageClass { object, name, seen } => {
+                self.show_storage_class(object.clone(), name, seen.clone(), window, cx);
+            }
+            DetailsEvent::EditTags {
+                object,
+                tags,
+                version_id,
+            } => {
+                self.show_tags(object.clone(), tags.clone(), version_id.clone(), window, cx);
+            }
+            DetailsEvent::ShareMany {
+                objects,
+                skipped_folders,
+            } => {
+                self.show_share_many(objects.clone(), *skipped_folders, window, cx);
+            }
+            DetailsEvent::BatchProperties {
+                objects,
+                skipped_folders,
+            } => {
+                self.show_batch_properties(objects.clone(), *skipped_folders, window, cx);
             }
             DetailsEvent::CopyAddress(source, entry) => {
                 let rows = DraggedEntries {
@@ -711,5 +757,452 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Edits an object's S3 tags, pinning `version_id` when versioned.
+    fn show_tags(
+        &mut self,
+        object: ObjectRef,
+        tags: Vec<ObjectTag>,
+        version_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let name = object
+            .key
+            .rsplit('/')
+            .next()
+            .unwrap_or(object.key.as_str())
+            .to_string();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let is_aws_native = requests
+                .write_traits(object.profile_id.clone())
+                .await
+                .is_ok_and(|traits| !traits.custom_endpoint);
+            let _ = workspace.update_in(cx, |_, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let dialog =
+                    cx.new(|cx| TagsDialog::new(tags, version_id, is_aws_native, window, cx));
+                cx.subscribe_in(&dialog, window, move |_, dialog, event, window, cx| {
+                    let TagsEvent::Submitted {
+                        tags,
+                        version_id,
+                        expected,
+                    } = event;
+                    let Some(requests) = AppBackend::requests(cx) else {
+                        let message = t!("error.backend_stopped").into_owned();
+                        dialog.update(cx, |dialog, cx| dialog.failed(message, cx));
+                        return;
+                    };
+                    let (dialog, object, tags, version_id, expected) = (
+                        dialog.clone(),
+                        object.clone(),
+                        tags.clone(),
+                        version_id.clone(),
+                        expected.clone(),
+                    );
+                    cx.spawn_in(window, async move |workspace, cx| {
+                        let result = requests
+                            .put_object_tags(object.clone(), version_id, tags, Some(expected))
+                            .await
+                            .map_err(|error| {
+                                if error.contains("changed since") {
+                                    t!("tags.changed").into_owned()
+                                } else {
+                                    error
+                                }
+                            });
+                        let _ = workspace.update_in(cx, |workspace, window, cx| match result {
+                            Ok(()) => {
+                                window.close_dialog(cx);
+                                workspace.object_changed(&object, cx);
+                            }
+                            Err(error) => dialog.update(cx, |dialog, cx| dialog.failed(error, cx)),
+                        });
+                    })
+                    .detach();
+                })
+                .detach();
+                let title: SharedString =
+                    t!("tags.title", name = name.as_str()).into_owned().into();
+                let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |modal, _, cx| {
+                    let busy = dialog.read(cx).is_busy();
+                    modal
+                        .title(title.clone())
+                        .width(width)
+                        .keyboard(!busy)
+                        .overlay_closable(!busy)
+                        .close_button(!busy)
+                        .on_ok(|_, _, _| false)
+                        .child(dialog.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Changes an object's storage class in place, only while it still matches `seen`.
+    fn show_storage_class(
+        &mut self,
+        object: ObjectRef,
+        name: &str,
+        seen: SeenProperties,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let service = self
+            .connections
+            .read(cx)
+            .get(&object.profile_id)
+            .map(Service::of)
+            .unwrap_or(Service::Generic);
+        let name = name.to_string();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let custom_endpoint = requests
+                .write_traits(object.profile_id.clone())
+                .await
+                .map_or(true, |traits| traits.custom_endpoint);
+            let _ = workspace.update_in(cx, |_, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let current = seen.storage_class.clone();
+                let dialog = cx.new(|cx| {
+                    StorageClassDialog::new(service, custom_endpoint, current, window, cx)
+                });
+                cx.subscribe_in(&dialog, window, move |_, dialog, event, window, cx| {
+                    let StorageClassEvent::Submitted(storage_class) = event;
+                    let Some(requests) = AppBackend::requests(cx) else {
+                        let message = t!("error.backend_stopped").into_owned();
+                        dialog.update(cx, |dialog, cx| dialog.failed(message, cx));
+                        return;
+                    };
+                    let (dialog, object, storage_class, seen) = (
+                        dialog.clone(),
+                        object.clone(),
+                        storage_class.clone(),
+                        seen.clone(),
+                    );
+                    cx.spawn_in(window, async move |workspace, cx| {
+                        let result = requests
+                            .set_storage_class(object.clone(), storage_class, seen)
+                            .await
+                            .map_err(|error| {
+                                if error.contains("changed since") {
+                                    t!("storage_class.changed").into_owned()
+                                } else if error.contains("only for objects up to 5 GiB") {
+                                    t!("properties.too_large").into_owned()
+                                } else {
+                                    error
+                                }
+                            });
+                        let _ = workspace.update_in(cx, |workspace, window, cx| match result {
+                            Ok(()) => {
+                                window.close_dialog(cx);
+                                workspace.object_changed(&object, cx);
+                            }
+                            Err(error) => dialog.update(cx, |dialog, cx| dialog.failed(error, cx)),
+                        });
+                    })
+                    .detach();
+                })
+                .detach();
+                let title: SharedString = t!("storage_class.title", name = name.as_str())
+                    .into_owned()
+                    .into();
+                let width = rems(FORM_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |modal, _, cx| {
+                    let busy = dialog.read(cx).is_busy();
+                    modal
+                        .title(title.clone())
+                        .width(width)
+                        .keyboard(!busy)
+                        .overlay_closable(!busy)
+                        .close_button(!busy)
+                        .on_ok(|_, _, _| false)
+                        .child(dialog.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the batch property/tag update dialog for multiple selected remote rows.
+    pub(super) fn show_batch_properties_rows(
+        &mut self,
+        rows: DraggedEntries,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (objects, skipped_folders) = Self::remote_files_from_rows(&rows);
+        self.show_batch_properties(objects, skipped_folders, window, cx);
+    }
+
+    /// Opens the batch property/tag update dialog for `1..=MAX_BATCH_PROPERTY_OBJECTS` objects.
+    pub(super) fn show_batch_properties(
+        &mut self,
+        objects: Vec<ObjectRef>,
+        skipped_folders: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if objects.is_empty() {
+            Self::notify(
+                NotificationType::Info,
+                t!("batch.no_files_selected").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        }
+        if objects.len() > MAX_BATCH_PROPERTY_OBJECTS {
+            Self::notify(
+                NotificationType::Error,
+                t!(
+                    "batch_props.too_many",
+                    count = objects.len(),
+                    limit = MAX_BATCH_PROPERTY_OBJECTS
+                )
+                .into_owned(),
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let first = objects[0].clone();
+        if objects
+            .iter()
+            .any(|o| o.profile_id != first.profile_id || o.bucket != first.bucket)
+        {
+            Self::notify(
+                NotificationType::Error,
+                t!("batch.mixed_bucket").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        }
+        let service = self
+            .connections
+            .read(cx)
+            .get(&first.profile_id)
+            .map(Service::of)
+            .unwrap_or(Service::Generic);
+        cx.spawn_in(window, async move |workspace, cx| {
+            let is_aws_native = requests
+                .write_traits(first.profile_id.clone())
+                .await
+                .is_ok_and(|traits| !traits.custom_endpoint);
+            let _ = workspace.update_in(cx, |_, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let count = objects.len();
+                let dialog = cx.new(|cx| {
+                    BatchPropertiesDialog::new(
+                        count,
+                        skipped_folders,
+                        service,
+                        is_aws_native,
+                        window,
+                        cx,
+                    )
+                });
+                cx.subscribe_in(&dialog, window, move |workspace, _, event, window, cx| {
+                    let BatchPropertiesEvent::Submitted(edit) = event;
+                    window.close_dialog(cx);
+                    workspace.start_batch_properties(objects.clone(), edit.clone(), window, cx);
+                })
+                .detach();
+                let title: SharedString =
+                    t!("batch_props.title", count = count).into_owned().into();
+                let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |modal, _, _| {
+                    modal
+                        .title(title.clone())
+                        .width(width)
+                        .on_ok(|_, _, _| false)
+                        .child(dialog.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a batch tag/property update as a tracked background job in the task center.
+    fn start_batch_properties(
+        &mut self,
+        objects: Vec<ObjectRef>,
+        edit: BatchPropertyEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let Some(first) = objects.first() else {
+            return;
+        };
+        let profile_id = first.profile_id.clone();
+        let bucket = first.bucket.clone();
+        let mut prefixes = std::collections::BTreeSet::new();
+        let mut keys = Vec::with_capacity(objects.len());
+        for obj in &objects {
+            let prefix = obj.key.rfind('/').map_or("", |end| &obj.key[..=end]);
+            prefixes.insert(prefix.to_string());
+            keys.push(obj.key.clone());
+        }
+        let affected: Vec<Location> = prefixes
+            .iter()
+            .map(|prefix| Location::objects(&profile_id, &bucket, prefix))
+            .collect();
+        let source = if prefixes.len() == 1 {
+            format!("s3://{bucket}/{}", prefixes.iter().next().unwrap())
+        } else {
+            format!("s3://{bucket}/")
+        };
+        let target = match &edit {
+            BatchPropertyEdit::Tags { .. } => t!("batch_props.target_tags").into_owned(),
+            BatchPropertyEdit::ObjectProperties {
+                content_type,
+                storage_class,
+                metadata,
+            } => match (
+                content_type.is_some(),
+                storage_class.is_some(),
+                metadata.is_some(),
+            ) {
+                (true, false, false) => t!("batch_props.target_content_type").into_owned(),
+                (false, true, false) => t!("batch_props.target_storage_class").into_owned(),
+                (false, false, true) => t!("batch_props.target_metadata").into_owned(),
+                _ => t!("batch_props.target_properties").into_owned(),
+            },
+        };
+        let total = keys.len() as u64;
+        let label = JobLabel {
+            kind: TaskKind::BatchProperties,
+            name: t!("batch_props.job_name", count = total).into_owned(),
+            source,
+            target,
+        };
+        cx.global::<AppJobs>()
+            .start_with_outcome(label, affected, total, move |job| {
+                let cancel = job.cancel_flag();
+                let progress_job = job.clone();
+                let result = requests.wait(requests.batch_update_object_properties(
+                    profile_id,
+                    bucket,
+                    keys,
+                    edit,
+                    cancel,
+                    move |settled, total| {
+                        progress_job.progress(settled as u64, total as u64);
+                    },
+                ));
+                match result {
+                    Err(error) => JobOutcome {
+                        state: TaskState::Failed(error),
+                        summary: None,
+                        failures: Vec::new(),
+                        modified_count: 0,
+                    },
+                    Ok(outcome) => {
+                        let settled = outcome.succeeded + outcome.skipped + outcome.failed.len();
+                        let unstarted = outcome.total.saturating_sub(settled);
+                        job.progress(settled as u64, outcome.total as u64);
+                        let failures: Vec<TaskFailure> = outcome
+                            .failed
+                            .iter()
+                            .map(|f| TaskFailure {
+                                key: f.key.clone(),
+                                reason: f.reason.clone(),
+                            })
+                            .collect();
+                        let summary = if outcome.cancelled {
+                            t!(
+                                "batch_props.summary_cancelled",
+                                succeeded = outcome.succeeded,
+                                skipped = outcome.skipped,
+                                failed = failures.len(),
+                                unstarted = unstarted
+                            )
+                            .into_owned()
+                        } else if !failures.is_empty() {
+                            t!(
+                                "batch_props.summary_partial",
+                                succeeded = outcome.succeeded,
+                                skipped = outcome.skipped,
+                                failed = failures.len()
+                            )
+                            .into_owned()
+                        } else if outcome.skipped > 0 {
+                            t!(
+                                "batch_props.summary_done_skipped",
+                                succeeded = outcome.succeeded,
+                                skipped = outcome.skipped
+                            )
+                            .into_owned()
+                        } else {
+                            t!("batch_props.summary_done", succeeded = outcome.succeeded)
+                                .into_owned()
+                        };
+                        let state = if outcome.cancelled {
+                            TaskState::Cancelled
+                        } else if !failures.is_empty() {
+                            TaskState::Failed(summary.clone())
+                        } else {
+                            TaskState::Completed
+                        };
+                        JobOutcome {
+                            state,
+                            summary: Some(summary),
+                            failures,
+                            modified_count: outcome.succeeded,
+                        }
+                    }
+                }
+            });
+        Self::notify(
+            NotificationType::Info,
+            t!("batch_props.started", count = total).into_owned(),
+            window,
+            cx,
+        );
     }
 }

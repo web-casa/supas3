@@ -84,6 +84,10 @@ pub enum RowCommand {
     /// Put the rows' addresses on the clipboard; `public` asks for the
     /// plain web address of each file instead.
     CopyAddresses { rows: DraggedEntries, public: bool },
+    /// Generate presigned download links for multiple selected remote files.
+    ShareMany(DraggedEntries),
+    /// Batch edit tags or properties for multiple selected remote files.
+    BatchProperties(DraggedEntries),
     /// Dragged rows were dropped directly onto a folder or bucket row.
     EntriesDroppedInto {
         dragged: DraggedEntries,
@@ -767,6 +771,23 @@ impl EntriesDelegate {
             if !actions.is_empty() {
                 entries.push(MenuEntry::Separator);
             }
+        }
+        if remote
+            && taken.entries.len() > 1
+            && taken
+                .entries
+                .iter()
+                .any(|entry| entry.kind == EntryKind::File)
+        {
+            entries.push(MenuEntry::Item(
+                t!("action.share_links_ellipsis").into_owned(),
+                RowCommand::ShareMany(taken.clone()),
+            ));
+            entries.push(MenuEntry::Item(
+                t!("action.batch_properties_ellipsis").into_owned(),
+                RowCommand::BatchProperties(taken.clone()),
+            ));
+            entries.push(MenuEntry::Separator);
         }
         entries.push(MenuEntry::Item(
             t!("action.copy_to_other").into_owned(),
@@ -1518,5 +1539,73 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(events.borrow().as_slice(), ["right-click:0"]);
         let _ = host;
+    }
+
+    #[test]
+    fn menu_entries_offers_batch_actions_only_for_multi_selected_remote_files() {
+        use super::{MenuEntry, RowCommand};
+        use gpui_kit::px;
+        let row = |name: &str, kind: EntryKind| Entry {
+            name: name.into(),
+            kind,
+            size: (kind == EntryKind::File).then_some(10),
+            modified: None,
+            prefix: None,
+        };
+        let mut remote =
+            EntriesDelegate::new(px(14.), Location::objects("p", "b", "docs/"), |_, _, _| {});
+        remote.append(vec![
+            row("a.txt", EntryKind::File),
+            row("b.txt", EntryKind::File),
+            row("sub", EntryKind::Folder),
+        ]);
+        // Single selection: no batch actions.
+        let single_menu = remote.menu_entries(0);
+        assert!(!single_menu.iter().any(|m| matches!(
+            m,
+            MenuEntry::Item(_, RowCommand::ShareMany(_) | RowCommand::BatchProperties(_))
+        )));
+
+        // Multi-selecting a file + folder includes ShareMany & BatchProperties.
+        remote.toggle_mark(0);
+        remote.toggle_mark(2);
+        let mixed_menu = remote.menu_entries(0);
+        assert!(mixed_menu
+            .iter()
+            .any(|m| matches!(m, MenuEntry::Item(_, RowCommand::ShareMany(_)))));
+        assert!(mixed_menu
+            .iter()
+            .any(|m| matches!(m, MenuEntry::Item(_, RowCommand::BatchProperties(_)))));
+
+        // Multi-selecting folders only: no batch actions.
+        let mut folders_only =
+            EntriesDelegate::new(px(14.), Location::objects("p", "b", "docs/"), |_, _, _| {});
+        folders_only.append(vec![
+            row("sub1", EntryKind::Folder),
+            row("sub2", EntryKind::Folder),
+        ]);
+        folders_only.toggle_mark(0);
+        folders_only.toggle_mark(1);
+        assert!(!folders_only.menu_entries(0).iter().any(|m| matches!(
+            m,
+            MenuEntry::Item(_, RowCommand::ShareMany(_) | RowCommand::BatchProperties(_))
+        )));
+
+        // Multi-selecting local files: no batch actions.
+        let mut local = EntriesDelegate::new(
+            px(14.),
+            Location::Local(std::path::PathBuf::from("/tmp")),
+            |_, _, _| {},
+        );
+        local.append(vec![
+            row("a.txt", EntryKind::File),
+            row("b.txt", EntryKind::File),
+        ]);
+        local.toggle_mark(0);
+        local.toggle_mark(1);
+        assert!(!local.menu_entries(0).iter().any(|m| matches!(
+            m,
+            MenuEntry::Item(_, RowCommand::ShareMany(_) | RowCommand::BatchProperties(_))
+        )));
     }
 }

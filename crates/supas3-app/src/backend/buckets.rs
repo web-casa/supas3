@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::{bucket_region, Requests};
-use supas3_core::commands::{bucket_admin, bucket_management};
+use supas3_core::commands::bucket_config::{
+    BucketConfigRead, CorsConfigDto, ExpectedBucketConfig, LifecycleConfigDto,
+};
+use supas3_core::commands::{bucket_admin, bucket_config, bucket_management};
 use supas3_core::credentials::with_profile;
 
 impl Requests {
@@ -154,6 +157,110 @@ impl Requests {
                     bucket,
                     Some(region),
                     policy,
+                    expected,
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Reads a bucket's CORS configuration with raw-XML lossless verification.
+    pub async fn bucket_cors(
+        &self,
+        profile_id: String,
+        bucket: String,
+    ) -> Result<BucketConfigRead<CorsConfigDto>, String> {
+        self.run(move |core| async move {
+            let region = bucket_region(&core, &profile_id, &bucket).await;
+            with_profile(
+                profile_id.clone(),
+                bucket_config::get_bucket_cors(
+                    bucket,
+                    Some(region),
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Saves or deletes a bucket's CORS configuration after live re-verification.
+    pub async fn put_bucket_cors(
+        &self,
+        profile_id: String,
+        bucket: String,
+        config_json: Option<String>,
+        expected: ExpectedBucketConfig,
+    ) -> Result<(), String> {
+        self.run(move |core| async move {
+            let region = bucket_region(&core, &profile_id, &bucket).await;
+            with_profile(
+                profile_id.clone(),
+                bucket_config::put_bucket_cors(
+                    bucket,
+                    Some(region),
+                    config_json,
+                    expected,
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Reads a bucket's Lifecycle configuration with raw-XML lossless verification.
+    pub async fn bucket_lifecycle(
+        &self,
+        profile_id: String,
+        bucket: String,
+    ) -> Result<BucketConfigRead<LifecycleConfigDto>, String> {
+        self.run(move |core| async move {
+            let region = bucket_region(&core, &profile_id, &bucket).await;
+            with_profile(
+                profile_id.clone(),
+                bucket_config::get_bucket_lifecycle(
+                    bucket,
+                    Some(region),
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Saves or deletes a bucket's Lifecycle configuration after live re-verification.
+    pub async fn put_bucket_lifecycle(
+        &self,
+        profile_id: String,
+        bucket: String,
+        config_json: Option<String>,
+        expected: ExpectedBucketConfig,
+    ) -> Result<(), String> {
+        self.run(move |core| async move {
+            let region = bucket_region(&core, &profile_id, &bucket).await;
+            with_profile(
+                profile_id.clone(),
+                bucket_config::put_bucket_lifecycle(
+                    bucket,
+                    Some(region),
+                    config_json,
                     expected,
                     profile_id,
                     core.profiles(),

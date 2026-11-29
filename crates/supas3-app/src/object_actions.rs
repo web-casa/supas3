@@ -259,15 +259,6 @@ pub fn image_fits(width: u32, height: u32) -> bool {
 /// copied in parts, and the last step of that copy takes no condition.
 pub const CONTENT_TYPE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 
-/// Whether an object of this storage class cannot be copied until it is
-/// restored: archive classes refuse CopyObject.
-pub fn needs_restore(storage_class: Option<&str>) -> bool {
-    storage_class.is_some_and(|class| {
-        let class = class.to_ascii_uppercase();
-        class == "GLACIER" || class.contains("ARCHIVE")
-    })
-}
-
 /// User metadata the dialog does not let the user change: supaS3's record
 /// of the content's hash, and on IDrive e2 the two entries e2 sets itself.
 pub fn fixed_metadata_key(key: &str, idrive_e2: bool) -> bool {
@@ -880,6 +871,115 @@ impl SyncCounts {
     }
 }
 
+/// Provider-aware storage class presets (`(api_value, short_label)`).
+/// Users can also type any custom provider class name directly.
+pub fn storage_class_presets(
+    service: crate::connection::Service,
+) -> &'static [(&'static str, &'static str)] {
+    use crate::connection::Service;
+    match service {
+        Service::Oss => &[
+            ("Standard", "Standard"),
+            ("IA", "IA (Infrequent Access)"),
+            ("Archive", "Archive"),
+            ("ColdArchive", "ColdArchive"),
+            ("DeepColdArchive", "DeepColdArchive"),
+        ],
+        Service::Cos => &[
+            ("STANDARD", "STANDARD"),
+            ("STANDARD_IA", "STANDARD_IA"),
+            ("INTELLIGENT_TIERING", "INTELLIGENT_TIERING"),
+            ("ARCHIVE", "ARCHIVE"),
+            ("DEEP_ARCHIVE", "DEEP_ARCHIVE"),
+        ],
+        Service::Obs => &[
+            ("STANDARD", "STANDARD"),
+            ("WARM", "WARM"),
+            ("COLD", "COLD"),
+            ("DEEP_ARCHIVE", "DEEP_ARCHIVE"),
+        ],
+        Service::Aws | Service::Minio | Service::IdriveE2 | Service::Generic => &[
+            ("STANDARD", "STANDARD"),
+            ("STANDARD_IA", "STANDARD_IA"),
+            ("ONEZONE_IA", "ONEZONE_IA"),
+            ("INTELLIGENT_TIERING", "INTELLIGENT_TIERING"),
+            ("GLACIER_IR", "GLACIER_IR"),
+            ("GLACIER", "GLACIER"),
+            ("DEEP_ARCHIVE", "DEEP_ARCHIVE"),
+        ],
+    }
+}
+
+/// Output layout for multi-object presigned link copy / plain-text export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareTextFormat {
+    /// One signed URL per line (raw, unmodified).
+    UrlsOnly,
+    /// `key<TAB>url` per line (raw, unmodified keys for scripts).
+    KeyAndUrl,
+}
+
+/// Formats successful presigned items as lossless plain text (raw keys untouched).
+pub fn format_presigned_txt(
+    items: &[supas3_core::commands::objects::BatchPresignedItem],
+    format: ShareTextFormat,
+) -> String {
+    let mut lines = Vec::new();
+    for item in items {
+        let Some(url) = item.url.as_deref() else {
+            continue;
+        };
+        match format {
+            ShareTextFormat::UrlsOnly => lines.push(url.to_string()),
+            ShareTextFormat::KeyAndUrl => lines.push(format!("{}\t{}", item.key, url)),
+        }
+    }
+    lines.join("\n")
+}
+
+/// Neutralizes a single CSV cell against spreadsheet formula injection (Excel,
+/// LibreOffice Calc, Google Sheets) and applies RFC 4180 quoting.
+///
+/// - Strips NUL bytes and replaces CR/LF inside cells with spaces so each row
+///   stays on a single line.
+/// - Inspects the cell after trimming leading Unicode whitespace and control
+///   characters; if the first non-whitespace char is `=`, `+`, `-`, or `@`, or
+///   the raw cell starts with `\t`, `\r`, or `\n`, prepends a single quote `'`.
+/// - Always wraps in RFC 4180 double quotes with `"` escaped as `""`.
+pub fn sanitize_csv_cell(raw: &str) -> String {
+    let without_nul: String = raw.chars().filter(|&c| c != '\0').collect();
+    let starts_dangerous_ctrl = without_nul.starts_with(['\t', '\r', '\n']);
+    let cleaned: String = without_nul
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let needs_prefix = starts_dangerous_ctrl || trimmed.starts_with(['=', '+', '-', '@']);
+    let neutralized = if needs_prefix {
+        format!("'{cleaned}")
+    } else {
+        cleaned
+    };
+    let escaped = neutralized.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+/// Formats presigned results as formula-safe RFC 4180 CSV (`key,url,error`).
+pub fn format_presigned_csv(
+    items: &[supas3_core::commands::objects::BatchPresignedItem],
+) -> String {
+    let mut out = String::from("key,url,error\r\n");
+    for item in items {
+        out.push_str(&sanitize_csv_cell(&item.key));
+        out.push(',');
+        out.push_str(&sanitize_csv_cell(item.url.as_deref().unwrap_or("")));
+        out.push(',');
+        out.push_str(&sanitize_csv_cell(item.error.as_deref().unwrap_or("")));
+        out.push_str("\r\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1278,6 +1378,7 @@ mod tests {
 
     #[test]
     fn archived_objects_are_known_to_refuse_a_copy() {
+        use supas3_core::commands::operations::{classify_archive_state_now, ArchiveState};
         for class in [
             "GLACIER",
             "DEEP_ARCHIVE",
@@ -1285,12 +1386,23 @@ mod tests {
             "ColdArchive",
             "ARCHIVE",
         ] {
-            assert!(needs_restore(Some(class)), "{class}");
+            assert_eq!(
+                classify_archive_state_now(Some(class), None, None),
+                ArchiveState::Archived,
+                "{class}"
+            );
         }
         for class in ["STANDARD", "GLACIER_IR", "IA", "STANDARD_IA"] {
-            assert!(!needs_restore(Some(class)), "{class}");
+            assert_eq!(
+                classify_archive_state_now(Some(class), None, None),
+                ArchiveState::NotArchived,
+                "{class}"
+            );
         }
-        assert!(!needs_restore(None));
+        assert_eq!(
+            classify_archive_state_now(None, None, None),
+            ArchiveState::NotArchived
+        );
     }
 
     #[test]
@@ -1442,5 +1554,65 @@ mod tests {
             lines[0].url,
             "https://example.com/files/report%20final.pdf?token=abc"
         );
+    }
+
+    #[test]
+    fn csv_export_neutralizes_formulas_whitespace_and_controls_while_txt_preserves_raw_keys() {
+        use supas3_core::commands::objects::BatchPresignedItem;
+
+        let items = vec![
+            BatchPresignedItem {
+                key: "=CMD|' /C calc'!A0".into(),
+                url: Some("https://s3.example/a?sig=1".into()),
+                error: None,
+            },
+            BatchPresignedItem {
+                key: "  \t=1+1".into(),
+                url: Some("https://s3.example/b?sig=2".into()),
+                error: None,
+            },
+            BatchPresignedItem {
+                key: "+sum, \"quoted\"\nline2".into(),
+                url: None,
+                error: Some("@err".into()),
+            },
+            BatchPresignedItem {
+                key: "-negative".into(),
+                url: Some("https://s3.example/d".into()),
+                error: None,
+            },
+            BatchPresignedItem {
+                key: "normal/file.txt".into(),
+                url: Some("https://s3.example/e".into()),
+                error: None,
+            },
+        ];
+
+        let csv = format_presigned_csv(&items);
+        let csv_lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(csv_lines[0], "key,url,error");
+        assert!(csv_lines[1].starts_with("\"'=CMD"));
+        assert!(csv_lines[2].starts_with("\"'  \t=1+1\""));
+        assert!(csv_lines[3].starts_with("\"'+sum, \"\"quoted\"\" line2\""));
+        assert!(csv_lines[3].ends_with(",\"'@err\""));
+        assert!(csv_lines[4].starts_with("\"'-negative\""));
+        assert!(csv_lines[5].starts_with("\"normal/file.txt\""));
+
+        // Plain-text export preserves exact unmodified keys.
+        let txt_kv = format_presigned_txt(&items, ShareTextFormat::KeyAndUrl);
+        let txt_lines: Vec<&str> = txt_kv.lines().collect();
+        assert_eq!(txt_lines.len(), 4);
+        assert_eq!(
+            txt_lines[0],
+            "=CMD|' /C calc'!A0\thttps://s3.example/a?sig=1"
+        );
+        assert_eq!(txt_lines[1], "  \t=1+1\thttps://s3.example/b?sig=2");
+
+        let txt_urls = format_presigned_txt(&items, ShareTextFormat::UrlsOnly);
+        assert_eq!(txt_urls.lines().count(), 4);
+        assert_eq!(txt_urls.lines().next(), Some("https://s3.example/a?sig=1"));
+
+        // Leading NUL before tab must still neutralize the tab prefix.
+        assert_eq!(sanitize_csv_cell("\0\tcmd"), "\"'\tcmd\"");
     }
 }

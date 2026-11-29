@@ -5,8 +5,15 @@ use crate::object_actions::{
     Access, FileRef, ObjectRef, EXTERNAL_OPEN_LIMIT, IMAGE_LIMIT, TEXT_LIMIT,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use supas3_core::commands::operations::{ObjectMetadata, ObjectPermissions, SeenProperties};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use supas3_core::commands::objects::BatchPresignedResult;
+use supas3_core::commands::operations::{
+    BatchPropertyEdit, BatchPropertyOutcome, ObjectMetadata, ObjectPermissions, ObjectTag,
+    ObjectTags, SeenProperties,
+};
 use supas3_core::commands::preview::{ObjectSlice, MAX_HEAD_TAIL_WINDOW};
 use supas3_core::commands::{objects, operations, preview, urls, versions};
 use supas3_core::credentials::with_profile;
@@ -181,6 +188,136 @@ impl Requests {
                     profile_id,
                     core.profiles(),
                     core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Changes an object's storage class in place, only if it still matches `seen`.
+    pub async fn set_storage_class(
+        &self,
+        object: ObjectRef,
+        storage_class: String,
+        seen: SeenProperties,
+    ) -> Result<(), String> {
+        self.run(move |core| async move {
+            let ObjectRef {
+                profile_id,
+                bucket,
+                key,
+            } = object;
+            with_profile(
+                profile_id.clone(),
+                operations::set_object_storage_class(
+                    bucket,
+                    None,
+                    key,
+                    storage_class,
+                    seen,
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Reads an object's tags (and pinned version_id when versioned).
+    pub async fn object_tags(
+        &self,
+        object: ObjectRef,
+        version_id: Option<String>,
+    ) -> Result<ObjectTags, String> {
+        self.run(move |core| async move {
+            let ObjectRef {
+                profile_id,
+                bucket,
+                key,
+            } = object;
+            with_profile(
+                profile_id.clone(),
+                operations::get_object_tags(
+                    bucket,
+                    None,
+                    key,
+                    version_id,
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Replaces (or clears when empty) an object's tags, pinning `version_id` when known.
+    pub async fn put_object_tags(
+        &self,
+        object: ObjectRef,
+        version_id: Option<String>,
+        tags: Vec<ObjectTag>,
+        expected_tags: Option<Vec<ObjectTag>>,
+    ) -> Result<(), String> {
+        self.run(move |core| async move {
+            let ObjectRef {
+                profile_id,
+                bucket,
+                key,
+            } = object;
+            with_profile(
+                profile_id.clone(),
+                operations::put_object_tags(
+                    bucket,
+                    None,
+                    key,
+                    version_id,
+                    tags,
+                    expected_tags,
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Updates properties or tags across `1..=1,000` explicitly selected objects.
+    pub async fn batch_update_object_properties<F>(
+        &self,
+        profile_id: String,
+        bucket: String,
+        keys: Vec<String>,
+        edit: BatchPropertyEdit,
+        cancel: Arc<AtomicBool>,
+        on_progress: F,
+    ) -> Result<BatchPropertyOutcome, String>
+    where
+        F: Fn(usize, usize) + Send + Sync + 'static,
+    {
+        self.run(move |core| async move {
+            with_profile(
+                profile_id.clone(),
+                operations::batch_update_object_properties(
+                    bucket,
+                    None,
+                    keys,
+                    edit,
+                    profile_id,
+                    cancel,
+                    core.profiles(),
+                    core.s3(),
+                    on_progress,
                 ),
             )
             .await
@@ -514,8 +651,39 @@ impl Requests {
         }
     }
 
+    /// Generates deterministic presigned download links for `1..=1,000` objects
+    /// in one bucket using a single credential snapshot, cancellable via `cancel`.
+    pub async fn signed_links_batch(
+        &self,
+        profile_id: String,
+        bucket: String,
+        keys: Vec<String>,
+        seconds: u64,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<BatchPresignedResult, String> {
+        self.run(move |core| async move {
+            with_profile(
+                profile_id.clone(),
+                objects::get_presigned_urls_batch(
+                    bucket,
+                    None,
+                    keys,
+                    seconds,
+                    profile_id,
+                    cancel,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
     /// A link that lets anyone holding it download the object until it
     /// expires. Never log the result: it carries a signature.
+    #[cfg(test)]
     pub async fn signed_link(&self, object: ObjectRef, seconds: u64) -> Result<String, String> {
         self.run(move |core| async move {
             let ObjectRef {

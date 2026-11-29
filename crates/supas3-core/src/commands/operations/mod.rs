@@ -1,10 +1,16 @@
 mod acl;
+mod batch_properties;
 mod client;
 mod copy_move;
 mod crud;
 mod permissions;
 mod properties;
+mod tags;
 
+pub use batch_properties::{
+    batch_update_object_properties, BatchItemFailure, BatchPropertyEdit, BatchPropertyOutcome,
+    MetadataBatchEdit, TagBatchMode, MAX_BATCH_PROPERTY_OBJECTS,
+};
 pub use copy_move::{copy_object, copy_object_replacing, move_object};
 pub use crud::{delete_object, delete_objects, delete_prefix, get_object, put_object};
 pub use permissions::{
@@ -12,13 +18,18 @@ pub use permissions::{
     SetObjectPermissionsResult,
 };
 pub use properties::{
-    get_object_metadata, set_object_content_type, set_object_metadata, ObjectMetadata,
-    SeenProperties,
+    classify_archive_state, classify_archive_state_now, get_object_metadata,
+    normalize_storage_class, set_object_content_type, set_object_metadata,
+    set_object_storage_class, validate_storage_class, ArchiveState, ObjectMetadata, SeenProperties,
+};
+pub use tags::{
+    delete_object_tags, get_object_tags, put_object_tags, validate_object_tags, ObjectTag,
+    ObjectTags, MAX_OBJECT_TAGS, MAX_TAG_KEY_CHARS, MAX_TAG_VALUE_CHARS,
 };
 
 pub(crate) use acl::{
-    acl_to_preserve, classify_acl_error, copy_source, encode_object_tags, s3_error_message,
-    CopyAclHeaders,
+    acl_to_preserve, classify_acl_error, classify_s3_feature_error, copy_source,
+    encode_object_tags, s3_error_message, CopyAclHeaders, S3FeatureErrorKind,
 };
 pub(crate) use copy_move::delete_copied_source;
 

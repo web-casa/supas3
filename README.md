@@ -4,7 +4,7 @@ A native desktop application for browsing object storage and moving files betwee
 
 [简体中文](README.zh-CN.md)
 
-> **Status:** version 0.6.1. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
+> **Status:** version 0.7.0. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
 
 ## What it does
 
@@ -17,12 +17,12 @@ A native desktop application for browsing object storage and moving files betwee
 - Delete files and folders, after a confirmation. On this computer they go to the recycle bin.
 - Sort by name, size or date, filter the rows shown, and search names below a location in a bucket.
 - Open text files of up to 8 MiB in a tab to read or edit them; inspect `.svg` files in dual `Preview / Source` mode; view PNG, JPEG, WebP, GIF (with frame/pixel caps), BMP, and ICO images with zoom; view lightweight PDF, audio, and video metadata cards via bounded 64 KiB head/tail range reads; or open local and remote files (up to 64 MiB via a private read-only preview cache) with the system's default application. Quitting or closing the window asks about unsaved edits.
-- Change an object's Content-Type and user metadata, and see or change whether it is private or public, from the details panel; make everything in a folder private or public at once.
+- Change an object's Content-Type, storage class (with archive/restore state detection), S3 tags, and user metadata, and see or change whether it is private or public, from the details panel; batch-edit tags or properties across up to 1,000 selected files with per-item failure reporting; or make everything in a folder private or public at once.
 - Import files into a bucket from web addresses.
 - Copy the address of files, folders and buckets, or the public web address of files.
 - Set how many transfers run at once, a speed limit for each transfer, and an optional custom staging directory (with live free-space display) for temporary files used by fallback cross-connection copies, URL imports, and sync snapshots.
-- Make a signed link to an object that expires after an hour, a day or a week.
-- Create and delete buckets, turn versioning on or pause it, and edit a bucket's policy, where the service and the keys allow it.
+- Make signed download links for one object or up to 1,000 selected objects at once (expiring after an hour, a day, or a week), with clipboard copy, raw `.txt` export, and spreadsheet-safe `.csv` export.
+- Create and delete buckets, turn versioning on or pause it, and edit bucket policies, CORS rules, and Lifecycle rules (with strict lossless XML verification and read-only fallback for unrecognized provider extensions), where the service and keys allow it.
 - Show an object's version history, download a chosen version, and restore an older version or delete a version for good on buckets with versioning turned on.
 - Sync a folder on this computer to storage: compare first, see what would be uploaded, then start, or save the setup as a scheduled one-way sync job managed from the sidebar. Nothing in storage is deleted.
 - A details panel for the selected item, a sidebar that collapses to icons, and keyboard movement between the sidebar and the panes.

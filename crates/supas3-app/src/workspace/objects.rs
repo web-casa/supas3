@@ -9,7 +9,7 @@ use crate::listing::{Entry, EntryKind};
 use crate::location::Location;
 use crate::object_actions::{
     address_of, brief_error, file_of, link_may_expire_early, plain_address_is_known, sync_pair,
-    FileRef,
+    FileRef, ObjectRef,
 };
 use crate::object_view::{ObjectView, ObjectViewEvent};
 use crate::share_view::ShareView;
@@ -21,6 +21,135 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 impl Workspace {
+    /// Extracts explicitly selected remote files from `rows`, counting any
+    /// folders skipped by files-only batch operations.
+    pub(super) fn remote_files_from_rows(rows: &DraggedEntries) -> (Vec<ObjectRef>, usize) {
+        let Location::Objects {
+            profile_id,
+            bucket,
+            prefix,
+        } = &rows.source
+        else {
+            return (Vec::new(), 0);
+        };
+        let mut objects = Vec::new();
+        let mut skipped_folders = 0usize;
+        for entry in rows.entries.iter() {
+            match entry.kind {
+                EntryKind::File => objects.push(ObjectRef {
+                    profile_id: profile_id.clone(),
+                    bucket: bucket.clone(),
+                    key: format!("{prefix}{}", entry.name),
+                }),
+                EntryKind::Folder => skipped_folders += 1,
+                EntryKind::Bucket => {}
+            }
+        }
+        (objects, skipped_folders)
+    }
+
+    /// Opens the batch presigned-links dialog for multiple selected remote rows.
+    pub(super) fn show_share_many_rows(
+        &mut self,
+        rows: DraggedEntries,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (objects, skipped_folders) = Self::remote_files_from_rows(&rows);
+        self.show_share_many(objects, skipped_folders, window, cx);
+    }
+
+    /// Opens the presigned-links dialog for `1..=MAX_PRESIGN_BATCH` remote objects.
+    pub(super) fn show_share_many(
+        &mut self,
+        objects: Vec<ObjectRef>,
+        skipped_folders: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if objects.is_empty() {
+            Self::notify(
+                NotificationType::Info,
+                t!("batch.no_files_selected").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        }
+        let limit = supas3_core::commands::objects::MAX_PRESIGN_BATCH;
+        if objects.len() > limit {
+            Self::notify(
+                NotificationType::Error,
+                t!("share.too_many", count = objects.len(), limit = limit).into_owned(),
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let first = objects[0].clone();
+        if objects
+            .iter()
+            .any(|o| o.profile_id != first.profile_id || o.bucket != first.bucket)
+        {
+            Self::notify(
+                NotificationType::Error,
+                t!("batch.mixed_bucket").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        }
+        let profile = self.connections.read(cx).get(&first.profile_id).cloned();
+        let single = objects.len() == 1 && skipped_folders == 0;
+        cx.spawn_in(window, async move |_, cx| {
+            let traits = if single {
+                requests.write_traits(first.profile_id.clone()).await.ok()
+            } else {
+                None
+            };
+            let _ = cx.update(|window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let early = profile.as_ref().is_none_or(link_may_expire_early);
+                let plain = if single {
+                    match (&profile, traits) {
+                        (Some(profile), Some(traits)) => {
+                            plain_address_is_known(profile, traits.custom_endpoint)
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                let title: SharedString = if single {
+                    let name = first.key.rsplit('/').next().unwrap_or(first.key.as_str());
+                    t!("share.title", name = name).into_owned().into()
+                } else {
+                    t!("share.batch_title", count = objects.len())
+                        .into_owned()
+                        .into()
+                };
+                let view =
+                    cx.new(|cx| ShareView::new_many(objects, skipped_folders, early, plain, cx));
+                let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |dialog, _, _| {
+                    dialog.title(title.clone()).width(width).child(view.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
     /// Opens the dialog for one file: its content, its links or its history.
     pub(super) fn show_file(
         &mut self,

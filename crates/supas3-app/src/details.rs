@@ -20,12 +20,17 @@ pub enum Subject {
     Folder { location: Location, entry: Entry },
     /// One bucket of a connection.
     Bucket { profile_id: String, bucket: String },
-    /// Several rows: how many, and the sizes known among them.
+    /// Several rows: how many, the sizes known among them, and (when in an
+    /// S3 object folder) the explicitly selected remote files vs skipped folders.
     Many {
         count: usize,
         size: u64,
         /// Rows whose size is not known, such as folders.
         unsized_rows: usize,
+        /// Explicitly selected remote object files (empty outside `Location::Objects`).
+        objects: Vec<ObjectRef>,
+        /// Number of folder rows skipped from remote batch actions.
+        skipped_folders: usize,
     },
 }
 
@@ -38,11 +43,38 @@ pub fn subject(source: &Location, selected: &[Entry], loaded: usize) -> Subject 
             loaded,
         },
         [entry] => one(source, entry),
-        many => Subject::Many {
-            count: many.len(),
-            size: many.iter().filter_map(|entry| entry.size).sum(),
-            unsized_rows: many.iter().filter(|entry| entry.size.is_none()).count(),
-        },
+        many => {
+            let (objects, skipped_folders) = match source {
+                Location::Objects {
+                    profile_id,
+                    bucket,
+                    prefix,
+                } => {
+                    let mut objects = Vec::new();
+                    let mut skipped = 0usize;
+                    for entry in many {
+                        match entry.kind {
+                            EntryKind::File => objects.push(ObjectRef {
+                                profile_id: profile_id.clone(),
+                                bucket: bucket.clone(),
+                                key: format!("{prefix}{}", entry.name),
+                            }),
+                            EntryKind::Folder => skipped += 1,
+                            EntryKind::Bucket => {}
+                        }
+                    }
+                    (objects, skipped)
+                }
+                _ => (Vec::new(), 0),
+            };
+            Subject::Many {
+                count: many.len(),
+                size: many.iter().filter_map(|entry| entry.size).sum(),
+                unsized_rows: many.iter().filter(|entry| entry.size.is_none()).count(),
+                objects,
+                skipped_folders,
+            }
+        }
     }
 }
 
@@ -157,7 +189,31 @@ mod tests {
             Subject::Many {
                 count: 3,
                 size: 7,
-                unsized_rows: 1
+                unsized_rows: 1,
+                objects: Vec::new(),
+                skipped_folders: 0,
+            }
+        );
+        let remote = Location::objects("p", "b", "docs/");
+        assert_eq!(
+            subject(&remote, &rows, 3),
+            Subject::Many {
+                count: 3,
+                size: 7,
+                unsized_rows: 1,
+                objects: vec![
+                    ObjectRef {
+                        profile_id: "p".into(),
+                        bucket: "b".into(),
+                        key: "docs/a".into(),
+                    },
+                    ObjectRef {
+                        profile_id: "p".into(),
+                        bucket: "b".into(),
+                        key: "docs/b".into(),
+                    },
+                ],
+                skipped_folders: 1,
             }
         );
         assert_eq!(

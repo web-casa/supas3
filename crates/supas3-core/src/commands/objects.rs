@@ -5,6 +5,10 @@ use crate::s3::{FolderContent, S3Object, S3State};
 use aws_sdk_s3::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 const MAX_SORTABLE_FOLDER_ITEMS: usize = 100_000;
 const MAX_COMPLETE_LIST_REQUESTS: usize = 100;
@@ -840,17 +844,193 @@ pub async fn search_objects_cancellable(
     })
 }
 
-pub async fn get_presigned_url(
+/// Maximum number of objects permitted in a single batch presign request.
+pub const MAX_PRESIGN_BATCH: usize = 1_000;
+/// Maximum SigV4 presigned URL lifetime (7 days).
+pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 7 * 24 * 3600;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BatchPresignedItem {
+    pub key: String,
+    pub url: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BatchPresignedResult {
+    pub items: Vec<BatchPresignedItem>,
+    /// RFC 3339 expiry timestamp of the actual credential snapshot used to sign,
+    /// when the credentials provider reports one.
+    pub credentials_expires_at: Option<String>,
+    /// True when the credential snapshot expires sooner than the requested `expires_in`.
+    pub expires_before_requested: bool,
+    /// True when signing stopped early because the caller's cancellation token fired.
+    pub cancelled: bool,
+}
+
+fn validate_presign_inputs(keys: &[String], expires_in: u64) -> Result<()> {
+    if keys.is_empty() {
+        return Err(crate::error::AppError::ConfigError(
+            "Select at least one object to create signed links.".into(),
+        ));
+    }
+    if keys.len() > MAX_PRESIGN_BATCH {
+        return Err(crate::error::AppError::ConfigError(format!(
+            "At most {MAX_PRESIGN_BATCH} objects can be signed in one batch (got {}).",
+            keys.len()
+        )));
+    }
+    if expires_in == 0 || expires_in > MAX_PRESIGN_EXPIRES_SECS {
+        return Err(crate::error::AppError::ConfigError(format!(
+            "Signed link expiry must be between 1 second and {} days.",
+            MAX_PRESIGN_EXPIRES_SECS / 86_400
+        )));
+    }
+    for key in keys {
+        if key.is_empty() || key.ends_with('/') {
+            return Err(crate::error::AppError::ConfigError(format!(
+                "Signed links can only be created for object files, not folder key '{key}'."
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn presign_batch_with_snapshot(
+    base_client: &Client,
+    credentials_provider: Option<&aws_credential_types::provider::SharedCredentialsProvider>,
+    bucket_name: &str,
+    keys: &[String],
+    expires_in: u64,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<BatchPresignedResult> {
+    use aws_credential_types::provider::ProvideCredentials as _;
+    use aws_sdk_s3::presigning::PresigningConfig;
+    use std::time::{Duration, SystemTime};
+
+    let start_time = SystemTime::now();
+    let requested_lifetime = Duration::from_secs(expires_in);
+
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(BatchPresignedResult {
+            items: Vec::new(),
+            credentials_expires_at: None,
+            expires_before_requested: false,
+            cancelled: true,
+        });
+    }
+
+    let (signing_client, credentials_expires_at, expires_before_requested) = if let Some(provider) =
+        credentials_provider
+    {
+        let snapshot = provider.provide_credentials().await.map_err(|err| {
+            crate::error::AppError::S3Error(format!(
+                "Could not resolve credentials for signing: {err}"
+            ))
+        })?;
+        let (expires_at, expires_early) = match snapshot.expiry() {
+            Some(expiry) if expiry <= start_time => {
+                return Err(crate::error::AppError::ConfigError(
+                        "Your credentials have expired. Refresh or sign in again before creating signed links."
+                            .into(),
+                    ));
+            }
+            Some(expiry) => {
+                let deadline = start_time
+                    .checked_add(requested_lifetime)
+                    .unwrap_or(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::MAX / 2));
+                let formatted = chrono::DateTime::<chrono::Utc>::from(expiry).to_rfc3339();
+                (Some(formatted), expiry < deadline)
+            }
+            None => (None, false),
+        };
+        // Pin every signature in the batch to this single immutable credential
+        // snapshot so mid-batch credential rotation cannot split expiry or signer identity.
+        // Disable identity caching on the ephemeral signing client so we never leak
+        // one-shot partitions into `base_client`'s shared `LazyIdentityCache`.
+        let pinned_config = base_client
+            .config()
+            .to_builder()
+            .credentials_provider(snapshot)
+            .identity_cache(aws_sdk_s3::config::IdentityCache::no_cache())
+            .build();
+        (Client::from_conf(pinned_config), expires_at, expires_early)
+    } else {
+        (base_client.clone(), None, false)
+    };
+
+    let presigning_config = PresigningConfig::builder()
+        .start_time(start_time)
+        .expires_in(requested_lifetime)
+        .build()
+        .map_err(|err| crate::error::AppError::ConfigError(err.to_string()))?;
+
+    let mut items = Vec::with_capacity(keys.len());
+    let mut cancelled = false;
+
+    for key in keys {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            cancelled = true;
+            break;
+        }
+        let mut get_obj_builder = signing_client
+            .get_object()
+            .bucket(bucket_name)
+            .key(key)
+            .response_content_disposition("inline");
+
+        if key.to_ascii_lowercase().ends_with(".pdf") {
+            get_obj_builder = get_obj_builder.response_content_type("application/pdf");
+        }
+
+        match get_obj_builder.presigned(presigning_config.clone()).await {
+            Ok(req) => items.push(BatchPresignedItem {
+                key: key.clone(),
+                url: Some(req.uri().to_string()),
+                error: None,
+            }),
+            Err(err) => items.push(BatchPresignedItem {
+                key: key.clone(),
+                url: None,
+                error: Some(err.to_string()),
+            }),
+        }
+    }
+
+    Ok(BatchPresignedResult {
+        items,
+        credentials_expires_at,
+        expires_before_requested,
+        cancelled,
+    })
+}
+
+/// Deterministically generates presigned GET URLs for `1..=1,000` objects using
+/// a single resolved bucket region, a single credential snapshot, and a single
+/// signing start timestamp.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_presigned_urls_batch(
     bucket_name: String,
     bucket_region: Option<String>,
-    key: String,
+    keys: Vec<String>,
     expires_in: u64,
     expected_profile_id: String,
+    cancel: Option<Arc<AtomicBool>>,
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
-) -> Result<String> {
-    use aws_sdk_s3::presigning::PresigningConfig;
-    use std::time::Duration;
+) -> Result<BatchPresignedResult> {
+    validate_presign_inputs(&keys, expires_in)?;
+    if cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Ok(BatchPresignedResult {
+            items: Vec::new(),
+            credentials_expires_at: None,
+            expires_before_requested: false,
+            cancelled: true,
+        });
+    }
 
     let profile_manager = profile_state.read().await;
     let active_profile = profile_manager
@@ -861,92 +1041,107 @@ pub async fn get_presigned_url(
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
     crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
-    let bucket_region = {
+    let mut resolved_region = {
         let s3_manager = s3_state.read().await;
         s3_manager.get_bucket_region(&active_profile, &bucket_name)
     }
-    .or(bucket_region);
+    .or_else(|| bucket_region.filter(|r| !r.trim().is_empty()));
 
-    let client = {
+    // Determine effective client & whether this endpoint is native AWS (respecting
+    // profile, environment, and shared AWS config custom endpoints).
+    let (base_client, credentials_provider) = if let Some(ref region) = resolved_region {
         let s3_manager = s3_state.read().await;
-        if let Some(ref region) = bucket_region {
-            s3_manager
-                .get_client_for_region(&active_profile, region)
-                .await?
-                .clone()
-        } else {
-            s3_manager.get_client(&active_profile).await?.clone()
-        }
-    };
+        s3_manager
+            .get_client_with_provider_for_region(&active_profile, region)
+            .await?
+    } else {
+        let (default_client, default_provider, observed_gen) = {
+            let s3_manager = s3_state.read().await;
+            let gen = s3_manager.region_generation(&active_profile.id);
+            let (client, provider) = s3_manager.get_client_with_provider(&active_profile).await?;
+            (client, provider, gen)
+        };
 
-    let presigning_config_result = PresigningConfig::expires_in(Duration::from_secs(expires_in))
-        .map_err(|e| crate::error::AppError::S3Error(e.to_string()));
-
-    let mut get_obj_builder = client
-        .get_object()
-        .bucket(&bucket_name)
-        .key(&key)
-        .response_content_disposition("inline");
-
-    // Force PDF content type if extension matches, ensuring browser renders it
-    if key.to_lowercase().ends_with(".pdf") {
-        get_obj_builder = get_obj_builder.response_content_type("application/pdf");
-    }
-
-    let presigned_request_result = match presigning_config_result {
-        Ok(config) => get_obj_builder
-            .presigned(config)
-            .await
-            .map_err(|e| crate::error::AppError::S3Error(e.to_string())),
-        Err(e) => Err(e),
-    };
-
-    match presigned_request_result {
-        Ok(req) => Ok(req.uri().to_string()),
-        Err(err) => {
-            log::warn!("Presigning failed, attempting region discovery: {}", err);
-            let detected_region = {
-                let retry_client = {
-                    let s3_manager = s3_state.read().await;
-                    s3_manager.get_client(&active_profile).await?.clone()
-                };
-                crate::s3::get_bucket_region(&retry_client, &bucket_name)
-                    .await
-                    .ok()
-            };
-
-            if let Some(new_region) = detected_region {
-                let new_client = {
-                    let s3_manager = s3_state.read().await;
-                    s3_manager.set_bucket_region(&active_profile, &bucket_name, new_region.clone());
-                    s3_manager
-                        .get_client_for_region(&active_profile, &new_region)
-                        .await?
-                        .clone()
-                };
-
-                let mut get_obj = new_client
-                    .get_object()
-                    .bucket(&bucket_name)
-                    .key(&key)
-                    .response_content_disposition("inline");
-
-                if key.to_lowercase().ends_with(".pdf") {
-                    get_obj = get_obj.response_content_type("application/pdf");
-                }
-
-                let presigning_config =
-                    PresigningConfig::expires_in(Duration::from_secs(expires_in))
-                        .map_err(|e| crate::error::AppError::S3Error(e.to_string()))?;
-
-                let req = get_obj.presigned(presigning_config).await.map_err(|e| {
-                    crate::error::AppError::S3Error(format!("Retry presign failed: {}", e))
-                })?;
-                Ok(req.uri().to_string())
-            } else {
-                Err(err)
+        if crate::s3::guard::is_native_aws(&default_client) {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Ok(BatchPresignedResult {
+                    items: Vec::new(),
+                    credentials_expires_at: None,
+                    expires_before_requested: false,
+                    cancelled: true,
+                });
             }
+            if let Ok(detected) = crate::s3::get_bucket_region(&default_client, &bucket_name).await
+            {
+                if !detected.trim().is_empty() {
+                    let s3_manager = s3_state.read().await;
+                    s3_manager.set_bucket_region_if_current(
+                        &active_profile,
+                        &bucket_name,
+                        detected.clone(),
+                        observed_gen,
+                    );
+                    resolved_region = Some(detected.clone());
+                    s3_manager
+                        .get_client_with_provider_for_region(&active_profile, &detected)
+                        .await?
+                } else {
+                    (default_client, default_provider)
+                }
+            } else {
+                (default_client, default_provider)
+            }
+        } else {
+            (default_client, default_provider)
         }
+    };
+    let _ = resolved_region;
+
+    presign_batch_with_snapshot(
+        &base_client,
+        credentials_provider.as_ref(),
+        &bucket_name,
+        &keys,
+        expires_in,
+        cancel.as_ref(),
+    )
+    .await
+}
+
+pub async fn get_presigned_url(
+    bucket_name: String,
+    bucket_region: Option<String>,
+    key: String,
+    expires_in: u64,
+    expected_profile_id: String,
+    profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
+) -> Result<String> {
+    let result = get_presigned_urls_batch(
+        bucket_name,
+        bucket_region,
+        vec![key],
+        expires_in,
+        expected_profile_id,
+        None,
+        profile_state,
+        s3_state,
+    )
+    .await?;
+    let Some(item) = result.items.into_iter().next() else {
+        return Err(crate::error::AppError::S3Error(
+            "Presigning produced no URL.".into(),
+        ));
+    };
+    match item.url {
+        Some(url) => Ok(url),
+        None => Err(crate::error::AppError::S3Error(
+            item.error
+                .unwrap_or_else(|| "Could not generate signed URL.".into()),
+        )),
     }
 }
 
@@ -1275,5 +1470,259 @@ mod pagination_tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn batch_presign_validates_bounds_folder_keys_and_expiry() {
+        assert!(validate_presign_inputs(&[], 60).is_err());
+        assert!(validate_presign_inputs(&["a.txt".into()], 0).is_err());
+        assert!(validate_presign_inputs(&["a.txt".into()], MAX_PRESIGN_EXPIRES_SECS + 1).is_err());
+        assert!(validate_presign_inputs(&["dir/".into()], 60).is_err());
+        assert!(validate_presign_inputs(&["".into()], 60).is_err());
+        let too_many: Vec<String> = (0..=MAX_PRESIGN_BATCH).map(|i| format!("k{i}")).collect();
+        assert!(validate_presign_inputs(&too_many, 60).is_err());
+        assert!(
+            validate_presign_inputs(&too_many[..MAX_PRESIGN_BATCH], MAX_PRESIGN_EXPIRES_SECS)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_presign_resolves_rotating_credentials_once_and_checks_expiry() {
+        use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
+        use aws_credential_types::Credentials;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, SystemTime};
+
+        #[derive(Debug)]
+        struct RotatingProvider {
+            calls: Arc<AtomicUsize>,
+            expiry: Option<SystemTime>,
+        }
+
+        impl ProvideCredentials for RotatingProvider {
+            fn provide_credentials<'a>(
+                &'a self,
+            ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let creds = Credentials::new(
+                    format!("AKIA_ROTATED_{n}"),
+                    format!("SECRET_{n}"),
+                    Some("TOKEN".into()),
+                    self.expiry,
+                    "rotating-test",
+                );
+                aws_credential_types::provider::future::ProvideCredentials::ready(Ok(creds))
+            }
+        }
+
+        let base_client = Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .endpoint_url("https://s3.us-east-1.amazonaws.com")
+                .force_path_style(true)
+                .build(),
+        );
+
+        // 1. Rotating provider called ONCE; all URLs share exact credential & timestamp; early expiry flagged.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let soon_expiry = SystemTime::now() + Duration::from_secs(600);
+        let provider = SharedCredentialsProvider::new(RotatingProvider {
+            calls: calls.clone(),
+            expiry: Some(soon_expiry),
+        });
+        let keys = vec!["a.txt".into(), "b.pdf".into(), "c.bin".into()];
+        let res = presign_batch_with_snapshot(
+            &base_client,
+            Some(&provider),
+            "my-bucket",
+            &keys,
+            3600,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(res.expires_before_requested);
+        assert!(res.credentials_expires_at.is_some());
+        assert!(!res.cancelled);
+        assert_eq!(res.items.len(), 3);
+        let mut dates = std::collections::HashSet::new();
+        for item in &res.items {
+            let url = item.url.as_deref().unwrap();
+            assert!(
+                url.contains("AKIA_ROTATED_1"),
+                "all keys must use first snapshot: {url}"
+            );
+            let parsed = url::Url::parse(url).unwrap();
+            let amz_date = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "X-Amz-Date")
+                .map(|(_, v)| v.into_owned())
+                .unwrap();
+            dates.insert(amz_date);
+        }
+        assert_eq!(
+            dates.len(),
+            1,
+            "all URLs in a batch must share one start_time"
+        );
+        assert!(res.items[1]
+            .url
+            .as_deref()
+            .unwrap()
+            .contains("response-content-type=application%2Fpdf"));
+
+        // 2. Expired credentials rejected immediately.
+        let expired_provider = SharedCredentialsProvider::new(RotatingProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            expiry: Some(SystemTime::now() - Duration::from_secs(10)),
+        });
+        let err = presign_batch_with_snapshot(
+            &base_client,
+            Some(&expired_provider),
+            "my-bucket",
+            &keys,
+            300,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("expired"), "{err}");
+
+        // 3. Unknown expiry (None) succeeds with credentials_expires_at = None.
+        let unknown_provider = SharedCredentialsProvider::new(RotatingProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            expiry: None,
+        });
+        let unknown = presign_batch_with_snapshot(
+            &base_client,
+            Some(&unknown_provider),
+            "my-bucket",
+            &keys[..1],
+            300,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown.credentials_expires_at, None);
+        assert!(!unknown.expires_before_requested);
+
+        // 4. Cancellation stops signing before emitting remaining items.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let stopped = presign_batch_with_snapshot(
+            &base_client,
+            Some(&unknown_provider),
+            "my-bucket",
+            &keys,
+            300,
+            Some(&cancel),
+        )
+        .await
+        .unwrap();
+        assert!(stopped.cancelled);
+        assert!(stopped.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_presign_bucket_domain_rewrites_path_rejects_other_bucket_and_serves_http_get() {
+        use crate::commands::test_s3::{response, scripted_endpoint};
+        use crate::credentials::{Addressing, CredentialType, Profile, ProfileManager, WriteGuard};
+        use crate::s3::guard::{BucketDomainInterceptor, WriteGuardInterceptor};
+        use crate::s3::S3ClientManager;
+        use aws_credential_types::provider::SharedCredentialsProvider;
+        use aws_credential_types::Credentials;
+        use tokio::sync::RwLock;
+
+        // Scripted HTTP server expects ONE real HTTP GET for the presigned URL!
+        let (endpoint, server) = scripted_endpoint(vec![response(
+            200,
+            "Content-Type: text/plain\r\n",
+            "hello-domain",
+        )])
+        .await;
+
+        let mut profile = Profile::new(
+            "domain-presign".into(),
+            CredentialType::CustomEndpoint {
+                endpoint_url: endpoint.clone(),
+                access_key_id: "AKIA".into(),
+                secret_access_key: "SECRET".into(),
+            },
+            Some("cn-hangzhou".into()),
+        );
+        profile.compat.addressing = Addressing::BucketDomain;
+        profile.compat.default_bucket = Some("bound-bucket".into());
+        profile.compat.write_guard = WriteGuard::OssForbidOverwrite;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut profiles = ProfileManager::new(root.path().join("profiles"), true).unwrap();
+        let saved = profiles.add_profile(profile).await.unwrap();
+        profiles.set_active_profile(&saved.id).await.unwrap();
+        let profile_state = Arc::new(RwLock::new(profiles));
+
+        let creds = Credentials::new("AKIA", "SECRET", None, None, "test");
+        let provider = SharedCredentialsProvider::new(creds.clone());
+        let client = Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version_latest()
+                .region(aws_sdk_s3::config::Region::new("cn-hangzhou"))
+                .credentials_provider(creds)
+                .endpoint_url(&endpoint)
+                .force_path_style(true)
+                .interceptor(WriteGuardInterceptor::new(WriteGuard::OssForbidOverwrite))
+                .interceptor(BucketDomainInterceptor::new("bound-bucket"))
+                .build(),
+        );
+        let manager = S3ClientManager::new();
+        manager.insert_test_client_with_provider(&saved, "cn-hangzhou", client, provider);
+        let s3_state = Arc::new(RwLock::new(manager));
+
+        // 1. Out-of-bound bucket rejected before any signing or network access.
+        let denied = get_presigned_urls_batch(
+            "other-bucket".into(),
+            None,
+            vec!["a.txt".into()],
+            300,
+            saved.id.clone(),
+            None,
+            State::new(&profile_state),
+            State::new(&s3_state),
+        )
+        .await
+        .unwrap_err();
+        assert!(denied.to_string().contains("bound to bucket"), "{denied}");
+
+        // 2. Bound bucket signs without AWS region probe and strips `/bound-bucket`.
+        let batch = get_presigned_urls_batch(
+            "bound-bucket".into(),
+            None,
+            vec!["dir/hello.txt".into()],
+            300,
+            saved.id.clone(),
+            None,
+            State::new(&profile_state),
+            State::new(&s3_state),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.items.len(), 1);
+        let url = batch.items[0].url.as_deref().unwrap();
+        let parsed = url::Url::parse(url).unwrap();
+        assert_eq!(parsed.path(), "/dir/hello.txt");
+        assert!(parsed.query().unwrap_or("").contains("X-Amz-Signature="));
+
+        // 3. Perform an actual HTTP GET using the generated presigned URL.
+        let http_res = reqwest::get(url).await.unwrap();
+        assert_eq!(http_res.status().as_u16(), 200);
+        assert_eq!(http_res.text().await.unwrap(), "hello-domain");
+
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("GET /dir/hello.txt?"));
     }
 }

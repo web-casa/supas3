@@ -6,25 +6,37 @@ fn properties_seen_are_compared_whole() {
         etag: "\"e\"".into(),
         content_type: Some("text/plain".into()),
         metadata: metadata.clone(),
+        storage_class: Some("STANDARD".into()),
         last_modified: Some("2026-10-22T10:00:00Z".into()),
     };
     let now = Some("2026-10-22T10:00:00Z");
-    assert!(seen.matches(Some("text/plain"), Some(&metadata), now));
-    assert!(!seen.matches(Some("text/html"), Some(&metadata), now));
-    assert!(!seen.matches(Some("text/plain"), None, now));
+    assert!(seen.matches(Some("text/plain"), Some(&metadata), Some("STANDARD"), now));
+    // S3 omits default STANDARD on some responses; None and STANDARD compare equal.
+    assert!(seen.matches(Some("text/plain"), Some(&metadata), None, now));
     assert!(!seen.matches(
         Some("text/plain"),
         Some(&metadata),
+        Some("STANDARD_IA"),
+        now
+    ));
+    assert!(!seen.matches(Some("text/html"), Some(&metadata), Some("STANDARD"), now));
+    assert!(!seen.matches(Some("text/plain"), None, Some("STANDARD"), now));
+    assert!(!seen.matches(
+        Some("text/plain"),
+        Some(&metadata),
+        Some("STANDARD"),
         Some("2026-10-22T10:00:01Z")
     ));
     let bare = super::SeenProperties {
         content_type: None,
         metadata: Default::default(),
+        storage_class: None,
         ..seen
     };
     // No metadata reported is the same as none seen.
-    assert!(bare.matches(None, None, now));
-    assert!(!bare.matches(Some("application/octet-stream"), None, now));
+    assert!(bare.matches(None, None, None, now));
+    assert!(bare.matches(None, None, Some("STANDARD"), now));
+    assert!(!bare.matches(Some("application/octet-stream"), None, None, now));
 }
 
 use super::{
@@ -139,6 +151,13 @@ fn acl_preservation_escapes_values_and_classifies_provider_errors() {
     );
     assert!(matches!(
         classify_acl_error("403 AccessDenied"),
+        Some(("access_denied", _))
+    ));
+    // 403 must still classify as access_denied even if the message mentions "not implemented".
+    assert!(matches!(
+        classify_acl_error(
+            "AccessDenied (HTTP 403): This policy is not implemented for guest users"
+        ),
         Some(("access_denied", _))
     ));
 }

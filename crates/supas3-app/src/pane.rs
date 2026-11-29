@@ -52,6 +52,10 @@ pub enum PaneEvent {
     /// Put these rows' addresses on the clipboard, or their plain web
     /// addresses when `public`.
     AddressesRequested { rows: DraggedEntries, public: bool },
+    /// Generate presigned links for multiple selected remote files.
+    ShareManyRequested(DraggedEntries),
+    /// Batch edit tags or properties for multiple selected remote files.
+    BatchPropertiesRequested(DraggedEntries),
     /// Files were dragged in from outside the application onto `target`.
     FilesDropped {
         paths: Vec<std::path::PathBuf>,
@@ -590,6 +594,8 @@ impl Pane {
             RowCommand::CopyAddresses { rows, public } => {
                 cx.emit(PaneEvent::AddressesRequested { rows, public })
             }
+            RowCommand::ShareMany(rows) => cx.emit(PaneEvent::ShareManyRequested(rows)),
+            RowCommand::BatchProperties(rows) => cx.emit(PaneEvent::BatchPropertiesRequested(rows)),
             RowCommand::EntriesDroppedInto {
                 dragged,
                 target,

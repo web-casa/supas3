@@ -230,6 +230,11 @@ impl Workspace {
                                 pane.locations_changed(locations.as_deref(), *settled, cx);
                             });
                         }
+                        if workspace.settings.details_open {
+                            workspace
+                                .details
+                                .update(cx, |details, cx| details.reload(cx));
+                        }
                     }
                     TaskCenterEvent::StorageFailed(errors) => {
                         workspace.storage_failed(errors, cx);
@@ -493,6 +498,12 @@ impl Workspace {
             }
             PaneEvent::AddressesRequested { rows, public } => {
                 self.copy_addresses(rows.clone(), *public, window, cx);
+            }
+            PaneEvent::ShareManyRequested(rows) => {
+                self.show_share_many_rows(rows.clone(), window, cx);
+            }
+            PaneEvent::BatchPropertiesRequested(rows) => {
+                self.show_batch_properties_rows(rows.clone(), window, cx);
             }
             PaneEvent::MoveRequested(taken) => {
                 let target = self.pane(Self::other(side)).read(cx).location().clone();

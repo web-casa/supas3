@@ -4,7 +4,8 @@
 //! and reports through a shared table the task center reads, the same way it
 //! reads transfer events. Jobs do not survive a restart.
 
-use crate::tasks::{Task, TaskKind, TaskOrigin, TaskState};
+use crate::location::Location;
+use crate::tasks::{Task, TaskFailure, TaskKind, TaskOrigin, TaskState};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,15 +32,27 @@ pub struct JobLabel {
     pub target: String,
 }
 
+/// Structured terminal outcome for rich application jobs (such as batch updates).
+#[derive(Debug, Clone)]
+pub struct JobOutcome {
+    pub state: TaskState,
+    pub summary: Option<String>,
+    pub failures: Vec<TaskFailure>,
+    pub modified_count: usize,
+}
+
 /// What a running job sees: where to report progress, and whether it was
-/// asked to stop.
+/// asked to stop. Cloning shares the same cancellation and progress counters,
+/// allowing async callbacks to report progress safely.
+#[derive(Clone)]
 pub struct JobContext {
     id: String,
     label: JobLabel,
+    affected: Vec<Location>,
     created_at: i64,
     cancel: Arc<AtomicBool>,
-    last_processed: AtomicU64,
-    last_total: AtomicU64,
+    last_processed: Arc<AtomicU64>,
+    last_total: Arc<AtomicU64>,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -50,14 +63,40 @@ impl JobContext {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    /// Reports how much is done, in whatever unit `total` uses.
-    pub fn progress(&self, processed: u64, total: u64) {
-        self.last_processed.store(processed, Ordering::Relaxed);
-        self.last_total.store(total, Ordering::Relaxed);
-        self.report(TaskState::Running, processed, total);
+    /// Returns the shared cancellation token so async backend work can observe
+    /// cancellation directly and stop claiming unstarted items.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
     }
 
-    fn report(&self, state: TaskState, processed: u64, total: u64) {
+    /// Reports how much is done, in whatever unit `total` uses. Uses monotonic
+    /// updates so concurrent worker callbacks never cause progress flicker.
+    pub fn progress(&self, processed: u64, total: u64) {
+        let monotonic = self
+            .last_processed
+            .fetch_max(processed, Ordering::AcqRel)
+            .max(processed);
+        self.last_total.fetch_max(total, Ordering::AcqRel);
+        let monotonic_total = self.last_total.load(Ordering::Acquire);
+        self.report(
+            TaskState::Running,
+            monotonic,
+            monotonic_total,
+            None,
+            Vec::new(),
+            0,
+        );
+    }
+
+    fn report(
+        &self,
+        state: TaskState,
+        processed: u64,
+        total: u64,
+        outcome_summary: Option<String>,
+        failures: Vec<TaskFailure>,
+        modified_count: usize,
+    ) {
         let task = Task {
             id: self.id.clone(),
             kind: self.label.kind,
@@ -74,18 +113,28 @@ impl JobContext {
             pausable: false,
             kept: false,
             origin: TaskOrigin::App,
-            affected: Vec::new(),
+            affected: self.affected.clone(),
             created_at: self.created_at,
+            outcome_summary,
+            failures,
+            modified_count,
         };
         let mut shared = lock(&self.shared);
-        // An end is never replaced by a later progress report.
-        let ended = shared
-            .changed
-            .get(&self.id)
-            .is_some_and(|held| !held.state.is_active());
-        if !ended {
-            shared.changed.insert(self.id.clone(), task);
+        // An end is never replaced by a later progress report, and a slower
+        // concurrent Running report never rewinds an already-recorded count.
+        if let Some(held) = shared.changed.get(&self.id) {
+            if !held.state.is_active() {
+                return;
+            }
+            if task.state == TaskState::Running
+                && held.state == TaskState::Running
+                && task.processed < held.processed
+                && task.total <= held.total
+            {
+                return;
+            }
         }
+        shared.changed.insert(self.id.clone(), task);
     }
 }
 
@@ -111,6 +160,37 @@ impl AppJobs {
         total: u64,
         work: impl FnOnce(&JobContext) -> Result<(), JobError> + Send + 'static,
     ) -> String {
+        self.start_with_outcome(label, Vec::new(), total, move |ctx| match work(ctx) {
+            Ok(()) => JobOutcome {
+                state: TaskState::Completed,
+                summary: None,
+                failures: Vec::new(),
+                modified_count: 0,
+            },
+            Err(JobError::Cancelled) => JobOutcome {
+                state: TaskState::Cancelled,
+                summary: None,
+                failures: Vec::new(),
+                modified_count: 0,
+            },
+            Err(JobError::Failed(message)) => JobOutcome {
+                state: TaskState::Failed(message),
+                summary: None,
+                failures: Vec::new(),
+                modified_count: 0,
+            },
+        })
+    }
+
+    /// Starts a job that reports rich terminal details (partial failures,
+    /// settled counts after cancellation, and affected locations).
+    pub fn start_with_outcome(
+        &self,
+        label: JobLabel,
+        affected: Vec<Location>,
+        total: u64,
+        work: impl FnOnce(&JobContext) -> JobOutcome + Send + 'static,
+    ) -> String {
         let id = format!("app-{}", uuid_like());
         let cancel = Arc::new(AtomicBool::new(false));
         lock(&self.shared)
@@ -119,13 +199,14 @@ impl AppJobs {
         let context = JobContext {
             id: id.clone(),
             label,
+            affected,
             created_at: now_millis(),
             cancel,
-            last_processed: AtomicU64::new(0),
-            last_total: AtomicU64::new(total),
+            last_processed: Arc::new(AtomicU64::new(0)),
+            last_total: Arc::new(AtomicU64::new(total)),
             shared: self.shared.clone(),
         };
-        context.report(TaskState::Queued, 0, total);
+        context.report(TaskState::Queued, 0, total, None, Vec::new(), 0);
         let shared = self.shared.clone();
         let spawn_result = std::thread::Builder::new()
             .name("supas3-job".into())
@@ -133,15 +214,25 @@ impl AppJobs {
                 context.progress(0, total);
                 let outcome =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&context)));
-                let state = match outcome {
-                    Ok(Ok(())) => TaskState::Completed,
-                    Ok(Err(JobError::Cancelled)) => TaskState::Cancelled,
-                    Ok(Err(JobError::Failed(message))) => TaskState::Failed(message),
-                    Err(_) => TaskState::Failed("The job stopped unexpectedly.".into()),
+                let final_outcome = match outcome {
+                    Ok(out) => out,
+                    Err(_) => JobOutcome {
+                        state: TaskState::Failed("The job stopped unexpectedly.".into()),
+                        summary: None,
+                        failures: Vec::new(),
+                        modified_count: 0,
+                    },
                 };
                 let processed = context.last_processed.load(Ordering::Relaxed);
                 let final_total = context.last_total.load(Ordering::Relaxed);
-                context.report(state, processed, final_total);
+                context.report(
+                    final_outcome.state,
+                    processed,
+                    final_total,
+                    final_outcome.summary,
+                    final_outcome.failures,
+                    final_outcome.modified_count,
+                );
                 lock(&shared).cancels.remove(&context.id);
             });
         if let Err(error) = spawn_result {
