@@ -12,6 +12,9 @@ pub enum AppError {
     #[error("Invalid credentials: {0}")]
     InvalidCredentials(String),
 
+    #[error("Missing credentials: {0}")]
+    MissingCredentials(String),
+
     #[error("Connection failed: {0}")]
     ConnectionFailed(String),
 

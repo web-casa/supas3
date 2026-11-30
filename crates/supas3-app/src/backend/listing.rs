@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::{Requests, CLOSING};
+use super::{BackendError, Requests, CLOSING};
 use crate::listing::{sort_entries, Entry, EntryKind, Page, Sort};
 use crate::location::Location;
 use std::path::Path;
@@ -114,29 +114,35 @@ pub(super) fn format_system_time(time: std::time::SystemTime) -> String {
 }
 
 impl Requests {
-    /// Loads one page of a location. `token` continues an earlier page;
-    /// `fresh` bypasses the backend's listing cache.
-    pub async fn list(
+    /// Loads one page of a location, preserving structured [`BackendError`] so
+    /// panes can distinguish missing credentials from transport/S3 errors.
+    pub async fn list_typed(
         &self,
         location: Location,
         token: Option<String>,
         fresh: bool,
         sort: Sort,
-    ) -> Result<Page, String> {
+    ) -> Result<Page, BackendError> {
         match location {
-            Location::Local(_) if self.closing.load(Ordering::Acquire) => Err(CLOSING.to_string()),
+            Location::Local(_) if self.closing.load(Ordering::Acquire) => {
+                Err(BackendError::other(CLOSING))
+            }
             Location::Local(path) => self
                 .runtime
                 .spawn_blocking(move || list_local_sorted(&path, sort))
                 .await
-                .map_err(|error| format!("The request was interrupted: {error}"))?,
+                .map_err(|error| {
+                    BackendError::other(format!("The request was interrupted: {error}"))
+                })?
+                .map_err(BackendError::other),
             Location::Buckets { profile_id } => {
-                self.run(move |core| async move {
+                self.run_typed(move |core| async move {
                     let buckets = with_profile(
                         profile_id,
-                        buckets::list_buckets(core.profiles(), core.s3()),
+                        buckets::list_buckets_typed(core.profiles(), core.s3()),
                     )
-                    .await?;
+                    .await
+                    .map_err(BackendError::from_core)?;
                     let mut entries: Vec<Entry> = buckets
                         .into_iter()
                         .map(|bucket| Entry {
@@ -162,7 +168,7 @@ impl Requests {
                 bucket,
                 prefix,
             } => {
-                self.run(move |core| async move {
+                self.run_typed(move |core| async move {
                     let listed = with_profile(
                         profile_id.clone(),
                         objects::list_objects(
@@ -181,11 +187,26 @@ impl Requests {
                         ),
                     )
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(BackendError::from_core)?;
                     Ok(object_page(&prefix, listed))
                 })
                 .await
             }
         }
+    }
+
+    /// Loads one page of a location. `token` continues an earlier page;
+    /// `fresh` bypasses the backend's listing cache.
+    #[cfg(test)]
+    pub async fn list(
+        &self,
+        location: Location,
+        token: Option<String>,
+        fresh: bool,
+        sort: Sort,
+    ) -> Result<Page, String> {
+        self.list_typed(location, token, fresh, sort)
+            .await
+            .map_err(|error| error.message)
     }
 }

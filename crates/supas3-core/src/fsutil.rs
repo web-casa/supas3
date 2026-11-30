@@ -289,6 +289,295 @@ pub fn available_disk_space(path: &Path) -> io::Result<u64> {
     }
 }
 
+/// Stable directory identity (`(volume, index)` = device/inode on Unix,
+/// volume serial + file index on Windows). Unlike [`FileIdentity`], this omits
+/// size and timestamps because adding or modifying files inside a directory
+/// updates its metadata without replacing the directory itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct FolderIdentity {
+    pub volume: u64,
+    pub index: u64,
+}
+
+/// Rejects relative path traversal / dot segments (`"."` / `".."`) even when
+/// trailing (e.g. `/tmp/sym/.`, which POSIX `lstat` resolves through `sym`),
+/// and strips non-root trailing separators so `O_NOFOLLOW` / reparse-point
+/// checks always apply to the leaf entry itself.
+fn normalize_folder_path_strict(path: &Path) -> io::Result<std::path::PathBuf> {
+    if !path.is_absolute() || path.as_os_str().len() > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose an absolute local folder path.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        for seg in path.as_os_str().as_bytes().split(|&b| b == b'/') {
+            if seg == b"." || seg == b".." {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose a direct absolute local folder path without '.' or '..' segments.",
+                ));
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        for seg in units.split(|&u| u == b'/' as u16 || u == b'\\' as u16) {
+            if seg == [b'.' as u16] || seg == [b'.' as u16, b'.' as u16] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose a direct absolute local folder path without '.' or '..' segments.",
+                ));
+            }
+        }
+    }
+    let mut normalized = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir | std::path::Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose a direct absolute local folder path without '.' or '..' segments.",
+                ));
+            }
+            other => normalized.push(other),
+        }
+    }
+    Ok(normalized)
+}
+
+/// Validates that `path` is an absolute path to a real, non-symlink directory,
+/// opens it directly without following a leaf symlink or Windows reparse point,
+/// verifies its canonical path still resolves to the exact opened directory
+/// handle, and returns `(canonical_path, open_dir_handle, FolderIdentity)`.
+pub fn open_verified_folder(
+    path: &Path,
+) -> io::Result<(std::path::PathBuf, std::fs::File, FolderIdentity)> {
+    let normalized = normalize_folder_path_strict(path)?;
+    // Open the leaf directly with O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT
+    // BEFORE canonicalizing so trailing slashes or concurrent leaf swaps cannot
+    // bypass symlink/junction rejection.
+    let file = open_directory_nofollow(&normalized)?;
+    let file_id = FileIdentity::of_file(&file)?;
+    if file_id.volume == 0 && file_id.index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This filesystem does not expose a verifiable folder identity.",
+        ));
+    }
+    let canonical = std::fs::canonicalize(&normalized)?;
+    let canonical_id = FileIdentity::of(&canonical)?;
+    if canonical_id != file_id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Local folder changed while verifying its path.",
+        ));
+    }
+    let identity = FolderIdentity {
+        volume: file_id.volume,
+        index: file_id.index,
+    };
+    Ok((canonical, file, identity))
+}
+
+/// Inspects a local directory and returns its canonical path and verifiable
+/// [`FolderIdentity`] without leaving a handle open.
+pub fn inspect_local_folder(path: &Path) -> io::Result<(std::path::PathBuf, FolderIdentity)> {
+    let (canonical, _file, identity) = open_verified_folder(path)?;
+    Ok((canonical, identity))
+}
+
+fn open_directory_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        // Omit FILE_SHARE_DELETE so `cap_std::fs::Dir` can rely on the opened
+        // directory handle staying pinned against rename/delete while scanning.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(
+                windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                    | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+            )
+            .custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS
+                    | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || (meta.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a real local folder, not a symlink or junction.",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a real local folder, not a symlink.",
+            ));
+        }
+        std::fs::File::open(path)
+    }
+}
+
+/// Error returned by [`read_bounded_file`] so callers can distinguish missing
+/// files, oversized files, non-regular files, and I/O errors without buffering
+/// unbounded input in memory.
+#[derive(Debug)]
+pub enum BoundedReadError {
+    NotFound,
+    NotRegularFile,
+    TooLarge { max_bytes: usize },
+    Io(io::Error),
+}
+
+impl std::fmt::Display for BoundedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("File not found."),
+            Self::NotRegularFile => f.write_str("Only regular files are supported."),
+            Self::TooLarge { max_bytes } => {
+                write!(
+                    f,
+                    "File exceeds the maximum allowed size of {max_bytes} bytes."
+                )
+            }
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// Opens a regular file without blocking on Unix FIFOs and reads at most
+/// `max_bytes`, failing closed without unbounded allocation if the file is not
+/// a regular file or grows past `max_bytes`.
+pub fn read_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read as _;
+
+    let file = {
+        #[cfg(unix)]
+        {
+            match rustix::fs::open(
+                path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            ) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(errno) => {
+                    let err = io::Error::from(errno);
+                    return Err(if err.kind() == io::ErrorKind::NotFound {
+                        BoundedReadError::NotFound
+                    } else {
+                        BoundedReadError::Io(err)
+                    });
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use std::os::windows::io::AsRawHandle as _;
+
+            // Non-blocking metadata pre-check rejects directories and obvious
+            // non-files before opening handles (preventing blocking opens on
+            // named pipes or console devices).
+            match std::fs::metadata(path) {
+                Ok(pre_meta) if !pre_meta.file_type().is_file() => {
+                    return Err(BoundedReadError::NotRegularFile);
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(BoundedReadError::NotFound);
+                }
+                Err(err) => return Err(BoundedReadError::Io(err)),
+            }
+
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(BoundedReadError::NotFound);
+                }
+                Err(err) => return Err(BoundedReadError::Io(err)),
+            };
+            let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            // SAFETY: `file` owns a live Win32 handle for the duration of this call.
+            let file_type = unsafe { windows_sys::Win32::Storage::FileSystem::GetFileType(handle) };
+            if file_type != windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK {
+                return Err(BoundedReadError::NotRegularFile);
+            }
+            file
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(BoundedReadError::NotFound);
+                }
+                Err(err) => return Err(BoundedReadError::Io(err)),
+            }
+        }
+    };
+
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(BoundedReadError::TooLarge { max_bytes });
+    }
+
+    let limit = (max_bytes as u64).saturating_add(1);
+    let initial_cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes)
+        .min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge { max_bytes });
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{available_disk_space, rename_no_clobber, FileIdentity};
@@ -361,5 +650,63 @@ mod tests {
         std::fs::create_dir(&three).unwrap();
         assert!(rename_no_clobber(&two, &three).is_err());
         assert!(two.join("inside").exists());
+    }
+
+    #[test]
+    fn open_verified_folder_detects_replacement_and_rejects_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("sync-root");
+        std::fs::create_dir(&target).unwrap();
+        let (canonical, _file, first_id) = super::open_verified_folder(&target).unwrap();
+        assert!(canonical.is_absolute());
+
+        // Adding a file inside the directory must NOT change FolderIdentity.
+        std::fs::write(target.join("a.txt"), b"hello").unwrap();
+        let (_, _, same_id) = super::open_verified_folder(&target).unwrap();
+        assert_eq!(first_id, same_id);
+
+        // Replacing the directory with a different directory changes FolderIdentity.
+        let replacement = root.path().join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+        let (_, _, replaced_id) = super::open_verified_folder(&target).unwrap();
+        assert_ne!(first_id, replaced_id);
+
+        // Symlinked folder is rejected.
+        #[cfg(unix)]
+        {
+            let link = root.path().join("symlink-folder");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(super::open_verified_folder(&link).is_err());
+            // Trailing slash and trailing `/.` must NOT bypass leaf symlink rejection.
+            let with_slash = std::path::PathBuf::from(format!("{}/", link.display()));
+            let with_dot = std::path::PathBuf::from(format!("{}/.", link.display()));
+            let with_parent = root.path().join("sync-root/../sync-root");
+            assert!(super::open_verified_folder(&with_slash).is_err());
+            assert!(super::open_verified_folder(&with_dot).is_err());
+            assert!(super::open_verified_folder(&with_parent).is_err());
+        }
+    }
+
+    #[test]
+    fn read_bounded_file_enforces_limit_and_rejects_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("payload.json");
+        std::fs::write(&file, b"1234567890").unwrap();
+
+        assert_eq!(super::read_bounded_file(&file, 10).unwrap(), b"1234567890");
+        assert!(matches!(
+            super::read_bounded_file(&file, 9),
+            Err(super::BoundedReadError::TooLarge { max_bytes: 9 })
+        ));
+        assert!(matches!(
+            super::read_bounded_file(root.path(), 1024),
+            Err(super::BoundedReadError::NotRegularFile)
+        ));
+        assert!(matches!(
+            super::read_bounded_file(&root.path().join("missing.json"), 1024),
+            Err(super::BoundedReadError::NotFound)
+        ));
     }
 }

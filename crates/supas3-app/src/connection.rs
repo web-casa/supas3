@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the connection form collects, and how it becomes a backend profile.
 
-use supas3_core::credentials::{Addressing, Compatibility, CredentialType, Profile, Provider};
+use supas3_core::credentials::{
+    credentials_match_for_secret_reuse, validate_endpoint_url_safe, Addressing, Compatibility,
+    CredentialType, Profile, Provider, SecretState,
+};
 
 /// The storage services the form offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,10 +166,14 @@ pub enum Problem {
     NameMissing,
     RegionMissing,
     EndpointMissing,
+    /// Custom endpoint URL is malformed or contains embedded credentials, query, or fragment.
+    EndpointUnsafe,
     /// Bucket-bound custom domain endpoint must be `http(s)://host[:port]` with no base path.
     BucketDomainEndpointInvalid,
     AccessKeyMissing,
     SecretKeyMissing,
+    /// Changing credential type, endpoint, or access key ID requires entering the secret again.
+    SecretRequiredForCredentialChange,
     /// Bucket-bound custom domain requires a bound bucket name.
     BucketMissing,
     /// A COS bucket name must end with `-<APPID>`.
@@ -183,15 +190,46 @@ impl Problem {
             Self::NameMissing => "problem.name_missing",
             Self::RegionMissing => "problem.region_missing",
             Self::EndpointMissing => "problem.endpoint_missing",
+            Self::EndpointUnsafe => "problem.endpoint_unsafe",
             Self::BucketDomainEndpointInvalid => "problem.bucket_domain_endpoint",
             Self::AccessKeyMissing => "problem.access_key_missing",
             Self::SecretKeyMissing => "problem.secret_key_missing",
+            Self::SecretRequiredForCredentialChange => "problem.secret_required_on_change",
             Self::BucketMissing => "problem.bucket_missing",
             Self::CosBucketNeedsAppId => "problem.cos_bucket_appid",
             Self::OssBucketHasUnderscore => "problem.oss_bucket_underscore",
             Self::BucketHasDot => "problem.bucket_dot",
         }
     }
+}
+
+/// How an AWS connection authenticates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AwsAuthMode {
+    /// Static access key + secret key entered in the form.
+    AccessKeys,
+    /// Named profile from `~/.aws/config` / `~/.aws/credentials` (`None` preserves
+    /// an imported `SharedConfig { profile_name: None }`).
+    SharedConfig(Option<String>),
+    /// Process environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`).
+    Environment,
+}
+
+/// Context under which a [`Draft`] is validated.
+#[derive(Debug, Clone, Copy)]
+pub enum DraftValidationMode<'a> {
+    /// Creating a new connection.
+    Create,
+    /// Saving edits to an existing connection.
+    Edit {
+        existing: &'a Profile,
+        secret_state: SecretState,
+    },
+    /// Testing the draft against storage.
+    Test {
+        existing: Option<&'a Profile>,
+        secret_state: SecretState,
+    },
 }
 
 /// The form's values.
@@ -203,7 +241,7 @@ pub struct Draft {
     /// Left empty to use the service's endpoint for the region.
     pub endpoint: String,
     pub access_key: String,
-    /// Empty when editing means "keep the stored secret".
+    /// Empty when editing means "keep the stored secret" (when credentials match).
     pub secret_key: String,
     pub session_token: String,
     /// Optional bucket to open directly, for credentials that cannot list buckets
@@ -211,9 +249,8 @@ pub struct Draft {
     pub bucket: String,
     /// For Alibaba Cloud OSS: connect through a custom domain bound directly to `bucket`.
     pub bucket_domain: bool,
-    /// For AWS: the profile of this computer's AWS configuration to connect
-    /// with, instead of keys typed here.
-    pub aws_profile: Option<String>,
+    /// For AWS: typed keys, a shared AWS config profile, or environment variables.
+    pub aws_auth: AwsAuthMode,
 }
 
 impl Draft {
@@ -228,12 +265,12 @@ impl Draft {
             session_token: String::new(),
             bucket: String::new(),
             bucket_domain: false,
-            aws_profile: None,
+            aws_auth: AwsAuthMode::AccessKeys,
         }
     }
 
     /// The values of a saved profile. The secret is never read back into the
-    /// form; leaving it empty keeps the stored one.
+    /// form; leaving it empty keeps the stored one when credential identity is unchanged.
     pub fn from_profile(profile: &Profile) -> Self {
         let (endpoint, access_key) = match &profile.credential_type {
             CredentialType::CustomEndpoint {
@@ -243,6 +280,13 @@ impl Draft {
             } => (endpoint_url.clone(), access_key_id.clone()),
             CredentialType::Manual { access_key_id, .. } => (String::new(), access_key_id.clone()),
             _ => (String::new(), String::new()),
+        };
+        let aws_auth = match &profile.credential_type {
+            CredentialType::Environment => AwsAuthMode::Environment,
+            CredentialType::SharedConfig { profile_name } => {
+                AwsAuthMode::SharedConfig(profile_name.clone())
+            }
+            _ => AwsAuthMode::AccessKeys,
         };
         Self {
             service: Service::of(profile),
@@ -254,20 +298,35 @@ impl Draft {
             session_token: String::new(),
             bucket: profile.compat.default_bucket.clone().unwrap_or_default(),
             bucket_domain: profile.compat.addressing == Addressing::BucketDomain,
-            aws_profile: match &profile.credential_type {
-                CredentialType::SharedConfig { profile_name } => Some(
-                    profile_name
-                        .clone()
-                        .unwrap_or_else(|| "default".to_string()),
-                ),
-                _ => None,
-            },
+            aws_auth,
         }
     }
 
     /// Whether the connection uses a profile of the AWS configuration.
     pub fn uses_aws_profile(&self) -> bool {
-        self.service == Service::Aws && self.aws_profile.is_some()
+        self.service == Service::Aws && matches!(self.aws_auth, AwsAuthMode::SharedConfig(_))
+    }
+
+    /// Whether the connection uses process environment variables.
+    pub fn uses_env_credentials(&self) -> bool {
+        self.service == Service::Aws && matches!(self.aws_auth, AwsAuthMode::Environment)
+    }
+
+    /// Whether the connection uses static access/secret keys entered in the form.
+    pub fn uses_access_keys(&self) -> bool {
+        !self.uses_aws_profile() && !self.uses_env_credentials()
+    }
+
+    /// Shared AWS profile name when [`Self::uses_aws_profile`] is true.
+    #[cfg(test)]
+    pub fn aws_profile_name(&self) -> Option<&str> {
+        if self.service != Service::Aws {
+            return None;
+        }
+        match &self.aws_auth {
+            AwsAuthMode::SharedConfig(name) => Some(name.as_deref().unwrap_or("default")),
+            _ => None,
+        }
     }
 
     /// Whether the connection uses an Alibaba Cloud OSS bucket-bound custom domain.
@@ -291,36 +350,107 @@ impl Draft {
         }
     }
 
-    /// Everything that stops the draft from being saved. `editing` allows an
-    /// empty secret, which keeps the stored one.
-    pub fn problems(&self, editing: bool) -> Vec<Problem> {
+    /// Whether saving or testing an existing non-missing connection with an
+    /// empty secret is blocked because type, endpoint, or AKID changed.
+    pub fn requires_secret_reentry_on_change(&self, existing: &Profile) -> bool {
+        if !self.uses_access_keys() || !self.secret_key.is_empty() {
+            return false;
+        }
+        let candidate = self.to_profile(Some(existing));
+        !credentials_match_for_secret_reuse(existing, &candidate)
+    }
+
+    /// Everything that stops the draft from being saved or tested in `mode`.
+    pub fn problems_for(&self, mode: DraftValidationMode<'_>) -> Vec<Problem> {
         let mut problems = Vec::new();
         if self.name.trim().is_empty() {
             problems.push(Problem::NameMissing);
         }
         if self.region.trim().is_empty()
             && !matches!(self.service, Service::Generic | Service::Minio)
-            && !self.uses_aws_profile()
+            && self.uses_access_keys()
         {
             problems.push(Problem::RegionMissing);
         }
-        if self.service != Service::Aws && self.effective_endpoint().is_none() {
-            problems.push(Problem::EndpointMissing);
-        } else if self.uses_bucket_domain()
-            && supas3_core::credentials::compat::validate_bucket_domain_endpoint(&self.endpoint)
-                .is_err()
-        {
-            problems.push(Problem::BucketDomainEndpointInvalid);
-        }
-        // Keys in the AWS configuration are the SDK's to read.
-        if !self.uses_aws_profile() {
-            if self.access_key.trim().is_empty() {
-                problems.push(Problem::AccessKeyMissing);
+        if self.service != Service::Aws {
+            match self.effective_endpoint() {
+                None => problems.push(Problem::EndpointMissing),
+                Some(ep) => {
+                    if self.uses_bucket_domain() {
+                        if supas3_core::credentials::compat::validate_bucket_domain_endpoint(&ep)
+                            .is_err()
+                        {
+                            problems.push(Problem::BucketDomainEndpointInvalid);
+                        }
+                    } else if validate_endpoint_url_safe(&ep).is_err() {
+                        problems.push(Problem::EndpointUnsafe);
+                    }
+                }
             }
-            // An edit may leave the secret empty to keep the stored one; a
-            // connection that had none is told so when saving.
-            if self.secret_key.is_empty() && !editing {
-                problems.push(Problem::SecretKeyMissing);
+        }
+        // Static access/secret key validation depends on whether we are creating,
+        // editing a complete or missing-secret connection, or testing.
+        if self.uses_access_keys() {
+            let ak_empty = self.access_key.trim().is_empty();
+            let sk_empty = self.secret_key.is_empty();
+            match mode {
+                DraftValidationMode::Create => {
+                    if ak_empty {
+                        problems.push(Problem::AccessKeyMissing);
+                    }
+                    if sk_empty {
+                        problems.push(Problem::SecretKeyMissing);
+                    }
+                }
+                DraftValidationMode::Edit {
+                    existing,
+                    secret_state,
+                } => {
+                    let is_missing = existing.needs_secret()
+                        && (secret_state == SecretState::Missing || existing.credentials_missing);
+                    if is_missing {
+                        // Missing connections allow metadata-only edits even when AKID was
+                        // omitted on export, as long as no secret is being stored without AKID.
+                        if !sk_empty && ak_empty {
+                            problems.push(Problem::AccessKeyMissing);
+                        }
+                    } else {
+                        if ak_empty {
+                            problems.push(Problem::AccessKeyMissing);
+                        }
+                        if sk_empty {
+                            if !existing.needs_secret() {
+                                problems.push(Problem::SecretKeyMissing);
+                            } else if self.requires_secret_reentry_on_change(existing) {
+                                problems.push(Problem::SecretRequiredForCredentialChange);
+                            }
+                        }
+                    }
+                }
+                DraftValidationMode::Test {
+                    existing,
+                    secret_state,
+                } => {
+                    if ak_empty {
+                        problems.push(Problem::AccessKeyMissing);
+                    }
+                    if sk_empty {
+                        match existing {
+                            None => problems.push(Problem::SecretKeyMissing),
+                            Some(ex)
+                                if !ex.needs_secret()
+                                    || ex.credentials_missing
+                                    || secret_state == SecretState::Missing =>
+                            {
+                                problems.push(Problem::SecretKeyMissing);
+                            }
+                            Some(ex) if self.requires_secret_reentry_on_change(ex) => {
+                                problems.push(Problem::SecretRequiredForCredentialChange);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
             }
         }
         let bucket = self.bucket.trim();
@@ -349,17 +479,39 @@ impl Draft {
         problems
     }
 
+    /// Convenience helper kept for tests: validates creation vs simple edit.
+    #[cfg(test)]
+    pub fn problems(&self, editing: bool) -> Vec<Problem> {
+        if editing {
+            let mut existing = self.to_profile(None);
+            existing.credentials_missing = false;
+            self.problems_for(DraftValidationMode::Edit {
+                existing: &existing,
+                secret_state: if existing.needs_secret() {
+                    SecretState::Saved
+                } else {
+                    SecretState::NotNeeded
+                },
+            })
+        } else {
+            self.problems_for(DraftValidationMode::Create)
+        }
+    }
+
     /// Builds the profile to save. `existing` supplies the identity when an
     /// existing connection is being edited.
     pub fn to_profile(&self, existing: Option<&Profile>) -> Profile {
         let access_key_id = self.access_key.trim().to_string();
         let secret_access_key = self.secret_key.clone();
         let region = self.region.trim();
-        let credential_type = match self.service {
-            Service::Aws if self.aws_profile.is_some() => CredentialType::SharedConfig {
-                profile_name: self.aws_profile.clone(),
-            },
-            Service::Aws => CredentialType::Manual {
+        let credential_type = match (self.service, &self.aws_auth) {
+            (Service::Aws, AwsAuthMode::Environment) => CredentialType::Environment,
+            (Service::Aws, AwsAuthMode::SharedConfig(profile_name)) => {
+                CredentialType::SharedConfig {
+                    profile_name: profile_name.clone(),
+                }
+            }
+            (Service::Aws, AwsAuthMode::AccessKeys) => CredentialType::Manual {
                 access_key_id,
                 secret_access_key,
             },
@@ -369,8 +521,9 @@ impl Draft {
                 secret_access_key,
             },
         };
-        let resolved_region = if self.uses_aws_profile() {
-            // Keep None when blank so SharedConfig honors env and ~/.aws/config.
+        let resolved_region = if !self.uses_access_keys() {
+            // Keep None when blank so SharedConfig and Environment honor env
+            // variables and ~/.aws/config.
             (!region.is_empty()).then(|| region.to_string())
         } else {
             // A generic endpoint still needs a region to sign with.
@@ -686,7 +839,7 @@ mod tests {
         let draft = Draft {
             name: "work".into(),
             region: "eu-west-1".into(),
-            aws_profile: Some("work".into()),
+            aws_auth: super::AwsAuthMode::SharedConfig(Some("work".into())),
             ..Draft::new(Service::Aws)
         };
         assert!(draft.problems(false).is_empty());
@@ -700,16 +853,29 @@ mod tests {
             supas3_core::credentials::Compatibility::default()
         );
         let again = Draft::from_profile(&profile);
-        assert_eq!(again.aws_profile.as_deref(), Some("work"));
+        assert_eq!(again.aws_profile_name(), Some("work"));
         assert!(again.uses_aws_profile());
         assert!(again.problems(true).is_empty());
+
+        // Environment credentials round-trip losslessly with blank region preserved as None.
+        let env_profile =
+            supas3_core::credentials::Profile::new("Env".into(), CredentialType::Environment, None);
+        let env_draft = Draft::from_profile(&env_profile);
+        assert!(env_draft.uses_env_credentials());
+        assert!(env_draft.problems(true).is_empty());
+        let env_saved = env_draft.to_profile(Some(&env_profile));
+        assert!(matches!(
+            env_saved.credential_type,
+            CredentialType::Environment
+        ));
+        assert_eq!(env_saved.region, None);
 
         // Leaving region blank on an AWS shared profile is allowed so ~/.aws/config
         // or AWS_REGION can supply the region at runtime.
         let sso_draft = Draft {
             name: "sso".into(),
             region: String::new(),
-            aws_profile: Some("corp".into()),
+            aws_auth: super::AwsAuthMode::SharedConfig(Some("corp".into())),
             ..Draft::new(Service::Aws)
         };
         assert!(sso_draft.problems(false).is_empty());

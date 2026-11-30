@@ -21,6 +21,8 @@ pub struct SyncSource {
     #[serde(skip)]
     pub current_session: bool,
     pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_identity: Option<crate::fsutil::FolderIdentity>,
     pub relative: PathBuf,
     pub sha256: String,
     pub size: u64,
@@ -93,76 +95,109 @@ fn hash_file(
 }
 
 pub fn scan(root: &Path, prefix: &str) -> Result<Vec<LocalFile>> {
-    if !root.is_absolute()
-        || root
-            .symlink_metadata()
-            .map_err(io_error)?
-            .file_type()
-            .is_symlink()
-    {
-        return Err(io_error(
-            "Choose an absolute folder path, not a symbolic link",
-        ));
+    scan_verified(root, prefix, None)
+}
+
+/// Scans `root` strictly from an opened, no-follow directory handle. When
+/// `expected_identity` is supplied, the opened handle's [`FolderIdentity`]
+/// must match before any entries are read; otherwise the scan fails closed so
+/// a replaced directory can never be uploaded under an older approval.
+pub fn scan_verified(
+    root: &Path,
+    prefix: &str,
+    expected_identity: Option<crate::fsutil::FolderIdentity>,
+) -> Result<Vec<LocalFile>> {
+    const MAX_DEPTH: usize = 256;
+
+    let (canonical_root, dir_file, actual_identity) =
+        crate::fsutil::open_verified_folder(root).map_err(io_error)?;
+    if let Some(expected) = expected_identity {
+        if actual_identity != expected {
+            return Err(AppError::ConfigError(
+                "The local folder was replaced or moved since this job was approved. Edit the job to review and re-approve it."
+                    .into(),
+            ));
+        }
     }
-    let root = root.canonicalize().map_err(io_error)?;
-    let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).map_err(io_error)?;
+    let root_dir = Dir::from_std_file(dir_file);
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(&root)
-        .follow_links(false)
-        .max_open(16)
-    {
+    let mut pending_dirs = vec![PathBuf::new()];
+
+    while let Some(rel_dir) = pending_dirs.pop() {
         if Instant::now() > deadline {
             return Err(io_error("Local scan timed out"));
         }
-        let entry = entry.map_err(io_error)?;
-        if entry.path_is_symlink() {
-            return Err(io_error(
-                "The folder contains a symbolic link. Select a folder without links.",
-            ));
+        if rel_dir.components().count() > MAX_DEPTH {
+            return Err(io_error("Folder nesting exceeds maximum supported depth"));
         }
-        if entry.file_type().is_dir() {
-            continue;
+        let entries = if rel_dir.as_os_str().is_empty() {
+            root_dir.entries().map_err(io_error)?
+        } else {
+            root_dir
+                .open_dir(&rel_dir)
+                .map_err(io_error)?
+                .entries()
+                .map_err(io_error)?
+        };
+        for entry in entries {
+            if Instant::now() > deadline {
+                return Err(io_error("Local scan timed out"));
+            }
+            let entry = entry.map_err(io_error)?;
+            let name = entry.file_name();
+            let relative = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            let meta = root_dir.symlink_metadata(&relative).map_err(io_error)?;
+            if meta.is_symlink() {
+                return Err(io_error(
+                    "The folder contains a symbolic link. Select a folder without links.",
+                ));
+            }
+            if meta.is_dir() {
+                pending_dirs.push(relative);
+                continue;
+            }
+            if !meta.is_file() {
+                return Err(io_error("The folder contains a non-regular file"));
+            }
+            if files.len() >= MAX_FILES {
+                return Err(io_error(
+                    "Sync is limited to 10,000 files. Choose a smaller folder.",
+                ));
+            }
+            let parts = relative
+                .components()
+                .map(|p| {
+                    p.as_os_str()
+                        .to_str()
+                        .ok_or_else(|| io_error("Sync filenames must be valid Unicode"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let key = format!("{prefix}{}", parts.join("/"));
+            if key.len() > 1024 {
+                return Err(io_error("A destination key exceeds S3's 1,024-byte limit"));
+            }
+            let (size, sha256, md5) =
+                hash_file(open_source(&root_dir, &relative)?, None, deadline)?;
+            files.push(LocalFile {
+                source: SyncSource {
+                    profile_identity: String::new(),
+                    current_session: true,
+                    root: canonical_root.clone(),
+                    folder_identity: Some(actual_identity),
+                    relative,
+                    sha256,
+                    size,
+                    expected_etag: None,
+                },
+                key,
+                md5,
+            });
         }
-        if !entry.file_type().is_file() {
-            return Err(io_error("The folder contains a non-regular file"));
-        }
-        if files.len() >= MAX_FILES {
-            return Err(io_error(
-                "Sync is limited to 10,000 files. Choose a smaller folder.",
-            ));
-        }
-        let relative = entry
-            .path()
-            .strip_prefix(&root)
-            .map_err(io_error)?
-            .to_path_buf();
-        let parts = relative
-            .components()
-            .map(|p| {
-                p.as_os_str()
-                    .to_str()
-                    .ok_or_else(|| io_error("Sync filenames must be valid Unicode"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let key = format!("{prefix}{}", parts.join("/"));
-        if key.len() > 1024 {
-            return Err(io_error("A destination key exceeds S3's 1,024-byte limit"));
-        }
-        let (size, sha256, md5) = hash_file(open_source(&dir, &relative)?, None, deadline)?;
-        files.push(LocalFile {
-            source: SyncSource {
-                profile_identity: String::new(),
-                current_session: true,
-                root: root.clone(),
-                relative,
-                sha256,
-                size,
-                expected_etag: None,
-            },
-            key,
-            md5,
-        });
     }
     files.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(files)
@@ -180,8 +215,16 @@ pub fn snapshot_in(
     source: &SyncSource,
     staging_dir: Option<&Path>,
 ) -> Result<super::staging::StagingFile> {
-    let root =
-        Dir::open_ambient_dir(&source.root, cap_std::ambient_authority()).map_err(io_error)?;
+    let (_canonical, dir_file, actual_identity) =
+        crate::fsutil::open_verified_folder(&source.root).map_err(io_error)?;
+    if let Some(expected) = source.folder_identity {
+        if actual_identity != expected {
+            return Err(io_error(
+                "The local folder was replaced since preview. Preview the folder again before syncing.",
+            ));
+        }
+    }
+    let root = Dir::from_std_file(dir_file);
     let mut temp = super::staging::create_staging_file(staging_dir, Some(source.size))?;
     let (size, digest, _) = hash_file(
         open_source(&root, &source.relative)?,

@@ -55,6 +55,7 @@ async fn selected(state: &ProfileState, expected: &str) -> Result<crate::credent
         .await?
         .ok_or_else(|| AppError::ConfigError("Select a profile".into()))?;
     super::operations::validate_operation_profile(Some(expected), &profile.id)?;
+    crate::credentials::ensure_profile_credentials_ready(&profile)?;
     Ok(profile)
 }
 

@@ -191,7 +191,7 @@ impl Requests {
     /// Enables or pauses a saved job's schedule.
     pub async fn set_saved_job_enabled(&self, id: String, enabled: bool) -> Result<(), String> {
         self.run(move |core| async move {
-            jobs::set_saved_job_enabled(id, enabled, core.jobs())
+            jobs::set_saved_job_enabled(id, enabled, core.jobs(), core.profiles())
                 .await
                 .map_err(|error| error.to_string())
         })

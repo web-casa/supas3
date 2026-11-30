@@ -18,10 +18,22 @@ const MAX_SORTED_CACHE_ITEMS: usize = 100_000;
 /// without a scheme, causing the AWS SDK to fail with "dispatch failure".
 pub(crate) fn normalize_endpoint_url(url: &str) -> String {
     let trimmed = url.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
+    if let Some(rest) = trimmed.strip_prefix("http://").or_else(|| {
+        trimmed
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("http://"))
+            .and_then(|_| trimmed.get(7..))
+    }) {
+        format!("http://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("https://").or_else(|| {
+        trimmed
+            .get(..8)
+            .filter(|p| p.eq_ignore_ascii_case("https://"))
+            .and_then(|_| trimmed.get(8..))
+    }) {
+        format!("https://{rest}")
     } else {
-        format!("https://{}", trimmed)
+        format!("https://{trimmed}")
     }
 }
 
@@ -175,7 +187,8 @@ fn non_empty_region(region: Option<String>) -> Option<String> {
 pub(crate) async fn load_sdk_config(
     profile: &Profile,
     override_region: Option<String>,
-) -> aws_config::SdkConfig {
+) -> Result<aws_config::SdkConfig> {
+    crate::credentials::ensure_profile_credentials_ready(profile)?;
     let explicit_region =
         non_empty_region(override_region).or_else(|| non_empty_region(profile.region.clone()));
 
@@ -187,7 +200,7 @@ pub(crate) async fn load_sdk_config(
         }
     };
 
-    match &profile.credential_type {
+    let config = match &profile.credential_type {
         CredentialType::Environment => {
             let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
             if let Some(region) = explicit_region {
@@ -250,7 +263,8 @@ pub(crate) async fn load_sdk_config(
                 .load()
                 .await
         }
-    }
+    };
+    Ok(config)
 }
 
 pub(crate) fn client_from_sdk_config(
@@ -268,7 +282,8 @@ pub(crate) async fn build_s3_client_with_provider(
     Option<aws_credential_types::provider::SharedCredentialsProvider>,
 )> {
     validate_profile_compat(profile)?;
-    let sdk_config = load_sdk_config(profile, override_region).await;
+    crate::credentials::ensure_profile_credentials_ready(profile)?;
+    let sdk_config = load_sdk_config(profile, override_region).await?;
     let provider = sdk_config.credentials_provider();
     Ok((client_from_sdk_config(&sdk_config, profile), provider))
 }
@@ -331,8 +346,37 @@ struct FolderCache {
     generation: u64,
 }
 
+#[derive(Clone)]
+enum ClientBuildError {
+    MissingCredentials(String),
+    InvalidCredentials(String),
+    Config(String),
+    S3(String),
+}
+
+impl ClientBuildError {
+    fn from_app_error(error: AppError) -> Self {
+        match error {
+            AppError::MissingCredentials(m) => Self::MissingCredentials(m),
+            AppError::InvalidCredentials(m) => Self::InvalidCredentials(m),
+            AppError::ConfigError(m) => Self::Config(m),
+            AppError::S3Error(m) => Self::S3(m),
+            other => Self::S3(other.to_string()),
+        }
+    }
+
+    fn into_app_error(self) -> AppError {
+        match self {
+            Self::MissingCredentials(m) => AppError::MissingCredentials(m),
+            Self::InvalidCredentials(m) => AppError::InvalidCredentials(m),
+            Self::Config(m) => AppError::ConfigError(m),
+            Self::S3(m) => AppError::S3Error(m),
+        }
+    }
+}
+
 type InFlightKey = (String, String, u64, u64);
-type InFlightCell = Arc<tokio::sync::OnceCell<std::result::Result<CachedClient, String>>>;
+type InFlightCell = Arc<tokio::sync::OnceCell<std::result::Result<CachedClient, ClientBuildError>>>;
 
 /// S3 Client Manager - creates and caches S3 clients per profile and region.
 ///
@@ -447,6 +491,13 @@ impl S3ClientManager {
         Client,
         Option<aws_credential_types::provider::SharedCredentialsProvider>,
     )> {
+        // Fail closed BEFORE touching the client cache so a profile whose
+        // secret was removed externally (or marked missing) can never reuse a
+        // warm cached client.
+        if let Err(err) = crate::credentials::ensure_profile_credentials_ready(profile) {
+            self.invalidate_profile(&profile.id);
+            return Err(err);
+        }
         let identity = profile.cache_identity();
         let key = (identity.clone(), region.to_string());
 
@@ -490,7 +541,7 @@ impl S3ClientManager {
             .get_or_init(|| async {
                 self.build_client_entry(profile, override_region)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(ClientBuildError::from_app_error)
             })
             .await
             .clone();
@@ -508,7 +559,7 @@ impl S3ClientManager {
             }
         }
 
-        let cached = built.map_err(AppError::S3Error)?;
+        let cached = built.map_err(ClientBuildError::into_app_error)?;
         self.store_built_client(profile, key, profile_gen, global_gen, cached.clone());
         Ok((cached.client, cached.credentials_provider))
     }
@@ -1366,22 +1417,24 @@ mod tests {
         );
 
         // 1. override_region > profile.region
-        let sdk = super::load_sdk_config(&profile, Some("eu-west-1".into())).await;
+        let sdk = super::load_sdk_config(&profile, Some("eu-west-1".into()))
+            .await
+            .unwrap();
         assert_eq!(sdk.region().map(|r| r.as_ref()), Some("eu-west-1"));
 
         // 2. profile.region > env > shared config
         std::env::set_var("AWS_REGION", "ca-central-1");
-        let sdk = super::load_sdk_config(&profile, None).await;
+        let sdk = super::load_sdk_config(&profile, None).await.unwrap();
         assert_eq!(sdk.region().map(|r| r.as_ref()), Some("us-west-2"));
 
         // 3. env > shared config when profile.region is None
         profile.region = None;
-        let sdk = super::load_sdk_config(&profile, None).await;
+        let sdk = super::load_sdk_config(&profile, None).await.unwrap();
         assert_eq!(sdk.region().map(|r| r.as_ref()), Some("ca-central-1"));
 
         // 4. ~/.aws/config profile region when env is absent
         std::env::remove_var("AWS_REGION");
-        let sdk = super::load_sdk_config(&profile, None).await;
+        let sdk = super::load_sdk_config(&profile, None).await.unwrap();
         assert_eq!(sdk.region().map(|r| r.as_ref()), Some("ap-northeast-1"));
 
         // 5. Fallback to us-east-1 when config profile has no region
@@ -1392,7 +1445,40 @@ mod tests {
             },
             None,
         );
-        let sdk = super::load_sdk_config(&no_region, None).await;
+        let sdk = super::load_sdk_config(&no_region, None).await.unwrap();
         assert_eq!(sdk.region().map(|r| r.as_ref()), Some("us-east-1"));
+    }
+
+    #[tokio::test]
+    async fn warm_client_cache_is_evicted_and_rejected_when_credentials_become_missing() {
+        let manager = super::S3ClientManager::new();
+        let mut profile = Profile::new(
+            "Warm".into(),
+            CredentialType::CustomEndpoint {
+                endpoint_url: "http://127.0.0.1:9000".into(),
+                access_key_id: "user".into(),
+                secret_access_key: "pass".into(),
+            },
+            Some("us-east-1".into()),
+        );
+        // Populate the warm cache with valid credentials.
+        let _ = manager.get_client(&profile).await.unwrap();
+        assert!(!manager.clients.read().unwrap().clients.is_empty());
+
+        // Simulate external keychain deletion: same cache_identity, empty secret.
+        profile.credential_type = CredentialType::CustomEndpoint {
+            endpoint_url: "http://127.0.0.1:9000".into(),
+            access_key_id: "user".into(),
+            secret_access_key: String::new(),
+        };
+        let err = manager
+            .get_client(&profile)
+            .await
+            .expect_err("warm cache must reject missing credentials");
+        assert!(matches!(err, crate::error::AppError::MissingCredentials(_)));
+        assert!(
+            manager.clients.read().unwrap().clients.is_empty(),
+            "stale cached client must be evicted"
+        );
     }
 }

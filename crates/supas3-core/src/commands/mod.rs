@@ -2,6 +2,7 @@ pub mod bucket_admin;
 pub mod bucket_config;
 pub mod bucket_management;
 pub mod buckets;
+pub mod config_bundle;
 pub mod cross_copy;
 pub mod jobs;
 pub mod objects;

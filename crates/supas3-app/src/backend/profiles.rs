@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::Requests;
+use super::{BackendError, Requests};
 use supas3_core::commands::{preview, profiles};
-use supas3_core::credentials::{with_profile, Profile};
+use supas3_core::credentials::{with_profile, Profile, SecretState};
 use supas3_core::s3::WriteTraits;
 
 impl Requests {
+    #[cfg(test)]
     pub async fn profiles(&self) -> Result<Vec<Profile>, String> {
         self.run(|core| async move { profiles::list_profiles(core.profiles()).await })
             .await
+    }
+
+    pub async fn profiles_with_secret_states(&self) -> Result<Vec<(Profile, SecretState)>, String> {
+        self.run(
+            |core| async move { profiles::list_profiles_with_secret_states(core.profiles()).await },
+        )
+        .await
     }
 
     /// Adds a profile, or replaces the one with the same id.
@@ -36,25 +44,39 @@ impl Requests {
         .await
     }
 
-    /// Checks that a profile works without saving it: reads its default
-    /// bucket when it has one, otherwise lists buckets. On failure returns the
-    /// service's own explanation.
-    pub async fn check_profile(&self, profile: Profile) -> Result<(), String> {
-        self.run(move |core| async move {
+    /// Checks that a profile works without saving it, preserving structured
+    /// [`BackendErrorKind`] so callers can distinguish missing credentials
+    /// from network/auth failures without matching English strings.
+    pub async fn check_profile_typed(&self, profile: Profile) -> Result<(), BackendError> {
+        self.run_typed(move |core| async move {
             let result = match profile.compat.default_bucket.clone() {
                 Some(bucket) => {
                     let prefix = profile.compat.default_prefix.clone().unwrap_or_default();
-                    profiles::test_bucket_access(profile, bucket, prefix, core.profiles()).await?
+                    profiles::test_bucket_access_typed(profile, bucket, prefix, core.profiles())
+                        .await
+                        .map_err(BackendError::from_core)?
                 }
-                None => profiles::test_connection(profile, core.profiles()).await?,
+                None => profiles::test_connection_typed(profile, core.profiles())
+                    .await
+                    .map_err(BackendError::from_core)?,
             };
             if result.success {
                 Ok(())
             } else {
-                Err(result.message)
+                Err(BackendError::other(result.message))
             }
         })
         .await
+    }
+
+    /// Checks that a profile works without saving it: reads its default
+    /// bucket when it has one, otherwise lists buckets. On failure returns the
+    /// service's own explanation.
+    #[cfg(test)]
+    pub async fn check_profile(&self, profile: Profile) -> Result<(), String> {
+        self.check_profile_typed(profile)
+            .await
+            .map_err(|error| error.message)
     }
 
     /// How a connection's client writes: whether it uses a custom endpoint

@@ -5,7 +5,11 @@ pub mod scope;
 
 pub use compat::{Addressing, Compatibility, ListVersion, Provider, WriteGuard};
 pub use keychain::{KeychainStorage, SecretState};
-pub use manager::{CredentialType, Profile, ProfileManager};
+pub use manager::{
+    canonical_endpoint_for_comparison, credentials_match_for_secret_reuse,
+    ensure_profile_credentials_ready, validate_endpoint_url_safe, validate_profile_name,
+    CredentialType, ImportProfileOp, ImportedProfileResult, Profile, ProfileManager,
+};
 pub use scope::with_profile;
 
 use crate::error::Result;

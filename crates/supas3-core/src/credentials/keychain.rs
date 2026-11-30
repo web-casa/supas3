@@ -52,6 +52,19 @@ impl fmt::Debug for SecretsData {
     }
 }
 
+/// Internal lookup classification preserving whether a secret is persisted,
+/// session-only (in-memory or unmigrated Linux `keyutils`), absent, or
+/// temporarily unreadable because the OS keychain is unavailable.
+#[derive(Debug, Clone)]
+pub(crate) enum SecretLookup {
+    Saved(String),
+    SessionOnly(String),
+    #[cfg(target_os = "linux")]
+    LegacySessionOnly(String),
+    NotFound,
+    Unavailable(String),
+}
+
 /// Secure credential storage using OS keychain
 pub struct KeychainStorage {
     app_name: String,
@@ -86,29 +99,61 @@ impl KeychainStorage {
         Ok(Entry::new_with_credential(Box::new(credential)))
     }
 
-    fn has_fallback_secret(&self, key: &str) -> bool {
-        SESSION_SECRETS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&self.session_key)
-            .is_some_and(|data| data.secrets.contains_key(key))
+    /// Unified read-only lookup order shared by [`Self::state`] and [`Self::get`].
+    /// Session-only fallback values take precedence over native entries, and on
+    /// Linux legacy `keyutils` is checked whenever native Secret Service fails.
+    pub(crate) fn probe(&self, key: &str) -> SecretLookup {
+        if let Ok(secret) = self.get_fallback(key) {
+            if !secret.is_empty() {
+                return SecretLookup::SessionOnly(secret);
+            }
+        }
+        if self.force_fallback {
+            return SecretLookup::NotFound;
+        }
+        let entry = match self.get_entry(key) {
+            Ok(entry) => entry,
+            Err(err) => return SecretLookup::Unavailable(err.to_string()),
+        };
+        match entry.get_password() {
+            Ok(secret) if !secret.is_empty() => SecretLookup::Saved(secret),
+            Ok(_) => SecretLookup::NotFound,
+            Err(err) => {
+                #[cfg(target_os = "linux")]
+                if let Ok(legacy_entry) = self.get_legacy_linux_entry(key) {
+                    if let Ok(secret) = legacy_entry.get_password() {
+                        if !secret.is_empty() {
+                            return SecretLookup::LegacySessionOnly(secret);
+                        }
+                    }
+                }
+                if matches!(err, keyring::Error::NoEntry) {
+                    SecretLookup::NotFound
+                } else {
+                    SecretLookup::Unavailable(err.to_string())
+                }
+            }
+        }
     }
 
     /// Whether a secret is saved for good, held for this run, or absent.
+    /// Unmigrated Linux `keyutils` entries do not survive reboot, so they
+    /// honestly report [`SecretState::SessionOnly`] until migrated.
     pub fn state(&self, key: &str) -> SecretState {
-        if self.has_fallback_secret(key) {
-            return SecretState::SessionOnly;
-        }
-        if self.force_fallback {
-            return SecretState::Missing;
-        }
-        match self.get_entry(key).and_then(|entry| {
-            entry
-                .get_password()
-                .map_err(|e| AppError::KeychainError(e.to_string()))
-        }) {
-            Ok(_) => SecretState::Saved,
-            Err(_) => SecretState::Missing,
+        match self.probe(key) {
+            SecretLookup::Saved(_) => SecretState::Saved,
+            SecretLookup::SessionOnly(_) => SecretState::SessionOnly,
+            #[cfg(target_os = "linux")]
+            SecretLookup::LegacySessionOnly(_) => SecretState::SessionOnly,
+            SecretLookup::NotFound => SecretState::Missing,
+            SecretLookup::Unavailable(reason) => {
+                log::warn!(
+                    "Native keychain unavailable while checking state for '{}': {}",
+                    key,
+                    reason
+                );
+                SecretState::Missing
+            }
         }
     }
 
@@ -177,16 +222,29 @@ impl KeychainStorage {
     /// Retrieve a secret from the OS keychain
     pub fn get(&self, key: &str) -> Result<String> {
         if self.force_fallback {
-            return self.get_fallback(key);
+            return self.get_fallback(key).and_then(|secret| {
+                if secret.is_empty() {
+                    Err(AppError::KeychainError(
+                        "Stored secret is empty".to_string(),
+                    ))
+                } else {
+                    Ok(secret)
+                }
+            });
         }
 
         // Fallback writes supersede native values left behind by a failed write.
         if let Ok(secret) = self.get_fallback(key) {
-            return Ok(secret);
+            if !secret.is_empty() {
+                return Ok(secret);
+            }
         }
         let entry = self.get_entry(key)?;
         match entry.get_password() {
-            Ok(secret) => Ok(secret),
+            Ok(secret) if !secret.is_empty() => Ok(secret),
+            Ok(_) => Err(AppError::KeychainError(
+                "Stored secret is empty".to_string(),
+            )),
             Err(err) => {
                 log::warn!("Native keychain read failed for '{}': {}", key, err);
 
@@ -197,32 +255,42 @@ impl KeychainStorage {
                 #[cfg(target_os = "linux")]
                 if let Ok(legacy_entry) = self.get_legacy_linux_entry(key) {
                     if let Ok(secret) = legacy_entry.get_password() {
-                        if let Err(migration_err) = entry.set_password(&secret) {
-                            log::warn!(
-                                "Secret Service migration failed for '{}', keeping it for this session only: {}",
-                                key,
-                                migration_err
-                            );
-                            self.store_fallback(key, &secret)?;
-                        } else {
-                            let _ = legacy_entry.delete_credential();
-                            let _ = self.delete_fallback(key);
+                        if !secret.is_empty() {
+                            if let Err(migration_err) = entry.set_password(&secret) {
+                                log::warn!(
+                                    "Secret Service migration failed for '{}', keeping it for this session only: {}",
+                                    key,
+                                    migration_err
+                                );
+                                self.store_fallback(key, &secret)?;
+                            } else {
+                                let _ = legacy_entry.delete_credential();
+                                let _ = self.delete_fallback(key);
+                            }
+                            return Ok(secret);
                         }
-                        return Ok(secret);
                     }
                 }
 
-                log::warn!("Trying this session's secrets for '{}'", key);
-                self.get_fallback(key)
+                Err(AppError::KeychainError(err.to_string()))
             }
         }
     }
 
     /// Delete a secret from the OS keychain
     pub fn delete(&self, key: &str) -> Result<()> {
-        // Always remove any in-memory session copy first so a native keychain
-        // failure can never leave a deleted secret alive in memory.
+        // Always remove any in-memory session copy and legacy Linux keyutils
+        // entry first so a native Secret Service outage can never leave a
+        // deleted secret readable.
         let removed_fallback = self.delete_fallback(key)?;
+        #[cfg(target_os = "linux")]
+        let removed_legacy = match self.get_legacy_linux_entry(key) {
+            Ok(legacy_entry) => legacy_entry.delete_credential().is_ok(),
+            Err(_) => false,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let removed_legacy = false;
+        let removed_session_copy = removed_fallback || removed_legacy;
         if self.force_fallback {
             return Ok(());
         }
@@ -230,7 +298,7 @@ impl KeychainStorage {
         let entry = self.get_entry(key)?;
         if let Err(err) = entry.delete_credential() {
             if !matches!(err, keyring::Error::NoEntry) {
-                if removed_fallback
+                if removed_session_copy
                     && matches!(
                         err,
                         keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)
@@ -251,10 +319,6 @@ impl KeychainStorage {
                     err
                 );
             }
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(legacy_entry) = self.get_legacy_linux_entry(key) {
-            let _ = legacy_entry.delete_credential();
         }
         Ok(())
     }

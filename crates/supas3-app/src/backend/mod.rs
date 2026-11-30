@@ -3,6 +3,7 @@
 //! the interface to them.
 
 mod buckets;
+mod config_bundle;
 mod files;
 mod listing;
 mod moves;
@@ -15,6 +16,52 @@ mod transfers;
 mod tests;
 
 pub use transfers::AutoRetry;
+
+/// Structured error classification preserved across the core→app boundary so
+/// UI surfaces can react to missing credentials without matching English text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendErrorKind {
+    MissingCredentials,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendError {
+    pub kind: BackendErrorKind,
+    pub message: String,
+}
+
+impl BackendError {
+    pub fn from_core(error: supas3_core::error::AppError) -> Self {
+        let kind = match &error {
+            supas3_core::error::AppError::MissingCredentials(_) => {
+                BackendErrorKind::MissingCredentials
+            }
+            _ => BackendErrorKind::Other,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+        }
+    }
+
+    pub fn other(message: impl Into<String>) -> Self {
+        Self {
+            kind: BackendErrorKind::Other,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_missing_credentials(&self) -> bool {
+        self.kind == BackendErrorKind::MissingCredentials
+    }
+}
+
+impl std::fmt::Display for BackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
 use crate::settings::TransferSettings;
 use anyhow::{Context as _, Result};
@@ -204,6 +251,22 @@ impl Requests {
             .spawn(async move { work(core).await })
             .await
             .map_err(|error| format!("The request was interrupted: {error}"))?
+    }
+
+    async fn run_typed<T, F, Fut>(&self, work: F) -> Result<T, BackendError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Core>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, BackendError>> + Send,
+    {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(BackendError::other(CLOSING));
+        }
+        let core = self.core.clone();
+        self.runtime
+            .spawn(async move { work(core).await })
+            .await
+            .map_err(|error| BackendError::other(format!("The request was interrupted: {error}")))?
     }
 
     /// Waits for a request from a thread outside the backend runtime, such

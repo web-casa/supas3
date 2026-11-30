@@ -25,6 +25,13 @@ pub async fn list_profiles(state: State<'_, ProfileState>) -> Result<Vec<Profile
     manager.list_profiles().await.map_err(|e| e.to_string())
 }
 
+pub async fn list_profiles_with_secret_states(
+    state: State<'_, ProfileState>,
+) -> Result<Vec<(Profile, crate::credentials::SecretState)>, String> {
+    let manager = state.read().await;
+    Ok(manager.list_profiles_with_secret_states())
+}
+
 pub async fn get_profile(id: String, state: State<'_, ProfileState>) -> Result<Profile, String> {
     let manager = state.read().await;
     manager.get_profile(&id).await.map_err(|e| e.to_string())
@@ -87,28 +94,18 @@ pub async fn get_active_profile(state: State<'_, ProfileState>) -> Result<Option
         .map_err(|e| e.to_string())
 }
 
-/// Checks that a profile can read one bucket, for credentials that are not
-/// allowed to list buckets. Lists at most one key under `prefix`.
-pub async fn test_bucket_access(
-    mut profile: Profile,
+/// Checks that a profile can read one bucket, preserving structured
+/// [`crate::error::AppError`] variants (such as [`AppError::MissingCredentials`]).
+pub async fn test_bucket_access_typed(
+    profile: Profile,
     bucket: String,
     prefix: String,
     state: State<'_, ProfileState>,
-) -> Result<TestConnectionResult, String> {
-    crate::s3::client::validate_profile_compat(&profile).map_err(|e| e.to_string())?;
-    crate::s3::client::ensure_bucket_allowed(&profile, &bucket).map_err(|e| e.to_string())?;
-    // Only a secret the caller left out is filled in from the store; one that
-    // was just typed must be the one tested.
-    let secret_missing = matches!(
-        &profile.credential_type,
-        crate::credentials::CredentialType::Manual { secret_access_key, .. }
-            | crate::credentials::CredentialType::CustomEndpoint { secret_access_key, .. }
-            if secret_access_key.is_empty()
-    );
-    if secret_missing && !profile.id.is_empty() {
-        profile = state.read().await.hydrate_profile(profile);
-    }
-    let sdk_config = crate::s3::client::load_sdk_config(&profile, None).await;
+) -> crate::error::Result<TestConnectionResult> {
+    crate::s3::client::validate_profile_compat(&profile)?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
+    let profile = state.read().await.resolve_profile_for_test(profile)?;
+    let sdk_config = crate::s3::client::load_sdk_config(&profile, None).await?;
     let resolved_region = sdk_config
         .region()
         .map(|region| region.as_ref().to_string())
@@ -146,42 +143,44 @@ pub async fn test_bucket_access(
     })
 }
 
-pub async fn test_connection(
-    mut profile: Profile,
+/// Checks that a profile can read one bucket, for credentials that are not
+/// allowed to list buckets. Lists at most one key under `prefix`.
+pub async fn test_bucket_access(
+    profile: Profile,
+    bucket: String,
+    prefix: String,
     state: State<'_, ProfileState>,
 ) -> Result<TestConnectionResult, String> {
+    test_bucket_access_typed(profile, bucket, prefix, state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Tests a connection draft, preserving structured [`crate::error::AppError`]
+/// variants (such as [`AppError::MissingCredentials`]) before any network I/O.
+pub async fn test_connection_typed(
+    profile: Profile,
+    state: State<'_, ProfileState>,
+) -> crate::error::Result<TestConnectionResult> {
     use aws_sdk_s3::error::ProvideErrorMetadata;
 
-    crate::s3::client::validate_profile_compat(&profile).map_err(|e| e.to_string())?;
+    crate::s3::client::validate_profile_compat(&profile)?;
     if profile.compat.addressing == crate::credentials::Addressing::BucketDomain {
         let bucket = profile
             .compat
             .bound_bucket()
-            .ok_or_else(|| "Bucket-bound custom domain requires a bucket name.".to_string())?
+            .ok_or_else(|| {
+                crate::error::AppError::ConfigError(
+                    "Bucket-bound custom domain requires a bucket name.".to_string(),
+                )
+            })?
             .to_string();
         let prefix = profile.compat.default_prefix.clone().unwrap_or_default();
-        return test_bucket_access(profile, bucket, prefix, state).await;
+        return test_bucket_access_typed(profile, bucket, prefix, state).await;
     }
 
-    // Hydrate profile secrets from keychain if they are empty
-    {
-        let manager = state.read().await;
-        let needs_hydration = match &profile.credential_type {
-            crate::credentials::CredentialType::Manual {
-                secret_access_key, ..
-            } => secret_access_key.is_empty(),
-            crate::credentials::CredentialType::CustomEndpoint {
-                secret_access_key, ..
-            } => secret_access_key.is_empty(),
-            _ => false,
-        };
-
-        if needs_hydration && !profile.id.is_empty() {
-            profile = manager.hydrate_profile(profile);
-        }
-    }
-
-    let sdk_config = crate::s3::client::load_sdk_config(&profile, None).await;
+    let profile = state.read().await.resolve_profile_for_test(profile)?;
+    let sdk_config = crate::s3::client::load_sdk_config(&profile, None).await?;
 
     if let Some(provider) = sdk_config.credentials_provider() {
         if let Err(err) = provider.provide_credentials().await {
@@ -259,6 +258,15 @@ pub async fn test_connection(
             })
         }
     }
+}
+
+pub async fn test_connection(
+    profile: Profile,
+    state: State<'_, ProfileState>,
+) -> Result<TestConnectionResult, String> {
+    test_connection_typed(profile, state)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

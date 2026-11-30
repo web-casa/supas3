@@ -116,6 +116,7 @@ async fn require_active_profile(profile_state: &ProfileState, expected: &str) ->
         .await?
         .ok_or_else(|| crate::error::AppError::ConfigError("No active profile".to_string()))?;
     super::operations::validate_operation_profile(Some(expected), &profile.id)?;
+    crate::credentials::ensure_profile_credentials_ready(&profile)?;
     Ok(profile)
 }
 
@@ -551,6 +552,15 @@ pub async fn retry_transfer(
         return Err(crate::error::AppError::ConfigError(
             "Queue this download again to choose its destination after restarting.".into(),
         ));
+    }
+    if let Some(job) = transfer_state.get_job(&job_id).await {
+        let pm = profile_state.read().await;
+        let profile = pm.get_profile(&job.profile_id).await?;
+        crate::credentials::ensure_profile_credentials_ready(&profile)?;
+        if let Some(remote) = &job.remote_source {
+            let source_profile = pm.get_profile(&remote.profile_id).await?;
+            crate::credentials::ensure_profile_credentials_ready(&source_profile)?;
+        }
     }
     let new_id = transfer_state.retry_job(&job_id).await;
 

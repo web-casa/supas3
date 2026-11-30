@@ -85,6 +85,14 @@ pub enum PaneEvent {
     NewBucketRequested(String),
     /// Sign in (or re-authenticate) with AWS SSO for this connection.
     SsoLoginRequested(String),
+    /// Edit this connection to enter missing credentials.
+    EditConnectionRequested(String),
+    /// Re-probe connection credential states from the backend and reload this
+    /// connection's panes (used when retrying from a MissingCredentials view).
+    RefreshConnectionRequested(String),
+    /// Backend reported missing credentials during a listing request; refresh
+    /// the cached connection states so sidebar, jobs, and forms stay in sync.
+    CredentialsMissingDetected,
     /// The tabs or what they show changed; the layout is worth saving.
     Moved,
     /// Create a folder in the location shown.
@@ -1005,7 +1013,16 @@ impl Pane {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let id = self.tabs[self.active].id;
+        let tab = &self.tabs[self.active];
+        if matches!(tab.listing.state(), LoadState::MissingCredentials(_)) {
+            if let Some(profile_id) = tab.history.current().profile_id() {
+                cx.emit(PaneEvent::RefreshConnectionRequested(
+                    profile_id.to_string(),
+                ));
+                return;
+            }
+        }
+        let id = tab.id;
         self.load(id, true, cx);
     }
 
@@ -1052,8 +1069,30 @@ impl Pane {
         };
         // Loading every page was asked for the location as it was.
         self.tabs[index].load_all = false;
-        let generation = self.tabs[index].listing.begin();
         self.tabs[index].stale = false;
+        if let Some(profile_id) = location.profile_id() {
+            if self.connections.read(cx).is_secret_missing(profile_id) {
+                if index == self.active {
+                    self.filtering = false;
+                    self.filter_timer = None;
+                }
+                self.tabs[index].listing.set_missing_credentials(
+                    t!("connection.missing_credentials_body").into_owned(),
+                );
+                self.tabs[index].listed = None;
+                self.tabs[index].table.update(cx, |table, cx| {
+                    table.delegate_mut().clear_with_restore(location, None);
+                    table.delegate_mut().set_filter_preserving("", None);
+                    cx.notify();
+                });
+                self.sync_table_focus(index, None, cx);
+                self.sync_state(index, cx);
+                cx.emit(PaneEvent::SelectionChanged);
+                cx.notify();
+                return;
+            }
+        }
+        let generation = self.tabs[index].listing.begin();
         self.tabs[index].table.update(cx, |table, cx| {
             table.delegate_mut().clear_with_restore(location, snapshot);
             cx.notify();
@@ -1091,11 +1130,16 @@ impl Pane {
         let sort = self.tabs[index].sort;
         let Some(requests) = AppBackend::requests(cx) else {
             let message = t!("error.backend_stopped").into_owned();
-            self.finish(tab_id, generation, Err(message), cx);
+            self.finish(
+                tab_id,
+                generation,
+                Err(crate::backend::BackendError::other(message)),
+                cx,
+            );
             return;
         };
         cx.spawn(async move |pane, cx| {
-            let result = requests.list(location, token, fresh, sort).await;
+            let result = requests.list_typed(location, token, fresh, sort).await;
             let _ = pane.update(cx, |pane, cx| pane.finish(tab_id, generation, result, cx));
         })
         .detach();
@@ -1105,26 +1149,33 @@ impl Pane {
         &mut self,
         tab_id: u64,
         generation: u64,
-        result: Result<Page, String>,
+        result: Result<Page, crate::backend::BackendError>,
         cx: &mut Context<Self>,
     ) {
         // The tab may have been closed while the request was running.
         let Some(index) = self.tab_index(tab_id) else {
             return;
         };
+        let missing_credentials = result
+            .as_ref()
+            .err()
+            .is_some_and(crate::backend::BackendError::is_missing_credentials);
         if let Err(error) = &result {
             let current = self.tabs[index].listing.generation() == generation;
             // The backend dropped the sorted listing being paged through:
             // start over rather than stop with an error.
             if current
                 && *self.tabs[index].listing.state() == LoadState::LoadingMore
-                && is_expired_listing(error)
+                && is_expired_listing(&error.message)
             {
                 self.load(tab_id, true, cx);
                 return;
             }
             // Too large to read whole: fall back to name order and say so.
-            if current && is_too_large_to_sort(error) && self.tabs[index].sort != Sort::default() {
+            if current
+                && is_too_large_to_sort(&error.message)
+                && self.tabs[index].sort != Sort::default()
+            {
                 cx.emit(PaneEvent::Notice(t!("sort.too_large").into_owned()));
                 self.set_sort(tab_id, Sort::default(), cx);
                 return;
@@ -1133,9 +1184,28 @@ impl Pane {
         if result.is_err() && self.tabs[index].listing.generation() == generation {
             self.tabs[index].load_all = false;
         }
-        let Some(rows) = self.tabs[index].listing.finish(generation, result) else {
+        let Some(rows) = self.tabs[index].listing.finish_typed(generation, result) else {
             return;
         };
+        if missing_credentials {
+            let location = self.tabs[index].history.current().clone();
+            if index == self.active {
+                self.filtering = false;
+                self.filter_timer = None;
+            }
+            self.tabs[index].listed = None;
+            self.tabs[index].table.update(cx, |table, cx| {
+                table.delegate_mut().clear_with_restore(location, None);
+                table.delegate_mut().set_filter_preserving("", None);
+                cx.notify();
+            });
+            self.sync_table_focus(index, None, cx);
+            self.sync_state(index, cx);
+            cx.emit(PaneEvent::CredentialsMissingDetected);
+            cx.emit(PaneEvent::SelectionChanged);
+            cx.notify();
+            return;
+        }
         self.tabs[index].listed = Some(self.tabs[index].history.current().clone());
         let has_more = self.tabs[index].listing.has_more();
         let (outcome, fallback_focus) = self.tabs[index].table.update(cx, |table, cx| {
@@ -1970,6 +2040,62 @@ impl Pane {
         // its focus, so the keyboard still works in the pane.
         let focus = tab.table.focus_handle(cx);
         match tab.listing.state() {
+            LoadState::MissingCredentials(_) => {
+                let profile_id = tab.history.current().profile_id().map(str::to_string);
+                v_flex()
+                    .key_context("DataTable")
+                    .track_focus(&focus)
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_6()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .large()
+                            .text_color(cx.theme().warning),
+                    )
+                    .child(
+                        div()
+                            .font_medium()
+                            .child(t!("connection.missing_credentials_title").into_owned()),
+                    )
+                    .child(
+                        div()
+                            .max_w(rems(32.))
+                            .text_sm()
+                            .text_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("connection.missing_credentials_body").into_owned()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .pt_1()
+                            .when_some(profile_id, |this, pid| {
+                                this.child(
+                                    Button::new(self.id("enter-credentials"))
+                                        .primary()
+                                        .label(
+                                            t!("connection.enter_credentials_ellipsis")
+                                                .into_owned(),
+                                        )
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(PaneEvent::EditConnectionRequested(
+                                                pid.clone(),
+                                            ));
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(self.id("retry-missing-creds"))
+                                    .outline()
+                                    .label(t!("action.retry").into_owned())
+                                    .on_click(cx.listener(|pane, _, _, cx| pane.refresh(cx))),
+                            ),
+                    )
+                    .into_any_element()
+            }
             LoadState::Failed(message) if empty => v_flex()
                 .key_context("DataTable")
                 .track_focus(&focus)
@@ -2108,6 +2234,10 @@ impl Pane {
                 .into_owned(),
                 true,
             ),
+            LoadState::MissingCredentials(_) => (
+                t!("connection.missing_credentials_title").into_owned(),
+                false,
+            ),
             LoadState::Failed(_) => (String::new(), false),
             LoadState::Loaded if tab.listing.has_more() => {
                 (t!("status.items_more", count = count).into_owned(), false)
@@ -2125,26 +2255,28 @@ impl Pane {
         let has_selection = !self.selection(cx).entries.is_empty();
         let (shown, loaded) = tab.table.read(cx).delegate().shown_count();
         let filtered = !tab.table.read(cx).delegate().filter().is_empty();
-        let (text, show_failed) =
-            if marked > 1 || (marked == 1 && !failed && !tab.listing.is_busy()) {
-                let total = if filtered { shown } else { count };
-                (
-                    t!("status.marked", marked = marked, count = total).into_owned(),
-                    false,
-                )
-            } else if filtered && tab.listing.has_more() {
-                (
-                    t!("filter.partial", shown = shown, loaded = loaded).into_owned(),
-                    false,
-                )
-            } else if filtered {
-                (
-                    t!("filter.complete", shown = shown, loaded = loaded).into_owned(),
-                    false,
-                )
-            } else {
-                (text, failed)
-            };
+        let is_missing_creds = matches!(tab.listing.state(), LoadState::MissingCredentials(_));
+        let (text, show_failed) = if is_missing_creds {
+            (text, false)
+        } else if marked > 1 || (marked == 1 && !failed && !tab.listing.is_busy()) {
+            let total = if filtered { shown } else { count };
+            (
+                t!("status.marked", marked = marked, count = total).into_owned(),
+                false,
+            )
+        } else if filtered && tab.listing.has_more() {
+            (
+                t!("filter.partial", shown = shown, loaded = loaded).into_owned(),
+                false,
+            )
+        } else if filtered {
+            (
+                t!("filter.complete", shown = shown, loaded = loaded).into_owned(),
+                false,
+            )
+        } else {
+            (text, failed)
+        };
         let is_local = matches!(tab.history.current(), Location::Local(_));
         let narrow = self.status_narrow.get();
         let bucket_list = match tab.history.current() {
@@ -3093,5 +3225,139 @@ mod tests {
             Location::objects("p1", "archive", "2024/"),
             "selecting hidden ancestor from ellipsis dropdown must navigate directly to it"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn missing_credentials_pane_renders_recovery_and_emits_edit_request(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::backend::{BackendError, BackendErrorKind};
+        use crate::listing::LoadState;
+        use supas3_core::credentials::{CredentialType, Profile, SecretState};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let edited: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let edited_sub = edited.clone();
+
+        let mut profile = Profile::new(
+            "Imported MinIO".into(),
+            CredentialType::CustomEndpoint {
+                endpoint_url: "http://127.0.0.1:9000".into(),
+                access_key_id: "demo-user".into(),
+                secret_access_key: String::new(),
+            },
+            Some("us-east-1".into()),
+        );
+        profile.id = "p-missing".into();
+        profile.credentials_missing = true;
+
+        let connections = cx.update(|cx| {
+            let conns = cx.new(|_| Connections::default());
+            conns.update(cx, |c, cx| {
+                c.set_with_states(vec![(profile.clone(), SecretState::Missing)]);
+                cx.notify();
+            });
+            conns
+        });
+        let places = cx.update(|cx| cx.new(|_| Places::default()));
+
+        let (window, pane) = cx.update(|cx| {
+            let layout = PaneLayout {
+                tabs: vec![Location::objects("p-missing", "demo-bucket", "")],
+                active: 0,
+                sorts: vec![Default::default()],
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(900.), px(600.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let pane = cx.new(|cx| {
+                    Pane::new(
+                        "left",
+                        layout,
+                        connections.clone(),
+                        places.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                cx.subscribe(&pane, move |_, event, _| {
+                    if let PaneEvent::EditConnectionRequested(id) = event {
+                        edited_sub.borrow_mut().push(id.clone());
+                    }
+                })
+                .detach();
+                pane
+            })
+            .expect("open pane window")
+        });
+        cx.run_until_parked();
+
+        // 1. Opening a connection whose cached SecretState is Missing immediately
+        //    enters LoadState::MissingCredentials without hitting the backend.
+        let is_missing = cx.update(|cx| {
+            matches!(
+                pane.read(cx).tabs[0].listing.state(),
+                LoadState::MissingCredentials(_)
+            )
+        });
+        assert!(
+            is_missing,
+            "pane must proactively enter MissingCredentials state"
+        );
+
+        // 2. Clicking the primary recovery CTA emits PaneEvent::EditConnectionRequested.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("left-enter-credentials", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(edited.borrow().as_slice(), ["p-missing"]);
+
+        // 3. Even if rows were already populated (e.g. secret became Missing after an overwrite),
+        //    receiving a typed MissingCredentials backend error clears stale rows & listed state.
+        cx.update(|cx| {
+            connections.update(cx, |c, cx| {
+                c.set_with_states(vec![(profile.clone(), SecretState::Saved)]);
+                cx.notify();
+            });
+            pane.update(cx, |pane, cx| {
+                let tab_id = pane.tabs[0].id;
+                let g1 = pane.tabs[0].listing.begin();
+                pane.finish(
+                    tab_id,
+                    g1,
+                    Ok(Page {
+                        entries: vec![entry("stale.txt", EntryKind::File)],
+                        next_token: None,
+                    }),
+                    cx,
+                );
+                assert_eq!(pane.tabs[0].table.read(cx).delegate().shown_count().1, 1);
+                let g2 = pane.tabs[0].listing.begin();
+                pane.finish(
+                    tab_id,
+                    g2,
+                    Err(BackendError {
+                        kind: BackendErrorKind::MissingCredentials,
+                        message: "missing secret".into(),
+                    }),
+                    cx,
+                );
+                assert!(matches!(
+                    pane.tabs[0].listing.state(),
+                    LoadState::MissingCredentials(_)
+                ));
+                assert!(pane.tabs[0].listed.is_none());
+                assert_eq!(pane.tabs[0].table.read(cx).delegate().shown_count().1, 0);
+            });
+        });
     }
 }

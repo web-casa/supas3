@@ -262,7 +262,9 @@ impl MockS3Server {
 
     async fn client(&self, write_guard: WriteGuard) -> aws_sdk_s3::Client {
         let profile = self.profile(write_guard);
-        let sdk = crate::s3::client::load_sdk_config(&profile, None).await;
+        let sdk = crate::s3::client::load_sdk_config(&profile, None)
+            .await
+            .unwrap();
         crate::s3::client::client_from_sdk_config(&sdk, &profile)
     }
 
@@ -780,6 +782,7 @@ fn custom_staging_dir_is_used_for_sync_snapshots() {
     let source = crate::transfer::sync::SyncSource {
         profile_identity: "p:1".into(),
         root: source_dir.path().to_path_buf(),
+        folder_identity: None,
         relative: PathBuf::from("data.txt"),
         size: 16,
         sha256: digest,

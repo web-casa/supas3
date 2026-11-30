@@ -3,7 +3,7 @@
 
 use crate::app_state::AppBackend;
 use crate::aws_profiles::{self, LocalProfile};
-use crate::connection::{Draft, Problem, Service};
+use crate::connection::{AwsAuthMode, Draft, DraftValidationMode, Problem, Service};
 use crate::error_details::ErrorDetails;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -12,12 +12,13 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
+    StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
-use supas3_core::credentials::Profile;
+use supas3_core::credentials::{Profile, SecretState};
 
 /// What the form asks its owner to do.
 pub enum ConnectionFormEvent {
@@ -39,6 +40,8 @@ enum Check {
 pub struct ConnectionForm {
     /// The connection being edited; `None` when adding one.
     existing: Option<Profile>,
+    /// Secret storage state of `existing` when editing (`NotNeeded` when adding).
+    secret_state: SecretState,
     service: Service,
     service_select: Entity<SelectState<Vec<SharedString>>>,
     name: Entity<InputState>,
@@ -49,13 +52,13 @@ pub struct ConnectionForm {
     access_key: Entity<InputState>,
     secret_key: Entity<InputState>,
     session_token: Entity<InputState>,
-    /// For AWS: typed keys, or one of the profiles below.
+    /// For AWS: typed keys, environment variables, or one of the shared profiles.
     credential_select: Entity<SelectState<Vec<SharedString>>>,
     /// The profiles of this computer's AWS configuration, `None` when it has
-    /// none; the usable ones follow "typed keys" in the select.
+    /// none; the usable ones follow "typed keys" and "environment" in the select.
     local_profiles: Option<Vec<LocalProfile>>,
-    /// The profile chosen in the select, if any.
-    aws_profile: Option<String>,
+    /// The AWS authentication mode chosen in the select.
+    aws_auth: AwsAuthMode,
     /// Shown once the user has tried to save or test.
     problems: Vec<Problem>,
     /// Whether a connection test request is currently in flight (tracked
@@ -89,7 +92,12 @@ impl Drop for ConnectionForm {
 impl EventEmitter<ConnectionFormEvent> for ConnectionForm {}
 
 impl ConnectionForm {
-    pub fn new(existing: Option<Profile>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        existing: Option<Profile>,
+        secret_state: SecretState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let draft = existing
             .as_ref()
             .map_or_else(|| Draft::new(Service::Aws), Draft::from_profile);
@@ -128,20 +136,28 @@ impl ConnectionForm {
             .filter(|profile| profile.unusable.is_none())
             .map(|profile| (profile.name.clone(), profile.is_sso))
             .collect();
-        if let Some(name) = &draft.aws_profile {
+        let initial_shared_name = match &draft.aws_auth {
+            AwsAuthMode::SharedConfig(name) => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(opt_name) = &initial_shared_name {
+            let display = opt_name.as_deref().unwrap_or("default");
             if !usable
                 .iter()
-                .any(|(existing_name, _)| existing_name == name)
+                .any(|(existing_name, _)| existing_name == display)
             {
                 let is_sso = local_profiles
                     .iter()
                     .flatten()
-                    .find(|profile| &profile.name == name)
+                    .find(|profile| profile.name == display)
                     .is_some_and(|profile| profile.is_sso);
-                usable.push((name.clone(), is_sso));
+                usable.push((display.to_string(), is_sso));
             }
         }
-        let mut sources: Vec<SharedString> = vec![t!("form.credentials_typed").into_owned().into()];
+        let mut sources: Vec<SharedString> = vec![
+            t!("form.credentials_typed").into_owned().into(),
+            t!("form.credentials_env").into_owned().into(),
+        ];
         sources.extend(usable.iter().map(|(name, is_sso)| {
             if *is_sso {
                 SharedString::from(t!("form.credentials_profile_sso", name = name).into_owned())
@@ -149,15 +165,17 @@ impl ConnectionForm {
                 SharedString::from(t!("form.credentials_profile", name = name).into_owned())
             }
         }));
-        let selected_source = draft
-            .aws_profile
-            .as_ref()
-            .and_then(|name| {
+        let selected_source = match &draft.aws_auth {
+            AwsAuthMode::AccessKeys => 0,
+            AwsAuthMode::Environment => 1,
+            AwsAuthMode::SharedConfig(opt_name) => {
+                let target = opt_name.as_deref().unwrap_or("default");
                 usable
                     .iter()
-                    .position(|(usable_name, _)| usable_name == name)
-            })
-            .map_or(0, |index| index + 1);
+                    .position(|(usable_name, _)| usable_name == target)
+                    .map_or(0, |index| index + 2)
+            }
+        };
         let usable_names: Vec<String> = usable.into_iter().map(|(name, _)| name).collect();
         let credential_select = cx.new(|cx| {
             SelectState::new(
@@ -193,14 +211,20 @@ impl ConnectionForm {
             window,
             move |form, select, _: &SelectEvent<Vec<SharedString>>, window, cx| {
                 let row = select.read(cx).selected_index(cx).map(|index| index.row);
-                form.aws_profile = row
-                    .and_then(|row| row.checked_sub(1))
-                    .and_then(|index| usable_names.get(index).cloned());
+                form.aws_auth = match row {
+                    Some(0) | None => AwsAuthMode::AccessKeys,
+                    Some(1) => AwsAuthMode::Environment,
+                    Some(r) => usable_names
+                        .get(r - 2)
+                        .cloned()
+                        .map(|name| AwsAuthMode::SharedConfig(Some(name)))
+                        .unwrap_or(AwsAuthMode::AccessKeys),
+                };
                 form.problems.clear();
                 form.save_error = None;
                 form.clear_sso_feedback();
                 // Fill what the profile tells, without replacing anything typed.
-                if let Some(name) = form.aws_profile.clone() {
+                if let AwsAuthMode::SharedConfig(Some(name)) = form.aws_auth.clone() {
                     let region = form
                         .local_profiles
                         .iter()
@@ -250,7 +274,12 @@ impl ConnectionForm {
             session_token,
             credential_select,
             local_profiles,
-            aws_profile: draft.aws_profile.clone(),
+            aws_auth: draft.aws_auth.clone(),
+            secret_state: if existing.is_some() {
+                secret_state
+            } else {
+                SecretState::NotNeeded
+            },
             existing,
             problems: Vec::new(),
             testing: false,
@@ -282,20 +311,33 @@ impl ConnectionForm {
             session_token: text(&self.session_token),
             bucket: text(&self.bucket),
             bucket_domain: self.bucket_domain,
-            aws_profile: self.aws_profile.clone(),
+            aws_auth: self.aws_auth.clone(),
+        }
+    }
+
+    fn selected_aws_profile_name(&self) -> Option<&str> {
+        if self.service != Service::Aws {
+            return None;
+        }
+        match &self.aws_auth {
+            AwsAuthMode::SharedConfig(name) => Some(name.as_deref().unwrap_or("default")),
+            _ => None,
         }
     }
 
     /// What the credential select's help says: where profiles come from,
     /// and which were left out and why.
     fn credentials_help(&self) -> String {
+        if matches!(self.aws_auth, AwsAuthMode::Environment) {
+            return t!("form.credentials_env_help").into_owned();
+        }
         // The profile this connection uses, if it is no longer usable.
-        if let Some(name) = &self.aws_profile {
+        if let Some(name) = self.selected_aws_profile_name() {
             let found = self
                 .local_profiles
                 .iter()
                 .flatten()
-                .find(|profile| &profile.name == name);
+                .find(|profile| profile.name == name);
             match found {
                 None => return t!("form.aws_profile_gone", name = name).into_owned(),
                 Some(profile) => {
@@ -339,10 +381,29 @@ impl ConnectionForm {
         }
     }
 
-    /// The profile to test or save, or `None` after recording what is missing.
-    fn validated(&mut self, cx: &mut Context<Self>) -> Option<Profile> {
+    /// The profile to save or test, or `None` after recording what is missing.
+    fn validated_for_save(&mut self, cx: &mut Context<Self>) -> Option<Profile> {
         let draft = self.draft(cx);
-        self.problems = draft.problems(self.existing.is_some());
+        let mode = match &self.existing {
+            Some(existing) => DraftValidationMode::Edit {
+                existing,
+                secret_state: self.secret_state,
+            },
+            None => DraftValidationMode::Create,
+        };
+        self.problems = draft.problems_for(mode);
+        cx.notify();
+        self.problems
+            .is_empty()
+            .then(|| draft.to_profile(self.existing.as_ref()))
+    }
+
+    fn validated_for_test(&mut self, cx: &mut Context<Self>) -> Option<Profile> {
+        let draft = self.draft(cx);
+        self.problems = draft.problems_for(DraftValidationMode::Test {
+            existing: self.existing.as_ref(),
+            secret_state: self.secret_state,
+        });
         cx.notify();
         self.problems
             .is_empty()
@@ -355,16 +416,13 @@ impl ConnectionForm {
     }
 
     fn selected_aws_profile_is_sso(&self) -> bool {
-        if self.service != Service::Aws {
-            return false;
-        }
-        let Some(name) = &self.aws_profile else {
+        let Some(name) = self.selected_aws_profile_name() else {
             return false;
         };
         self.local_profiles
             .iter()
             .flatten()
-            .find(|profile| &profile.name == name)
+            .find(|profile| profile.name == name)
             .is_some_and(|profile| profile.is_sso)
     }
 
@@ -380,7 +438,7 @@ impl ConnectionForm {
         if self.is_busy() {
             return;
         }
-        let Some(profile_name) = self.aws_profile.clone() else {
+        let Some(profile_name) = self.selected_aws_profile_name().map(str::to_string) else {
             return;
         };
         let Some(requests) = AppBackend::requests(cx) else {
@@ -475,7 +533,7 @@ impl ConnectionForm {
         if self.is_busy() {
             return;
         }
-        let Some(profile) = self.validated(cx) else {
+        let Some(profile) = self.validated_for_test(cx) else {
             return;
         };
         let tested = self.draft(cx);
@@ -489,13 +547,18 @@ impl ConnectionForm {
         self.check = Check::NotRun;
         cx.notify();
         cx.spawn(async move |form, cx| {
-            let result = requests.check_profile(profile).await;
+            let result = requests.check_profile_typed(profile).await;
             let _ = form.update(cx, |form, cx| {
                 if form.check_generation == generation {
                     form.testing = false;
                     form.check = match result {
                         Ok(()) => Check::Passed(tested),
-                        Err(message) => Check::Failed(tested, message),
+                        Err(error) => {
+                            if error.is_missing_credentials() {
+                                form.secret_state = SecretState::Missing;
+                            }
+                            Check::Failed(tested, error.message)
+                        }
                     };
                     cx.notify();
                 }
@@ -508,7 +571,7 @@ impl ConnectionForm {
         if self.is_busy() {
             return;
         }
-        let Some(profile) = self.validated(cx) else {
+        let Some(profile) = self.validated_for_save(cx) else {
             return;
         };
         let Some(requests) = AppBackend::requests(cx) else {
@@ -569,7 +632,28 @@ impl Render for ConnectionForm {
         let is_aws = self.service == Service::Aws;
         let is_oss = self.service == Service::Oss;
         let uses_bucket_domain = draft.uses_bucket_domain();
-        let typed_keys = !draft.uses_aws_profile();
+        let typed_keys = draft.uses_access_keys();
+        let editing_missing = self.existing.as_ref().is_some_and(|ex| {
+            ex.needs_secret()
+                && (self.secret_state == SecretState::Missing || ex.credentials_missing)
+        });
+        let editing_session_only =
+            self.existing.is_some() && self.secret_state == SecretState::SessionOnly && typed_keys;
+        let requires_reentry = self
+            .existing
+            .as_ref()
+            .is_some_and(|ex| !editing_missing && draft.requires_secret_reentry_on_change(ex));
+        let missing_banner = (editing_missing && typed_keys).then(|| {
+            let ak_empty = draft.access_key.trim().is_empty();
+            let sk_empty = draft.secret_key.is_empty();
+            if ak_empty && sk_empty {
+                t!("form.missing_both_banner").into_owned()
+            } else if ak_empty {
+                t!("form.missing_akid_banner").into_owned()
+            } else {
+                t!("form.missing_secret_banner").into_owned()
+            }
+        });
         let endpoint_help = if uses_bucket_domain {
             Some(t!("form.endpoint_bucket_domain_help").into_owned())
         } else {
@@ -584,10 +668,17 @@ impl Render for ConnectionForm {
                 None => Some(t!("form.endpoint_from_region").into_owned()),
             }
         };
-        let secret_help = self
-            .existing
-            .is_some()
-            .then(|| t!("form.secret_keep").into_owned());
+        let secret_help = if self.existing.is_some() {
+            if editing_missing {
+                Some(t!("form.secret_missing_help").into_owned())
+            } else if requires_reentry {
+                Some(t!("form.secret_reenter_help").into_owned())
+            } else {
+                Some(t!("form.secret_keep").into_owned())
+            }
+        } else {
+            None
+        };
         let busy = self.is_busy();
 
         // A finished result is shown only for the values it was run against.
@@ -610,6 +701,8 @@ impl Render for ConnectionForm {
         // its actions, margins and any result shown under the fields, so
         // the actions stay in view.
         let below = 14.
+            + if missing_banner.is_some() { 4. } else { 0. }
+            + if editing_session_only { 2.5 } else { 0. }
             + if check_text.is_some() { 2. } else { 0. }
             + if check_error.is_some() { 5. } else { 0. }
             + if self.save_error.is_some() { 3. } else { 0. };
@@ -618,8 +711,47 @@ impl Render for ConnectionForm {
         .max(rems(10.).to_pixels(window.rem_size()))
         .min(rems(32.).to_pixels(window.rem_size()));
 
+        let warning_color = cx.theme().warning;
+        let border_color = cx.theme().border;
+        let secondary_bg = cx.theme().secondary;
+        let muted_fg = cx.theme().muted_foreground;
+        let radius = cx.theme().radius;
+
         v_flex()
             .gap_4()
+            .when_some(missing_banner, |this, text| {
+                this.child(
+                    h_flex()
+                        .items_start()
+                        .gap_2()
+                        .p_2p5()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(warning_color)
+                        .bg(secondary_bg)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size_4()
+                                .mt_0p5()
+                                .flex_shrink_0()
+                                .text_color(warning_color),
+                        )
+                        .child(div().flex_1().min_w_0().text_sm().child(text)),
+                )
+            })
+            .when(editing_session_only, |this| {
+                this.child(
+                    div()
+                        .p_2()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(border_color)
+                        .bg(secondary_bg)
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(t!("form.session_only_note").into_owned()),
+                )
+            })
             .child(
                 // The fields scroll inside the dialog so the actions below
                 // stay reachable in a short window.
@@ -693,6 +825,7 @@ impl Render for ConnectionForm {
                                     endpoint_help,
                                     &[
                                         Problem::EndpointMissing,
+                                        Problem::EndpointUnsafe,
                                         Problem::BucketDomainEndpointInvalid,
                                     ],
                                     cx,
@@ -892,7 +1025,10 @@ impl Render for ConnectionForm {
                                     "form.secret_key",
                                     &self.secret_key,
                                     secret_help,
-                                    &[Problem::SecretKeyMissing],
+                                    &[
+                                        Problem::SecretKeyMissing,
+                                        Problem::SecretRequiredForCredentialChange,
+                                    ],
                                     cx,
                                 )
                                 .visible(typed_keys),
@@ -902,7 +1038,10 @@ impl Render for ConnectionForm {
                                     "form.session_token",
                                     &self.session_token,
                                     Some(
-                                        if self.existing.is_some() {
+                                        if self.existing.is_some()
+                                            && !editing_missing
+                                            && !requires_reentry
+                                        {
                                             t!("form.session_token_keep")
                                         } else {
                                             t!("form.session_token_help")
@@ -1032,7 +1171,14 @@ mod tests {
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    let form = cx.new(|cx| ConnectionForm::new(None, window, cx));
+                    let form = cx.new(|cx| {
+                        ConnectionForm::new(
+                            None,
+                            supas3_core::credentials::SecretState::NotNeeded,
+                            window,
+                            cx,
+                        )
+                    });
                     Host { form }
                 })
             })
@@ -1103,5 +1249,108 @@ mod tests {
             });
         });
         assert!(*rx.borrow(), "cancel_sso_login must signal cancellation");
+    }
+
+    #[gpui_kit::test]
+    async fn missing_secret_form_allows_metadata_save_blocks_empty_test_and_enforces_strict_reuse(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::connection::Problem;
+        use supas3_core::credentials::{CredentialType, Profile, SecretState};
+
+        cx.update(gpui_kit::init);
+        let mut missing_profile = Profile::new(
+            "Imported MinIO".into(),
+            CredentialType::CustomEndpoint {
+                endpoint_url: "http://127.0.0.1:9000".into(),
+                access_key_id: String::new(),
+                secret_access_key: String::new(),
+            },
+            Some("us-east-1".into()),
+        );
+        missing_profile.credentials_missing = true;
+
+        let (window, host) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(640.), px(720.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Host {
+                    form: cx.new(|cx| {
+                        ConnectionForm::new(
+                            Some(missing_profile.clone()),
+                            SecretState::Missing,
+                            window,
+                            cx,
+                        )
+                    }),
+                })
+            })
+            .expect("open missing-secret form window")
+        });
+
+        // Metadata-only save (even with empty AKID from omit_access_key_ids) validates cleanly,
+        // whereas Test blocks with AccessKeyMissing + SecretKeyMissing!
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let form = host.read(cx).form.clone();
+            form.update(cx, |form, cx| {
+                assert!(form.validated_for_save(cx).is_some());
+                assert!(form.validated_for_test(cx).is_none());
+                assert!(form.problems.contains(&Problem::AccessKeyMissing));
+                assert!(form.problems.contains(&Problem::SecretKeyMissing));
+            });
+        })
+        .unwrap();
+
+        // Editing a complete Saved profile and changing endpoint without entering secret fails.
+        let saved_profile = Profile::new(
+            "Saved MinIO".into(),
+            CredentialType::CustomEndpoint {
+                endpoint_url: "http://127.0.0.1:9000".into(),
+                access_key_id: "user".into(),
+                secret_access_key: String::new(),
+            },
+            Some("us-east-1".into()),
+        );
+        let (window2, host2) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(640.), px(720.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Host {
+                    form: cx.new(|cx| {
+                        ConnectionForm::new(
+                            Some(saved_profile.clone()),
+                            SecretState::Saved,
+                            window,
+                            cx,
+                        )
+                    }),
+                })
+            })
+            .expect("open saved form window")
+        });
+        cx.update_window(window2, |_, window, cx| {
+            let form = host2.read(cx).form.clone();
+            form.update(cx, |form, cx| {
+                form.endpoint.update(cx, |input, cx| {
+                    input.set_value("http://127.0.0.1:9001", window, cx);
+                });
+                assert!(form.validated_for_save(cx).is_none());
+                assert!(form
+                    .problems
+                    .contains(&Problem::SecretRequiredForCredentialChange));
+            });
+        })
+        .unwrap();
     }
 }

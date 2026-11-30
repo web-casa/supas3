@@ -4,7 +4,7 @@ A native desktop application for browsing object storage and moving files betwee
 
 [简体中文](README.zh-CN.md)
 
-> **Status:** version 0.7.0. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
+> **Status:** version 0.8.0. It has been tested against real buckets on the services listed below, but it is new software: keep a copy of anything you cannot afford to lose.
 
 ## What it does
 
@@ -25,6 +25,7 @@ A native desktop application for browsing object storage and moving files betwee
 - Create and delete buckets, turn versioning on or pause it, and edit bucket policies, CORS rules, and Lifecycle rules (with strict lossless XML verification and read-only fallback for unrecognized provider extensions), where the service and keys allow it.
 - Show an object's version history, download a chosen version, and restore an older version or delete a version for good on buckets with versioning turned on.
 - Sync a folder on this computer to storage: compare first, see what would be uploaded, then start, or save the setup as a scheduled one-way sync job managed from the sidebar. Nothing in storage is deleted.
+- Export connections and scheduled sync jobs to a sanitized JSON file (secret keys, session tokens, and keychain references are never exported, with an option to also omit Access Key IDs) and import them on another machine through an interactive review dialog with per-connection conflict handling, per-job folder approval, paused-by-default schedules, and guided credential recovery.
 - A details panel for the selected item, a sidebar that collapses to icons, and keyboard movement between the sidebar and the panes.
 - English and 简体中文, light and dark appearance.
 

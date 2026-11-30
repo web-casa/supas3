@@ -226,6 +226,12 @@ impl Workspace {
             SidebarRow::Connection(profile) => self.sso_profile_name(profile),
             _ => None,
         };
+        let missing_creds = match &row {
+            SidebarRow::Connection(profile) => {
+                self.connections.read(cx).is_secret_missing(&profile.id)
+            }
+            _ => false,
+        };
         let title: SharedString = full.into();
         let workspace = cx.weak_entity();
         let places = self.places.clone();
@@ -273,12 +279,17 @@ impl Workspace {
                                 }),
                         );
                     }
+                    let edit_label = if missing_creds {
+                        t!("connection.enter_credentials_ellipsis").into_owned()
+                    } else {
+                        t!("connection.edit").into_owned()
+                    };
                     buttons = buttons
                         .child(
                             Button::new("row-edit")
                                 .outline()
                                 .w_full()
-                                .label(t!("connection.edit").into_owned())
+                                .label(edit_label)
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let profile = edit.clone();
@@ -350,7 +361,14 @@ impl Workspace {
             theme.ring,
         );
         let clicked = row.clone();
-        let tooltip: SharedString = full.clone().into();
+        let tooltip: SharedString = match row {
+            SidebarRow::Connection(profile)
+                if self.connections.read(cx).is_secret_missing(&profile.id) =>
+            {
+                format!("{full} — {}", t!("connection.missing_credentials_tooltip")).into()
+            }
+            _ => full.clone().into(),
+        };
         let mut element = h_flex()
             .id(("sidebar-row", index))
             .h_8()
@@ -386,8 +404,28 @@ impl Workspace {
             }));
         if let (SidebarRow::Connection(profile), false) = (row, collapsed) {
             let sso_name = self.sso_profile_name(profile);
+            let missing_creds = self.connections.read(cx).is_secret_missing(&profile.id);
+            let warning_color = theme.warning;
             let profile = (**profile).clone();
             let workspace = cx.weak_entity();
+            if missing_creds {
+                let tooltip_text: SharedString = t!("connection.missing_credentials_tooltip")
+                    .into_owned()
+                    .into();
+                element = element.child(
+                    div()
+                        .id(SharedString::from(format!("missing-creds-{}", profile.id)))
+                        .flex_shrink_0()
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(tooltip_text.clone()).build(window, cx)
+                        })
+                        .child(
+                            gpui_kit::component::Icon::new(IconName::TriangleAlert)
+                                .size_3p5()
+                                .text_color(warning_color),
+                        ),
+                );
+            }
             element = element.child(
                 Button::new(SharedString::from(format!("actions-{}", profile.id)))
                     .ghost()
@@ -417,15 +455,18 @@ impl Workspace {
                                 ),
                             );
                         }
+                        let edit_label = if missing_creds {
+                            t!("connection.enter_credentials_ellipsis").into_owned()
+                        } else {
+                            t!("connection.edit").into_owned()
+                        };
                         menu.item(
-                            PopupMenuItem::new(t!("connection.edit").into_owned()).on_click(
-                                move |_, window, cx| {
-                                    let profile = edit_profile.clone();
-                                    let _ = edit_workspace.update(cx, |workspace, cx| {
-                                        workspace.show_form(Some(profile), window, cx);
-                                    });
-                                },
-                            ),
+                            PopupMenuItem::new(edit_label).on_click(move |_, window, cx| {
+                                let profile = edit_profile.clone();
+                                let _ = edit_workspace.update(cx, |workspace, cx| {
+                                    workspace.show_form(Some(profile), window, cx);
+                                });
+                            }),
                         )
                         .separator()
                         .item(
@@ -708,6 +749,28 @@ impl Workspace {
                                 }
                             }),
                     )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("config.export_menu").into_owned()).on_click({
+                            let workspace = workspace.clone();
+                            move |_, window, cx| {
+                                let _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.show_export_config(window, cx)
+                                });
+                            }
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("config.import_menu").into_owned()).on_click({
+                            let workspace = workspace.clone();
+                            move |_, window, cx| {
+                                let _ = workspace.update(cx, |workspace, cx| {
+                                    workspace.start_import_config(window, cx)
+                                });
+                            }
+                        }),
+                    )
+                    .separator()
                     .item(
                         PopupMenuItem::new(t!("about.menu").into_owned())
                             .on_click(|_, window, cx| Self::show_about(window, cx)),

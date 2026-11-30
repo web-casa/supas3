@@ -11,7 +11,9 @@ async fn bandwidth_real_endpoint_upload_download_and_multipart_cancellation() {
         },
         Some("us-east-1".into()),
     );
-    let sdk = crate::s3::client::load_sdk_config(&profile, None).await;
+    let sdk = crate::s3::client::load_sdk_config(&profile, None)
+        .await
+        .unwrap();
     let client = crate::s3::client::client_from_sdk_config(&sdk, &profile);
     let bucket = format!("supas3-controls-test-{}", uuid::Uuid::new_v4().simple());
     client.create_bucket().bucket(&bucket).send().await.unwrap();
@@ -165,7 +167,9 @@ async fn version_restore_real_endpoint_preserves_history_and_rejects_stale_guard
         },
         Some("us-east-1".into()),
     );
-    let sdk = crate::s3::client::load_sdk_config(&profile, None).await;
+    let sdk = crate::s3::client::load_sdk_config(&profile, None)
+        .await
+        .unwrap();
     let client = crate::s3::client::client_from_sdk_config(&sdk, &profile);
     let bucket = format!("supas3-version-test-{}", uuid::Uuid::new_v4().simple());
     client.create_bucket().bucket(&bucket).send().await.unwrap();
@@ -367,7 +371,9 @@ async fn cross_profile_real_endpoints_round_trip_and_conflicts() {
             },
             Some("us-east-1".into()),
         );
-        let sdk = crate::s3::client::load_sdk_config(&profile, None).await;
+        let sdk = crate::s3::client::load_sdk_config(&profile, None)
+            .await
+            .unwrap();
         clients.push(crate::s3::client::client_from_sdk_config(&sdk, &profile));
     }
     let source = &clients[0];
@@ -1390,7 +1396,9 @@ async fn url_import_real_http_to_s3_round_trip_and_conflict() {
         },
         Some("us-east-1".into()),
     );
-    let sdk = crate::s3::client::load_sdk_config(&profile, None).await;
+    let sdk = crate::s3::client::load_sdk_config(&profile, None)
+        .await
+        .unwrap();
     let client = crate::s3::client::client_from_sdk_config(&sdk, &profile);
     let bucket = format!("supas3-url-test-{}", uuid::Uuid::new_v4().simple());
     client.create_bucket().bucket(&bucket).send().await.unwrap();
@@ -1504,7 +1512,9 @@ async fn folder_sync_round_trips_and_rejects_conflicts() {
         },
         Some("us-east-1".into()),
     );
-    let sdk = crate::s3::client::load_sdk_config(&profile, None).await;
+    let sdk = crate::s3::client::load_sdk_config(&profile, None)
+        .await
+        .unwrap();
     let client = crate::s3::client::client_from_sdk_config(&sdk, &profile);
     let bucket = format!("supas3-sync-test-{}", uuid::Uuid::new_v4().simple());
     client.create_bucket().bucket(&bucket).send().await.unwrap();
@@ -1629,7 +1639,9 @@ async fn multipart_upload_round_trips_against_s3_endpoint() {
         },
         Some("us-east-1".to_string()),
     );
-    let sdk_config = crate::s3::client::load_sdk_config(&profile, None).await;
+    let sdk_config = crate::s3::client::load_sdk_config(&profile, None)
+        .await
+        .unwrap();
     let client = crate::s3::client::client_from_sdk_config(&sdk_config, &profile);
     let bucket = format!("supas3-multipart-test-{}", uuid::Uuid::new_v4().simple());
     client

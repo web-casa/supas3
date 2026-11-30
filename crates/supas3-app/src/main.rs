@@ -13,6 +13,8 @@ mod batch_properties_view;
 mod bucket_config_view;
 mod bucket_views;
 mod buckets;
+mod config_export_view;
+mod config_import_view;
 mod conflicts;
 mod connection;
 mod connection_form;
@@ -92,7 +94,9 @@ actions!(
         RenameSelection,
         FilterRows,
         CopyToOther,
-        MoveToOther
+        MoveToOther,
+        ExportConfig,
+        ImportConfig
     ]
 );
 
@@ -285,6 +289,9 @@ pub fn set_app_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action(t!("action.copy_to_other").into_owned(), CopyToOther),
             MenuItem::action(t!("action.move_to_other").into_owned(), MoveToOther),
+            MenuItem::separator(),
+            MenuItem::action(t!("config.export_menu").into_owned(), ExportConfig),
+            MenuItem::action(t!("config.import_menu").into_owned(), ImportConfig),
         ]),
         Menu::new(t!("menu.edit").into_owned()).items([
             MenuItem::os_action(t!("menu.undo").into_owned(), Undo, OsAction::Undo),
@@ -444,6 +451,16 @@ fn main() {
         cx.on_action(|_: &FilterRows, cx| on_pane(cx, workspace::PaneCommand::Filter));
         cx.on_action(|_: &CopyToOther, cx| on_pane(cx, workspace::PaneCommand::Copy));
         cx.on_action(|_: &MoveToOther, cx| on_pane(cx, workspace::PaneCommand::Move));
+        cx.on_action(|_: &ExportConfig, cx| {
+            with_workspace(cx, |workspace, window, cx| {
+                workspace.show_export_config(window, cx)
+            });
+        });
+        cx.on_action(|_: &ImportConfig, cx| {
+            with_workspace(cx, |workspace, window, cx| {
+                workspace.start_import_config(window, cx)
+            });
+        });
         cx.on_action(|_: &Minimize, cx| {
             with_front_window(cx, |window, _| window.minimize_window());
         });

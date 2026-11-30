@@ -14,6 +14,7 @@ pub mod host;
 pub mod s3;
 pub mod transfer;
 
+use commands::config_bundle::ImportPreviewStore;
 use commands::jobs::{JobState, JobStore};
 use commands::profiles::ProfileState;
 use commands::sync::SyncPlans;
@@ -56,6 +57,7 @@ pub struct Core {
     s3: S3State,
     transfers: TransferState,
     sync_plans: SyncPlans,
+    import_previews: ImportPreviewStore,
     jobs: JobState,
 }
 
@@ -80,6 +82,7 @@ impl Core {
                 s3,
                 transfers,
                 sync_plans: SyncPlans::default(),
+                import_previews: ImportPreviewStore::default(),
                 jobs,
             }),
             Err(error) => {
@@ -242,6 +245,10 @@ impl Core {
 
     pub fn sync_plans(&self) -> State<'_, SyncPlans> {
         State::new(&self.sync_plans)
+    }
+
+    pub fn import_previews(&self) -> State<'_, ImportPreviewStore> {
+        State::new(&self.import_previews)
     }
 
     pub fn jobs(&self) -> State<'_, JobState> {

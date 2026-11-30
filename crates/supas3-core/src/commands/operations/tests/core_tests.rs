@@ -181,7 +181,9 @@ async fn multipart_content_type_copy_preserves_object_state() {
         },
         Some("us-east-1".to_string()),
     );
-    let sdk_config = crate::s3::client::load_sdk_config(&profile, None).await;
+    let sdk_config = crate::s3::client::load_sdk_config(&profile, None)
+        .await
+        .unwrap();
     let client = crate::s3::client::client_from_sdk_config(&sdk_config, &profile);
     let bucket = format!("supas3-content-type-{}", uuid::Uuid::new_v4().simple());
     let key = "folder/a file.bin";

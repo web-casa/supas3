@@ -2519,3 +2519,241 @@ tasks.hide_failures:
 tasks.more_failures:
   en: "…and %{count} more failure(s)"
   zh-CN: "…其余 %{count} 项失败"
+
+connection.enter_credentials_ellipsis:
+  en: Enter credentials…
+  zh-CN: 输入凭据…
+connection.missing_credentials_title:
+  en: Credentials needed
+  zh-CN: 需要输入凭据
+connection.missing_credentials_body:
+  en: This connection does not have a usable access key or secret stored on this computer. Enter credentials before accessing storage.
+  zh-CN: 此连接在本机没有可用的访问密钥。请先输入凭据，再访问存储。
+connection.missing_credentials_tooltip:
+  en: Missing credentials — edit connection to enter keys
+  zh-CN: 缺少凭据 — 编辑连接以输入密钥
+
+form.credentials_env:
+  en: Environment variables
+  zh-CN: 环境变量
+form.credentials_env_help:
+  en: Uses AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and optional AWS_SESSION_TOKEN from the process environment.
+  zh-CN: 从进程环境变量读取 AWS_ACCESS_KEY_ID、AWS_SECRET_ACCESS_KEY 及可选的 AWS_SESSION_TOKEN。
+form.missing_both_banner:
+  en: This connection is missing both its Access Key ID and Secret Access Key. You can save metadata changes now, but both keys are required to test or access storage.
+  zh-CN: 此连接缺少 Access Key ID 和 Secret Access Key。现在可以仅保存基础信息，但测试连接或访问存储前必须补填这两项密钥。
+form.missing_akid_banner:
+  en: This connection is missing its Access Key ID. Enter an Access Key ID before testing or accessing storage.
+  zh-CN: 此连接缺少 Access Key ID。测试连接或访问存储前请先输入 Access Key ID。
+form.missing_secret_banner:
+  en: This connection is missing its Secret Access Key. You can save metadata changes now, or enter the Secret Access Key to restore storage access.
+  zh-CN: 此连接缺少 Secret Access Key。现在可以仅保存基础信息，或填入 Secret Access Key 以恢复存储访问。
+form.secret_missing_help:
+  en: Enter the Secret Access Key to enable testing and storage access, or leave empty to save metadata only.
+  zh-CN: 输入 Secret Access Key 即可恢复测试与存储访问；留空则仅保存基础信息。
+form.secret_reenter_help:
+  en: Enter the Secret Access Key again because the connection type, endpoint, or Access Key ID changed.
+  zh-CN: 连接类型、端点或 Access Key ID 已变更，需要重新输入 Secret Access Key。
+form.session_only_note:
+  en: Credentials for this connection are kept in memory for this session only and will need to be re-entered after restarting.
+  zh-CN: 此连接的凭据仅在本次会话中保存在内存里，重启应用后需要重新输入。
+
+problem.endpoint_unsafe:
+  en: Use a valid http or https endpoint URL without embedded credentials, query strings, or fragments.
+  zh-CN: 请输入有效的 http 或 https 端点地址，且不能包含内嵌凭据、查询参数或片段标识。
+problem.secret_required_on_change:
+  en: Enter the Secret Access Key again when changing the connection type, endpoint, or Access Key ID.
+  zh-CN: 更改连接类型、端点或 Access Key ID 时，必须重新输入 Secret Access Key。
+
+jobs.credentials_missing_badge:
+  en: Credentials needed
+  zh-CN: 缺少凭据
+jobs.credentials_missing_hint:
+  en: Enter credentials for this connection first, then review and approve the destination before running or enabling this job.
+  zh-CN: 请先为此连接输入凭据，再重新审查并批准同步目标，之后才可运行或启用定时调度。
+jobs.drifted_after_edit:
+  en: "%{count} saved sync job(s) on this connection now require destination re-approval in Scheduled jobs."
+  zh-CN: "此连接上有 %{count} 个定时同步任务需前往“定时同步”重新审查并批准目标。"
+
+config.export_menu:
+  en: Export configuration…
+  zh-CN: 导出配置…
+config.import_menu:
+  en: Import configuration…
+  zh-CN: 导入配置…
+config.export_title:
+  en: Export configuration
+  zh-CN: 导出配置
+config.export_empty:
+  en: There are no saved connections to export.
+  zh-CN: 当前没有可导出的已保存连接。
+config.export_summary_connections:
+  en: "Ready to export %{connections} connection(s)."
+  zh-CN: "将导出 %{connections} 个连接配置。"
+config.export_summary_with_jobs:
+  en: "Ready to export %{connections} connection(s) and %{jobs} scheduled sync job(s)."
+  zh-CN: "将导出 %{connections} 个连接配置和 %{jobs} 个定时同步任务。"
+config.export_include_jobs:
+  en: Include scheduled sync jobs
+  zh-CN: 包含定时同步任务
+config.export_omit_akid:
+  en: Also omit Access Key IDs
+  zh-CN: 同时省略 Access Key ID
+config.export_security_note:
+  en: Secret Access Keys and Session Tokens are never exported. The file still contains endpoints, bucket names, Access Key IDs (unless omitted), local folder paths, and filter rules, so store and share it carefully.
+  zh-CN: Secret Access Key 与 Session Token 永远不会被导出。但导出文件仍包含端点地址、存储桶名、Access Key ID（除非勾选省略）、本机目录路径及过滤规则，请妥善保管。
+config.export_button:
+  en: Export…
+  zh-CN: 导出…
+config.export_picker_failed:
+  en: "Couldn’t open the save dialog: %{detail}"
+  zh-CN: "无法打开保存文件对话框：%{detail}"
+config.export_write_failed:
+  en: "Couldn’t write the configuration file: %{detail}"
+  zh-CN: "无法写入配置文件：%{detail}"
+config.export_done:
+  en: "Exported %{connections} connection(s)."
+  zh-CN: "已导出 %{connections} 个连接配置。"
+config.export_done_with_jobs:
+  en: "Exported %{connections} connection(s) and %{jobs} scheduled job(s)."
+  zh-CN: "已导出 %{connections} 个连接配置和 %{jobs} 个定时同步任务。"
+
+config.import_title:
+  en: Import configuration
+  zh-CN: 导入配置
+config.import_choose_file:
+  en: Choose a supaS3 configuration file
+  zh-CN: 选择 supaS3 配置文件
+config.import_picker_failed:
+  en: "Couldn’t open the file picker: %{detail}"
+  zh-CN: "无法打开文件选择器：%{detail}"
+config.import_preview_failed:
+  en: "Couldn’t read the configuration file: %{detail}"
+  zh-CN: "无法读取配置文件：%{detail}"
+config.import_meta:
+  en: "Exported by supaS3 %{version} · %{connections} connection(s) · %{jobs} scheduled job(s)"
+  zh-CN: "由 supaS3 %{version} 导出 · %{connections} 个连接 · %{jobs} 个定时同步任务"
+config.import_empty_bundle:
+  en: This configuration file contains no connections or scheduled jobs.
+  zh-CN: 此配置文件不包含任何连接或定时同步任务。
+config.import_nothing_selected:
+  en: Select at least one connection to import.
+  zh-CN: 请至少选择一个要导入的连接。
+config.import_conflict_badge:
+  en: Name conflict
+  zh-CN: 同名冲突
+config.import_needs_secret_badge:
+  en: Secret needed after import
+  zh-CN: 导入后需补填 Secret
+config.import_needs_creds_badge:
+  en: Credentials needed after import
+  zh-CN: 导入后需补填凭据
+config.import_action_skip:
+  en: Skip
+  zh-CN: 跳过
+config.import_action_keep_both:
+  en: Keep both
+  zh-CN: 保留两者
+config.import_action_overwrite:
+  en: Overwrite
+  zh-CN: 覆盖
+config.import_rename_label:
+  en: New name
+  zh-CN: 新名称
+config.import_invalid_rename:
+  en: Enter a valid name (1 to 120 bytes, no control characters) for each renamed connection.
+  zh-CN: 请为每个保留两者的连接输入有效名称（1 至 120 字节，不含控制字符）。
+config.import_overwrite_blocked_editor:
+  en: Save or close unsaved remote editors on this connection before overwriting it.
+  zh-CN: 此连接上有未保存的远程编辑器，请先保存或关闭后再覆盖。
+config.import_overwrite_blocked_transfers:
+  en: "Wait for or cancel %{count} active transfer(s) on this connection before overwriting it."
+  zh-CN: "此连接上仍有 %{count} 项活动传输，请等待完成或取消后再覆盖。"
+config.import_overwrite_blocked_jobs:
+  en: Wait for or cancel active scheduled sync runs on this connection before overwriting it.
+  zh-CN: 此连接上仍有运行中的定时同步任务，请等待完成或取消后再覆盖。
+config.import_keep_existing_secret:
+  en: Keep existing keychain credentials (recommended)
+  zh-CN: 保留现有钥匙串凭据（推荐）
+config.import_keep_secret_endpoint_changed:
+  en: Endpoint changed — overwriting will clear existing credentials and require re-entering them.
+  zh-CN: 端点地址已变更，覆盖将清除现有凭据并需重新输入。
+config.import_keep_secret_akid_changed:
+  en: Access Key ID changed or omitted — overwriting will clear existing credentials and require re-entering them.
+  zh-CN: Access Key ID 已变更或被省略，覆盖将清除现有凭据并需重新输入。
+config.import_keep_secret_type_changed:
+  en: Connection type changed — overwriting will clear existing credentials and require re-entering them.
+  zh-CN: 连接类型已变更，覆盖将清除现有凭据并需重新输入。
+config.import_keep_secret_existing_missing:
+  en: Existing connection has no readable credentials — credentials will need to be entered after import.
+  zh-CN: 现有连接没有可读凭据，导入后需重新输入凭据。
+config.import_keep_secret_not_needed:
+  en: This connection type does not store a local secret.
+  zh-CN: 此连接类型不在本机存储密钥。
+config.import_overwrite_jobs_notice:
+  en: "Overwriting will require re-approving %{count} existing saved sync job(s) on this connection."
+  zh-CN: "覆盖后，此连接上已有的 %{count} 个定时同步任务需要重新审批目标。"
+config.import_jobs_paused_note:
+  en: All imported jobs start paused and bind to the verified local folder identity. If the folder is later replaced, the job pauses automatically.
+  zh-CN: 所有导入的定时任务默认保持暂停状态，并绑定到经校验的本机目录身份；若日后目录被替换，任务将自动暂停。
+config.import_job_replaces_badge:
+  en: Replaces existing
+  zh-CN: 允许替换已有对象
+config.import_job_filters:
+  en: "%{count} filter pattern(s)"
+  zh-CN: "%{count} 条过滤规则"
+config.import_job_parent_skipped:
+  en: "Skipped because connection “%{name}” is skipped."
+  zh-CN: "由于连接“%{name}”已跳过，此任务不会导入。"
+config.import_folder_needs_review:
+  en: A folder already exists at this path on this computer. Verify it holds the expected files or choose another folder before approving.
+  zh-CN: 本机已存在此路径目录。批准前请核对目录内容是否为预期数据，或点击重新选择目录。
+config.import_job_allow_replacement:
+  en: Allow replacing existing remote objects
+  zh-CN: 允许替换远端已有对象
+config.import_job_switched_skip_existing:
+  en: Existing remote objects will be skipped instead.
+  zh-CN: 已切换为跳过远端已有对象。
+config.import_job_approve:
+  en: I have reviewed this destination, replacement policy, and local folder, and approve importing this job
+  zh-CN: 我已核对目标位置、替换策略与本机目录，批准导入此任务
+config.import_job_needs_folder:
+  en: "Choose a valid local folder for “%{name}” or uncheck it."
+  zh-CN: "请为任务“%{name}”选择有效的本机目录，或取消勾选该任务。"
+config.import_job_needs_approval:
+  en: "Review and approve “%{name}” before importing, or uncheck it."
+  zh-CN: "导入前请勾选批准任务“%{name}”，或取消勾选该任务。"
+config.import_jobs_limit_exceeded:
+  en: "Importing the selected jobs would exceed the limit of %{max} saved jobs."
+  zh-CN: "导入所选任务后将超过 %{max} 个定时同步任务上限。"
+config.import_two_phase_note:
+  en: Connections are saved atomically first, followed by approved scheduled jobs.
+  zh-CN: 导入将先原子保存连接配置，随后保存已批准的定时同步任务。
+config.import_button:
+  en: Import
+  zh-CN: 导入
+config.import_done_profiles:
+  en: "Imported %{created} connection(s), overwritten %{overwritten}, skipped %{skipped}."
+  zh-CN: "已新建 %{created} 个连接、覆盖 %{overwritten} 个、跳过 %{skipped} 个。"
+config.import_done_missing_creds:
+  en: "%{count} connection(s) need credentials entered before accessing storage."
+  zh-CN: "有 %{count} 个连接需补填凭据后才可访问存储。"
+config.import_done_jobs:
+  en: "Imported %{count} paused scheduled job(s)."
+  zh-CN: "已导入 %{count} 个处于暂停状态的定时同步任务。"
+config.import_phase2_failed:
+  en: "Connections were saved, but scheduled jobs could not be saved: %{detail}"
+  zh-CN: "连接配置已保存，但定时同步任务未能落盘：%{detail}"
+
+config.kind_environment:
+  en: AWS Environment
+  zh-CN: AWS 环境变量
+config.kind_shared_config:
+  en: AWS Shared Config
+  zh-CN: AWS 共享配置
+config.kind_manual:
+  en: AWS Access Keys
+  zh-CN: AWS 访问密钥
+config.kind_custom_endpoint:
+  en: Custom S3 Endpoint
+  zh-CN: 自定义 S3 端点

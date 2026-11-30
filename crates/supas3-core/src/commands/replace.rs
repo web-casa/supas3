@@ -25,6 +25,7 @@ pub(crate) async fn selected(
         .await?
         .ok_or_else(|| AppError::ProfileNotFound("No active profile".into()))?;
     super::operations::validate_operation_profile(Some(expected), &profile.id)?;
+    crate::credentials::ensure_profile_credentials_ready(&profile)?;
     Ok(profile)
 }
 

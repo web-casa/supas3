@@ -382,6 +382,7 @@ pub enum JobsViewEvent {
     CreateNew,
     Edit(Box<SavedJob>),
     ConfirmDelete(Box<SavedJob>),
+    EditConnection(String),
 }
 
 pub struct JobsView {
@@ -560,6 +561,11 @@ impl JobsView {
         let profile_drifted = profile
             .as_ref()
             .is_none_or(|p| p.cache_identity() != job.profile_identity);
+        let secret_missing = self
+            .connections
+            .read(cx)
+            .is_secret_missing(&job.config.profile_id);
+        let profile_id_for_edit = job.config.profile_id.clone();
 
         let target = format!(
             "{} / s3://{}/{}",
@@ -616,7 +622,14 @@ impl JobsView {
                             .small()
                             .child(t!(badge_key).into_owned()),
                     )
-                    .when(profile_drifted, |this| {
+                    .when(secret_missing, |this| {
+                        this.child(
+                            Tag::warning()
+                                .small()
+                                .child(t!("jobs.credentials_missing_badge").into_owned()),
+                        )
+                    })
+                    .when(profile_drifted && !secret_missing, |this| {
                         this.child(
                             Tag::warning()
                                 .small()
@@ -668,7 +681,16 @@ impl JobsView {
                     )
                 }
             })
-            .when(profile_drifted && !active, |this| {
+            .when(secret_missing && !active, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .whitespace_normal()
+                        .child(t!("jobs.credentials_missing_hint").into_owned()),
+                )
+            })
+            .when(profile_drifted && !secret_missing && !active, |this| {
                 this.child(
                     div()
                         .text_xs()
@@ -705,6 +727,19 @@ impl JobsView {
                                 })),
                         )
                     })
+                    .when(!active && secret_missing, |this| {
+                        let pid = profile_id_for_edit.clone();
+                        this.child(
+                            Button::new(("job-enter-creds", index))
+                                .outline()
+                                .xsmall()
+                                .label(t!("connection.enter_credentials_ellipsis").into_owned())
+                                .disabled(any_busy)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(JobsViewEvent::EditConnection(pid.clone()));
+                                })),
+                        )
+                    })
                     .when(!active, |this| {
                         this.child(
                             Button::new(("job-run", index))
@@ -713,7 +748,7 @@ impl JobsView {
                                 .icon(IconName::Play)
                                 .label(t!("jobs.run_now").into_owned())
                                 .loading(row_busy)
-                                .disabled(any_busy || profile_drifted)
+                                .disabled(any_busy || profile_drifted || secret_missing)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.run_now(id_run.clone(), window, cx);
                                 })),
@@ -737,7 +772,9 @@ impl JobsView {
                                     }
                                     .into_owned(),
                                 )
-                                .disabled(any_busy || (!enabled && profile_drifted))
+                                .disabled(
+                                    any_busy || (!enabled && (profile_drifted || secret_missing)),
+                                )
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.toggle_enabled(id_toggle.clone(), !enabled, cx);
                                 })),

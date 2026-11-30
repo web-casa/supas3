@@ -31,6 +31,15 @@ pub async fn continue_transfer(
     s3_state: State<'_, S3State>,
     transfer_state: State<'_, TransferState>,
 ) -> Result<bool> {
+    if let Some(job) = transfer_state.get_job(&job_id).await {
+        let pm = profile_state.read().await;
+        let profile = pm.get_profile(&job.profile_id).await?;
+        crate::credentials::ensure_profile_credentials_ready(&profile)?;
+        if let Some(remote) = &job.remote_source {
+            let source_profile = pm.get_profile(&remote.profile_id).await?;
+            crate::credentials::ensure_profile_credentials_ready(&source_profile)?;
+        }
+    }
     let destination = match destination {
         Some(path) => Some(Arc::new(DownloadDestination::from_path(&path, false)?)),
         None => None,

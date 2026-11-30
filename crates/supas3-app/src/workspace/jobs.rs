@@ -33,6 +33,10 @@ impl Workspace {
                 JobsViewEvent::ConfirmDelete(job) => {
                     workspace.confirm_delete_job((**job).clone(), window, cx);
                 }
+                JobsViewEvent::EditConnection(profile_id) => {
+                    window.close_dialog(cx);
+                    workspace.edit_connection_by_id(profile_id, window, cx);
+                }
             },
         )
         .detach();

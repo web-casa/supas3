@@ -1462,6 +1462,7 @@ mod tests {
         let finished = supas3_core::commands::jobs::SavedJob {
             id: "job-1".into(),
             profile_identity: "id".into(),
+            folder_identity: None,
             enabled: true,
             next_run: Some(1200),
             last_run: None,

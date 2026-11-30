@@ -46,7 +46,7 @@ pub struct JobConfig {
     pub allow_replacement: bool,
 }
 impl JobConfig {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty()
             || self.name.len() > 120
             || self.name.chars().any(char::is_control)
@@ -98,6 +98,8 @@ pub struct SavedJob {
     pub id: String,
     pub config: JobConfig,
     pub profile_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_identity: Option<crate::fsutil::FolderIdentity>,
     pub enabled: bool,
     pub next_run: Option<i64>,
     pub last_run: Option<Run>,
@@ -229,20 +231,27 @@ impl JobStore {
         }
         let lock = options.open(path.with_extension("lock"))?;
         lock.try_lock().map_err(|_| invalid("Saved jobs are already open in another supaS3 instance, or cannot be locked. Close other instances and restart supaS3."))?;
-        let data = match std::fs::read(&path) {
-            Ok(bytes) => {
-                if bytes.len() > 16 * 1024 * 1024 {
-                    return Err(invalid(
-                        "Saved jobs file is too large. Scheduling is disabled.",
-                    ));
-                }
-                serde_json::from_slice::<Journal>(&bytes).map_err(|_| invalid("Saved jobs could not be read. Scheduling is disabled; the original file was kept."))?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Journal {
+        let data = match crate::fsutil::read_bounded_file(&path, 16 * 1024 * 1024) {
+            Ok(bytes) => serde_json::from_slice::<Journal>(&bytes).map_err(|_| {
+                invalid(
+                    "Saved jobs could not be read. Scheduling is disabled; the original file was kept.",
+                )
+            })?,
+            Err(crate::fsutil::BoundedReadError::NotFound) => Journal {
                 version: 1,
                 jobs: vec![],
             },
-            Err(e) => return Err(e.into()),
+            Err(crate::fsutil::BoundedReadError::TooLarge { .. }) => {
+                return Err(invalid(
+                    "Saved jobs file is too large. Scheduling is disabled.",
+                ));
+            }
+            Err(crate::fsutil::BoundedReadError::NotRegularFile) => {
+                return Err(invalid(
+                    "Saved jobs path is not a regular file. Scheduling is disabled.",
+                ));
+            }
+            Err(crate::fsutil::BoundedReadError::Io(e)) => return Err(e.into()),
         };
         if data.version != 1 || data.jobs.len() > 50 {
             return Err(invalid(
@@ -286,6 +295,63 @@ impl JobStore {
         }
         Ok(store)
     }
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(crate) fn jobs_snapshot(&self) -> Vec<SavedJob> {
+        self.data.jobs.clone()
+    }
+
+    pub(crate) fn job_count(&self) -> usize {
+        self.data.jobs.len()
+    }
+
+    pub(crate) fn has_active_job_for_profile(&self, profile_id: &str) -> bool {
+        self.count_active_jobs_for_profile(profile_id) > 0
+    }
+
+    pub(crate) fn count_active_jobs_for_profile(&self, profile_id: &str) -> usize {
+        self.data
+            .jobs
+            .iter()
+            .filter(|job| job.config.profile_id == profile_id && job.active())
+            .count()
+    }
+
+    pub(crate) fn count_jobs_for_profile(&self, profile_id: &str) -> usize {
+        self.data
+            .jobs
+            .iter()
+            .filter(|job| job.config.profile_id == profile_id)
+            .count()
+    }
+
+    /// Atomically appends a validated batch of imported saved jobs, enforcing
+    /// the 50-job cap, 16 MiB journal limit, and `enabled = false` invariant
+    /// (imported schedules never auto-start).
+    pub(crate) fn import_jobs(&mut self, incoming: Vec<SavedJob>) -> Result<Vec<SavedJob>> {
+        if incoming.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.change(|data| {
+            if data.jobs.len() + incoming.len() > 50 {
+                return Err(invalid("At most 50 saved jobs are supported."));
+            }
+            let mut imported = Vec::with_capacity(incoming.len());
+            for mut job in incoming {
+                job.config.validate()?;
+                job.id = uuid::Uuid::new_v4().to_string();
+                job.enabled = false;
+                job.next_run = None;
+                job.last_run = None;
+                data.jobs.push(job.clone());
+                imported.push(job);
+            }
+            Ok(imported)
+        })
+    }
+
     // Commit disk before publishing state. A failed write can never authorize a run.
     fn change<T>(&mut self, update: impl FnOnce(&mut Journal) -> Result<T>) -> Result<T> {
         if let Some(error) = &self.error {
@@ -313,14 +379,13 @@ fn find<'a>(data: &'a mut Journal, id: &str) -> Result<&'a mut SavedJob> {
         .ok_or_else(|| invalid("Saved job not found."))
 }
 
-async fn verify_local_folder(local_path: String) -> Result<()> {
-    let metadata = tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&local_path))
-        .await
-        .map_err(|e| invalid(&e.to_string()))??;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(invalid("Choose a real local folder, not a symlink."));
-    }
-    Ok(())
+async fn verify_local_folder(local_path: String) -> Result<crate::fsutil::FolderIdentity> {
+    let (_canonical, identity) = tokio::task::spawn_blocking(move || {
+        crate::fsutil::inspect_local_folder(&PathBuf::from(&local_path))
+    })
+    .await
+    .map_err(|e| invalid(&e.to_string()))??;
+    Ok(identity)
 }
 
 pub async fn list_saved_jobs(state: State<'_, JobState>) -> Result<Vec<SavedJob>> {
@@ -348,6 +413,8 @@ pub async fn save_sync_job(
         .await?
         .ok_or_else(|| invalid("Select a profile."))?;
     super::operations::validate_operation_profile(Some(&config.profile_id), &profile.id)?;
+    crate::credentials::ensure_profile_credentials_ready(&profile)?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &config.bucket)?;
     let profile_identity = profile.cache_identity();
     if let Some(expected) = expected_profile_identity {
         if profile_identity != expected {
@@ -356,10 +423,11 @@ pub async fn save_sync_job(
             ));
         }
     }
-    verify_local_folder(config.local_path.clone()).await?;
+    let folder_identity = verify_local_folder(config.local_path.clone()).await?;
     let mut job = SavedJob {
         id: uuid::Uuid::new_v4().to_string(),
         profile_identity,
+        folder_identity: Some(folder_identity),
         enabled: config.interval_minutes.is_some(),
         config,
         next_run: None,
@@ -388,6 +456,8 @@ pub async fn update_saved_job(
         .await
         .get_profile(&config.profile_id)
         .await?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &config.bucket)?;
+    let credentials_ready = crate::credentials::ensure_profile_credentials_ready(&profile).is_ok();
     let new_identity = profile.cache_identity();
     if let Some(approved_identity) = approved_profile_identity.as_deref() {
         if approved_identity != new_identity {
@@ -396,7 +466,7 @@ pub async fn update_saved_job(
             ));
         }
     }
-    verify_local_folder(config.local_path.clone()).await?;
+    let folder_identity = verify_local_folder(config.local_path.clone()).await?;
     state.lock().await.change(|data| {
         let job = find(data, &id)?;
         if job.active() {
@@ -409,12 +479,16 @@ pub async fn update_saved_job(
                 "This saved job changed while you were editing it. Reopen and review the destination before saving.",
             ));
         }
+        let folder_changed = job
+            .folder_identity
+            .is_some_and(|existing| existing != folder_identity);
         let destination_or_policy_changed = job.profile_identity != new_identity
             || job.config.profile_id != config.profile_id
             || job.config.bucket != config.bucket
             || job.config.region != config.region
             || job.config.prefix != config.prefix
             || job.config.local_path != config.local_path
+            || folder_changed
             || (!job.config.allow_replacement && config.allow_replacement);
         if destination_or_policy_changed && approved_profile_identity.is_none() {
             return Err(invalid(
@@ -424,7 +498,8 @@ pub async fn update_saved_job(
         let was_enabled = job.enabled;
         job.config = config;
         job.profile_identity = new_identity;
-        if job.config.interval_minutes.is_none() {
+        job.folder_identity = Some(folder_identity);
+        if job.config.interval_minutes.is_none() || !credentials_ready {
             job.enabled = false;
             job.next_run = None;
         } else if was_enabled {
@@ -443,8 +518,41 @@ pub async fn set_saved_job_enabled(
     id: String,
     enabled: bool,
     state: State<'_, JobState>,
+    profiles: State<'_, ProfileState>,
 ) -> Result<()> {
-    state.lock().await.change(|data| {
+    // Global lock order: JobState -> ProfileState.
+    let mut store = state.lock().await;
+    if let Some(error) = &store.error {
+        return Err(invalid(error));
+    }
+    if enabled {
+        let (profile_id, expected_identity, bucket, has_schedule) = {
+            let job = store
+                .data
+                .jobs
+                .iter()
+                .find(|j| j.id == id)
+                .ok_or_else(|| invalid("Saved job not found."))?;
+            (
+                job.config.profile_id.clone(),
+                job.profile_identity.clone(),
+                job.config.bucket.clone(),
+                job.config.interval_minutes.is_some(),
+            )
+        };
+        if !has_schedule {
+            return Err(invalid("This is a manual job."));
+        }
+        let profile = profiles.read().await.get_profile(&profile_id).await?;
+        crate::credentials::ensure_profile_credentials_ready(&profile)?;
+        crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
+        if profile.cache_identity() != expected_identity {
+            return Err(invalid(
+                "Profile settings changed. Edit this job to review and re-approve the destination before enabling.",
+            ));
+        }
+    }
+    store.change(|data| {
         let job = find(data, &id)?;
         if enabled && job.config.interval_minutes.is_none() {
             return Err(invalid("This is a manual job."));
@@ -463,7 +571,42 @@ pub async fn delete_saved_job(id: String, state: State<'_, JobState>) -> Result<
     })
 }
 pub async fn run_saved_job(id: String, state: State<'_, JobState>, app: AppHandle) -> Result<()> {
-    let job = reserve(state.inner(), &id, None).await?;
+    // Global lock order: JobState -> ProfileState. Validate credentials,
+    // bucket binding, and profile identity BEFORE reserving a run record.
+    let job = {
+        let mut store = state.lock().await;
+        if let Some(error) = &store.error {
+            return Err(invalid(error));
+        }
+        if let Some(profiles) = app.try_state::<ProfileState>() {
+            let (profile_id, expected_identity, bucket) = {
+                let existing = store
+                    .data
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id)
+                    .ok_or_else(|| invalid("Saved job not found."))?;
+                (
+                    existing.config.profile_id.clone(),
+                    existing.profile_identity.clone(),
+                    existing.config.bucket.clone(),
+                )
+            };
+            let profile = profiles.read().await.get_profile(&profile_id).await?;
+            crate::credentials::ensure_profile_credentials_ready(&profile)?;
+            crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
+            if profile.cache_identity() != expected_identity {
+                return Err(invalid(
+                    "Profile settings changed. Edit or recreate this job to approve the new destination.",
+                ));
+            }
+        }
+        store.change(|data| {
+            let job = find(data, &id)?;
+            job.reserve(now())?;
+            Ok(job.clone())
+        })?
+    };
     launch(app, state.inner().clone(), job).await;
     Ok(())
 }
@@ -624,9 +767,16 @@ async fn prepare(
             "Profile settings changed. Edit or recreate this job to approve the new destination.",
         ));
     }
+    crate::credentials::ensure_profile_credentials_ready(&profile)?;
+    crate::s3::client::ensure_bucket_allowed(&profile, &job.config.bucket)?;
     let config = job.config.clone();
+    let expected_folder = job.folder_identity;
     let local = tokio::task::spawn_blocking(move || {
-        sync::scan(&PathBuf::from(config.local_path), &config.prefix)
+        sync::scan_verified(
+            &PathBuf::from(config.local_path),
+            &config.prefix,
+            expected_folder,
+        )
     })
     .await
     .map_err(|e| invalid(&e.to_string()))??;
@@ -803,6 +953,7 @@ mod tests {
         SavedJob {
             id: "saved".into(),
             profile_identity: "identity".into(),
+            folder_identity: None,
             enabled: true,
             next_run: Some(1000),
             last_run: None,
@@ -1300,9 +1451,14 @@ mod tests {
         .is_err());
 
         // Pause the job; subsequent edits must NOT silently re-enable it.
-        set_saved_job_enabled(saved.id.clone(), false, State::new(&state))
-            .await
-            .unwrap();
+        set_saved_job_enabled(
+            saved.id.clone(),
+            false,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .unwrap();
         let after_dest = update_saved_job(
             saved.id.clone(),
             dest_edit.clone(),
@@ -1318,9 +1474,14 @@ mod tests {
         assert_eq!(after_dest.config.local_path, dest_edit.local_path);
 
         // Switching to manual clears enabled and next_run even when previously enabled.
-        set_saved_job_enabled(saved.id.clone(), true, State::new(&state))
-            .await
-            .unwrap();
+        set_saved_job_enabled(
+            saved.id.clone(),
+            true,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .unwrap();
         let mut manual_edit = dest_edit.clone();
         manual_edit.interval_minutes = None;
         let manual = update_saved_job(
@@ -1428,5 +1589,128 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn replaced_folder_and_missing_credentials_fail_closed_for_saved_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_dir = dir.path().join("folder");
+        std::fs::create_dir(&sync_dir).unwrap();
+        std::fs::write(sync_dir.join("file.txt"), b"original").unwrap();
+
+        let profiles = Arc::new(RwLock::new(
+            ProfileManager::new(dir.path().to_path_buf(), true).unwrap(),
+        ));
+        let imported = profiles
+            .write()
+            .await
+            .apply_import_batch(vec![crate::credentials::ImportProfileOp::Create {
+                export_key: "k1".into(),
+                profile: Profile::new(
+                    "Imported".into(),
+                    CredentialType::CustomEndpoint {
+                        endpoint_url: "http://127.0.0.1:9000".into(),
+                        access_key_id: "user".into(),
+                        secret_access_key: String::new(),
+                    },
+                    Some("us-east-1".into()),
+                ),
+            }])
+            .unwrap();
+        let pid = imported[0].profile_id.clone();
+        let (_, folder_id) = crate::fsutil::inspect_local_folder(&sync_dir).unwrap();
+        let state = Arc::new(Mutex::new(
+            JobStore::open(dir.path().join("jobs.json"), 100).unwrap(),
+        ));
+        let imported_jobs = state
+            .lock()
+            .await
+            .import_jobs(vec![SavedJob {
+                id: String::new(),
+                profile_identity: imported[0].cache_identity.clone(),
+                folder_identity: Some(folder_id),
+                enabled: true, // import_jobs MUST force false!
+                next_run: Some(1),
+                last_run: None,
+                config: JobConfig {
+                    name: "Imported Job".into(),
+                    local_path: sync_dir.to_string_lossy().into(),
+                    profile_id: pid.clone(),
+                    bucket: "bucket".into(),
+                    region: Some("us-east-1".into()),
+                    prefix: String::new(),
+                    options: SyncOptions {
+                        skip_existing: true,
+                        ..Default::default()
+                    },
+                    bandwidth: 0,
+                    interval_minutes: Some(30),
+                    allow_replacement: false,
+                },
+            }])
+            .unwrap();
+        assert!(!imported_jobs[0].enabled);
+        assert_eq!(imported_jobs[0].next_run, None);
+
+        // Enabling while credentials are Missing must fail closed.
+        let enable_err = set_saved_job_enabled(
+            imported_jobs[0].id.clone(),
+            true,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .expect_err("cannot enable job while profile credentials are missing");
+        assert!(matches!(enable_err, AppError::MissingCredentials(_)));
+
+        // Fill in credentials -> profile identity changes -> enable still blocked until reapproved.
+        let mut recovered = profiles.read().await.get_profile(&pid).await.unwrap();
+        recovered.credential_type = CredentialType::CustomEndpoint {
+            endpoint_url: "http://127.0.0.1:9000".into(),
+            access_key_id: "user".into(),
+            secret_access_key: "pass".into(),
+        };
+        let updated_profile = profiles
+            .write()
+            .await
+            .update_profile(&pid, recovered)
+            .await
+            .unwrap();
+        assert!(set_saved_job_enabled(
+            imported_jobs[0].id.clone(),
+            true,
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .is_err());
+
+        // Re-approve job with new profile identity.
+        let reapproved = update_saved_job(
+            imported_jobs[0].id.clone(),
+            imported_jobs[0].config.clone(),
+            imported[0].cache_identity.clone(),
+            Some(updated_profile.cache_identity()),
+            State::new(&state),
+            State::new(&profiles),
+        )
+        .await
+        .unwrap();
+
+        // Replace local directory with a completely different directory at the same path.
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(decoy.join("secret.txt"), b"unapproved").unwrap();
+        std::fs::remove_dir_all(&sync_dir).unwrap();
+        std::fs::rename(&decoy, &sync_dir).unwrap();
+
+        let s3 = Arc::new(RwLock::new(S3ClientManager::new()));
+        let err = prepare(&reapproved, &profiles, &s3, &Default::default())
+            .await
+            .expect_err("replaced directory must fail closed");
+        assert!(
+            err.to_string().contains("replaced or moved"),
+            "unexpected error: {err}"
+        );
     }
 }

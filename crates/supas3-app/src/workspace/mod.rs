@@ -2,6 +2,7 @@
 //! The main window: connections on the side, two panes of tabs beside them.
 
 mod buckets;
+mod config_io;
 mod connections;
 mod details;
 mod file_ops;
@@ -103,9 +104,15 @@ pub struct Workspace {
     sidebar_unsqueezed: bool,
     /// Counts connection reloads, so only the latest answer is applied.
     reload_generation: u64,
+    /// Profile IDs whose open panes should be reloaded once the latest
+    /// connection refresh commits (accumulated across overlapping reloads).
+    pending_profile_reloads: std::collections::HashSet<String>,
     /// Names of AWS shared-config profiles that use IAM Identity Center (SSO),
     /// refreshed alongside connection reloads so sidebar rendering stays I/O-free.
     local_sso_profiles: std::collections::HashSet<String>,
+    /// Guards asynchronous config export/import picker + preview lifecycles.
+    config_io_busy: bool,
+    config_io_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -136,7 +143,7 @@ pub enum PaneCommand {
 /// Dialog widths in rems: confirmations keep the dialog's own width; a
 /// dialog with fields is a form; one with a list or a viewer is wide.
 pub(crate) const FORM_WIDTH: f32 = 32.;
-const WIDE_WIDTH: f32 = 44.;
+pub(crate) const WIDE_WIDTH: f32 = 44.;
 
 /// Where a connection opens: its default bucket when it has one, otherwise
 /// its list of buckets.
@@ -375,7 +382,10 @@ impl Workspace {
             notice: AppBackend::start_error(cx)
                 .map(|error| t!("error.backend_failed", error = error).into_owned()),
             reload_generation: 0,
+            pending_profile_reloads: std::collections::HashSet::new(),
             local_sso_profiles: std::collections::HashSet::new(),
+            config_io_busy: false,
+            config_io_gen: 0,
             places_unsaved: false,
             places_dirty: false,
             places_save_task: None,
@@ -585,6 +595,13 @@ impl Workspace {
             PaneEvent::SsoLoginRequested(profile_id) => {
                 self.show_sso_login_for_profile(profile_id, window, cx)
             }
+            PaneEvent::EditConnectionRequested(profile_id) => {
+                self.edit_connection_by_id(profile_id, window, cx)
+            }
+            PaneEvent::RefreshConnectionRequested(profile_id) => {
+                self.reload_connections_and_panes(false, vec![profile_id.clone()], cx)
+            }
+            PaneEvent::CredentialsMissingDetected => self.reload_connections(false, cx),
             PaneEvent::SelectionChanged => {}
         }
     }

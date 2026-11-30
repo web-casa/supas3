@@ -192,6 +192,7 @@ impl TransferManager {
                     .into(),
             ));
         }
+        crate::credentials::ensure_profile_credentials_ready(profile)?;
         if job
             .sync_source
             .as_ref()

@@ -323,6 +323,26 @@ impl TransferManager {
         crate::transfer::staging::create_staging_file(dir.as_deref(), needed)
     }
 
+    /// Counts queued or in-progress transfers that reference `profile_id`
+    /// either as destination/primary connection or as cross-profile source.
+    pub async fn count_active_jobs_for_profile(&self, profile_id: &str) -> usize {
+        self.jobs
+            .read()
+            .await
+            .values()
+            .filter(|job| {
+                matches!(
+                    job.status,
+                    TransferStatus::Pending | TransferStatus::InProgress
+                ) && (job.profile_id == profile_id
+                    || job
+                        .remote_source
+                        .as_ref()
+                        .is_some_and(|src| src.profile_id == profile_id))
+            })
+            .count()
+    }
+
     pub(super) fn multi_range_threshold(&self) -> u64 {
         self.multi_range_threshold.load(Ordering::Acquire)
     }

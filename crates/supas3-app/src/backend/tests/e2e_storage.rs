@@ -2745,3 +2745,485 @@ fn phase4_work_end_to_end_on_real_storage() {
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Phase 5 end-to-end test on real MinIO storage:
+/// 1. Machine A creates a connection + scheduled sync job and exports a sanitized bundle.
+/// 2. Verifies the bundle contains zero secret keys, zero secret_ref, and zero internal IDs.
+/// 3. Machine B imports the bundle with approved local folder identity.
+/// 4. Verifies fail-closed `MissingCredentials` on check/list/run_saved_job and paused job state.
+/// 5. Verifies metadata-only rename on a `Missing` connection succeeds and remains `Missing`.
+/// 6. Enters the secret key -> restores live MinIO connectivity.
+/// 7. Tests same-endpoint `Overwrite(keep_existing_secret = true)` preserves credentials + reports affected jobs.
+/// 8. Re-approves the drifted imported job and executes it against real MinIO -> verifies synced payload.
+/// 9. Tests cross-endpoint overwrite rejects `keep_existing_secret = true`, while `keep_existing_secret = false`
+///    marks the profile `Missing` and immediately evicts the warm S3 client cache.
+#[test]
+#[ignore]
+fn phase5_config_import_export_and_missing_secret_e2e_on_real_storage() {
+    use crate::backend::BackendErrorKind;
+    use crate::connection::{Draft, Service};
+    use crate::object_actions::{FileRef, ObjectRef};
+    use crate::tasks::EventQueue;
+    use crate::transfer_plan::plan_deletion;
+    use std::sync::Arc;
+    use supas3_core::commands::config_bundle::{
+        ApprovedJobSnapshot, ExportOptions, ImportPlan, JobImportDecision, LocalPathStatus,
+        ProfileImportAction, ProfileImportDecision,
+    };
+    use supas3_core::commands::jobs::JobConfig;
+    use supas3_core::credentials::{CredentialType, SecretState};
+    use supas3_core::transfer::controls::SyncOptions;
+
+    let _serial = one_backend_at_a_time();
+    let key = |name| std::env::var(format!("SUPAS3_PANE1_{name}")).unwrap();
+    let service = match key("SERVICE").as_str() {
+        "oss" => Service::Oss,
+        "cos" => Service::Cos,
+        "obs" => Service::Obs,
+        "e2" => Service::IdriveE2,
+        "minio" => Service::Minio,
+        _ => Service::Generic,
+    };
+    let secret_value = key("SECRET_KEY");
+    let access_key_value = key("ACCESS_KEY");
+    let endpoint_value = key("ENDPOINT");
+    let region_value = key("REGION");
+    let bucket = key("BUCKET");
+
+    let draft = Draft {
+        name: "phase5-source".into(),
+        region: region_value.clone(),
+        endpoint: endpoint_value.clone(),
+        access_key: access_key_value.clone(),
+        secret_key: secret_value.clone(),
+        bucket: bucket.clone(),
+        ..Draft::new(service)
+    };
+
+    let src_config = test_dir("phase5-src");
+    let dst_config = test_dir("phase5-dst");
+    let sync_dir = test_dir("phase5-sync");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    std::fs::write(sync_dir.join("hello.txt"), b"phase5-sync-payload").unwrap();
+
+    let run_prefix = format!("supas3-ui-phase5/{}/", std::process::id());
+    let mut steps: Vec<(&str, Result<(), String>)> = Vec::new();
+    let check = |ok: bool, detail: String| if ok { Ok(()) } else { Err(detail) };
+
+    // --- Machine A: create profile + scheduled job, export sanitized bundle ---
+    let exported_json = {
+        let queue = Arc::new(EventQueue::default());
+        let backend = Backend::start(src_config.clone(), queue.sink()).unwrap();
+        let requests = backend.requests().unwrap();
+        let result = futures_lite(async {
+            let profile = requests
+                .save_profile(draft.to_profile(None), false)
+                .await
+                .unwrap();
+            let job_cfg = JobConfig {
+                name: "Phase5 Sync".into(),
+                local_path: sync_dir.to_string_lossy().into(),
+                profile_id: profile.id.clone(),
+                bucket: bucket.clone(),
+                region: Some(region_value.clone()),
+                prefix: run_prefix.clone(),
+                options: SyncOptions {
+                    skip_existing: true,
+                    ..Default::default()
+                },
+                bandwidth: 0,
+                interval_minutes: Some(30),
+                allow_replacement: false,
+            };
+            let _saved_job = requests
+                .save_sync_job(job_cfg, true, Some(profile.cache_identity()))
+                .await
+                .unwrap();
+
+            let exported = requests
+                .export_config_bundle(ExportOptions {
+                    include_jobs: true,
+                    omit_access_key_ids: false,
+                })
+                .await
+                .unwrap();
+            steps.push((
+                "export excludes secret key and secret_ref",
+                check(
+                    exported.profile_count == 1
+                        && exported.job_count == 1
+                        && !exported.json.contains(&secret_value)
+                        && !exported.json.contains(&profile.id)
+                        && profile
+                            .secret_ref
+                            .as_deref()
+                            .is_none_or(|sr| !exported.json.contains(sr)),
+                    "exported bundle leaked secret material or internal ids".into(),
+                ),
+            ));
+            exported.json
+        });
+        drop(backend);
+        result
+    };
+
+    // --- Machine B: import sanitized bundle, verify Missing fail-closed, recover, re-approve, sync ---
+    {
+        let queue = Arc::new(EventQueue::default());
+        let backend = Backend::start(dst_config.clone(), queue.sink()).unwrap();
+        let requests = backend.requests().unwrap();
+        futures_lite(async {
+            let preview = requests
+                .preview_config_import_json(exported_json.clone())
+                .await
+                .unwrap();
+            let (canonical_folder, folder_id) = match &preview.jobs[0].local_path_status {
+                LocalPathStatus::ExistingFolderNeedsReview {
+                    canonical_path,
+                    folder_identity,
+                } => (canonical_path.clone(), *folder_identity),
+                other => panic!("unexpected local path status: {other:?}"),
+            };
+
+            let import_report = requests
+                .apply_config_import(ImportPlan {
+                    preview_token: preview.preview_token,
+                    profiles: vec![ProfileImportDecision {
+                        export_key: preview.profiles[0].export_key.clone(),
+                        action: ProfileImportAction::Create {
+                            name: preview.profiles[0].name.clone(),
+                        },
+                    }],
+                    jobs: vec![JobImportDecision {
+                        job_index: 0,
+                        include: true,
+                        approved_snapshot: Some(ApprovedJobSnapshot {
+                            name: preview.jobs[0].name.clone(),
+                            profile_export_key: preview.jobs[0].profile_export_key.clone(),
+                            local_path: canonical_folder,
+                            folder_identity: folder_id,
+                            bucket: preview.jobs[0].bucket.clone(),
+                            region: preview.jobs[0].region.clone(),
+                            prefix: preview.jobs[0].prefix.clone(),
+                            options: preview.jobs[0].options.clone(),
+                            bandwidth: preview.jobs[0].bandwidth,
+                            interval_minutes: preview.jobs[0].interval_minutes,
+                            allow_replacement: preview.jobs[0].allow_replacement,
+                        }),
+                    }],
+                })
+                .await
+                .unwrap();
+            steps.push((
+                "import creates 1 missing-secret profile and 1 paused job",
+                check(
+                    import_report.profiles_created == 1
+                        && import_report.jobs_imported == 1
+                        && import_report.missing_credential_profiles.len() == 1
+                        && import_report.phase2_error.is_none(),
+                    format!("{import_report:?}"),
+                ),
+            ));
+
+            let states = requests.profiles_with_secret_states().await.unwrap();
+            let (imported_profile, imported_state) = states[0].clone();
+            let pid = imported_profile.id.clone();
+            steps.push((
+                "imported profile reports SecretState::Missing",
+                check(
+                    imported_state == SecretState::Missing && imported_profile.credentials_missing,
+                    format!("{imported_state:?}"),
+                ),
+            ));
+
+            // Fail-closed checks before entering credentials.
+            let check_res = requests.check_profile_typed(imported_profile.clone()).await;
+            steps.push((
+                "check_profile_typed fails closed with MissingCredentials",
+                check(
+                    check_res
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e.kind == BackendErrorKind::MissingCredentials),
+                    format!("{check_res:?}"),
+                ),
+            ));
+            let list_res = requests
+                .list_typed(
+                    Location::objects(&pid, &bucket, &run_prefix),
+                    None,
+                    true,
+                    crate::listing::Sort::default(),
+                )
+                .await;
+            steps.push((
+                "list_typed fails closed with MissingCredentials",
+                check(
+                    list_res
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e.kind == BackendErrorKind::MissingCredentials),
+                    format!("{list_res:?}"),
+                ),
+            ));
+            let jobs_list = requests.list_saved_jobs().await.unwrap();
+            let imported_job = jobs_list[0].clone();
+            steps.push((
+                "imported job starts paused (enabled = false)",
+                check(
+                    !imported_job.enabled && imported_job.next_run.is_none(),
+                    format!(
+                        "enabled={}, next_run={:?}",
+                        imported_job.enabled, imported_job.next_run
+                    ),
+                ),
+            ));
+            let run_missing = requests.run_saved_job(imported_job.id.clone()).await;
+            steps.push((
+                "run_saved_job fails closed while credentials missing",
+                check(run_missing.is_err(), format!("{run_missing:?}")),
+            ));
+
+            // Metadata-only rename while Missing succeeds and stays Missing.
+            let mut renamed = imported_profile.clone();
+            renamed.name = "phase5-renamed".into();
+            let after_rename = requests.save_profile(renamed, true).await.unwrap();
+            let states_after_rename = requests.profiles_with_secret_states().await.unwrap();
+            steps.push((
+                "metadata-only rename on Missing connection stays Missing",
+                check(
+                    after_rename.name == "phase5-renamed"
+                        && states_after_rename[0].1 == SecretState::Missing,
+                    format!("{:?}", states_after_rename[0].1),
+                ),
+            ));
+
+            // Recover by entering the real secret key.
+            let mut recovered = after_rename.clone();
+            recovered.credential_type = CredentialType::CustomEndpoint {
+                endpoint_url: endpoint_value.clone(),
+                access_key_id: access_key_value.clone(),
+                secret_access_key: secret_value.clone(),
+            };
+            let saved_recovered = requests.save_profile(recovered, true).await.unwrap();
+            let check_ok = requests.check_profile_typed(saved_recovered.clone()).await;
+            steps.push((
+                "entering secret restores live MinIO connectivity",
+                check_ok.map_err(|e| e.message),
+            ));
+
+            // Test same-endpoint Overwrite(keep=true) preserves working credentials.
+            let same_bundle = serde_json::json!({
+                "version": 1,
+                "exported_at": "2026-01-01T00:00:00Z",
+                "app_version": "0.8.0",
+                "profiles": [{
+                    "export_key": "p1",
+                    "name": "phase5-renamed",
+                    "credential": {
+                        "type": "CustomEndpoint",
+                        "endpoint_url": endpoint_value.clone(),
+                        "access_key_id": access_key_value.clone()
+                    },
+                    "region": region_value.clone(),
+                    "compat": saved_recovered.compat
+                }],
+                "scheduled_jobs": []
+            })
+            .to_string();
+            let same_preview = requests
+                .preview_config_import_json(same_bundle)
+                .await
+                .unwrap();
+            steps.push((
+                "same-endpoint overwrite allows keeping existing secret",
+                check(
+                    same_preview.profiles[0]
+                        .conflict
+                        .as_ref()
+                        .is_some_and(|c| c.can_keep_existing_secret),
+                    format!("{:?}", same_preview.profiles[0].conflict),
+                ),
+            ));
+            let overwrite_report = requests
+                .apply_config_import(ImportPlan {
+                    preview_token: same_preview.preview_token,
+                    profiles: vec![ProfileImportDecision {
+                        export_key: "p1".into(),
+                        action: ProfileImportAction::Overwrite {
+                            existing_id: pid.clone(),
+                            keep_existing_secret: true,
+                        },
+                    }],
+                    jobs: vec![],
+                })
+                .await
+                .unwrap();
+            steps.push((
+                "same-endpoint overwrite keeps secret and reports affected job",
+                check(
+                    overwrite_report.profiles_overwritten == 1
+                        && overwrite_report.missing_credential_profiles.is_empty()
+                        && overwrite_report.affected_existing_jobs_count == 1,
+                    format!("{overwrite_report:?}"),
+                ),
+            ));
+
+            // Re-approve the drifted imported job against the latest profile identity, then run!
+            let latest_identity = requests
+                .profile_cache_identity(pid.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let reapproved = requests
+                .update_saved_job(
+                    imported_job.id.clone(),
+                    imported_job.config.clone(),
+                    imported_job.profile_identity.clone(),
+                    Some(latest_identity),
+                )
+                .await
+                .unwrap();
+            steps.push((
+                "run re-approved imported sync job against real MinIO",
+                requests.run_saved_job(reapproved.id.clone()).await,
+            ));
+
+            // Wait for the scheduled job run to complete and verify uploaded payload.
+            let mut job_done = Err("timed out waiting for imported sync job".to_string());
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let latest = requests.list_saved_jobs().await.unwrap();
+                if let Some(run) = latest[0].last_run.as_ref() {
+                    if run.finished_at.is_some() {
+                        job_done = if run.status == "Completed" {
+                            Ok(())
+                        } else {
+                            Err(format!("{}: {}", run.status, run.message))
+                        };
+                        break;
+                    }
+                }
+            }
+            steps.push(("imported sync job completes", job_done));
+
+            let uploaded = requests
+                .read_text(FileRef::Remote(ObjectRef {
+                    profile_id: pid.clone(),
+                    bucket: bucket.clone(),
+                    key: format!("{run_prefix}hello.txt"),
+                }))
+                .await;
+            steps.push((
+                "synced file matches local payload on MinIO",
+                match &uploaded {
+                    Ok(text) if text.content == "phase5-sync-payload" => Ok(()),
+                    other => Err(format!("{other:?}")),
+                },
+            ));
+
+            // Cleanup remote objects before testing cross-endpoint overwrite eviction.
+            let here = Location::objects(&pid, &bucket, &run_prefix);
+            let parent = here.parent().unwrap();
+            let own: Vec<_> = requests
+                .list(parent.clone(), None, true, crate::listing::Sort::default())
+                .await
+                .unwrap_or_default()
+                .entries
+                .into_iter()
+                .filter(|e| e.prefix.as_deref() == Some(run_prefix.as_str()))
+                .collect();
+            if let Ok(deletion) = plan_deletion(&parent, &own) {
+                let _ = requests.delete(deletion).await;
+            }
+
+            // Cross-endpoint overwrite must refuse keep_existing_secret = true, and
+            // keep_existing_secret = false must transition to Missing & evict warm S3 client.
+            let cross_bundle = serde_json::json!({
+                "version": 1,
+                "exported_at": "2026-01-01T00:00:00Z",
+                "app_version": "0.8.0",
+                "profiles": [{
+                    "export_key": "p2",
+                    "name": "phase5-renamed",
+                    "credential": {
+                        "type": "CustomEndpoint",
+                        "endpoint_url": "https://other-storage.example.com",
+                        "access_key_id": access_key_value.clone()
+                    },
+                    "region": region_value.clone(),
+                    "compat": saved_recovered.compat
+                }],
+                "scheduled_jobs": []
+            })
+            .to_string();
+            let cross_preview = requests
+                .preview_config_import_json(cross_bundle)
+                .await
+                .unwrap();
+            steps.push((
+                "cross-endpoint overwrite disables can_keep_existing_secret",
+                check(
+                    cross_preview.profiles[0]
+                        .conflict
+                        .as_ref()
+                        .is_some_and(|c| !c.can_keep_existing_secret),
+                    format!("{:?}", cross_preview.profiles[0].conflict),
+                ),
+            ));
+            let cross_apply = requests
+                .apply_config_import(ImportPlan {
+                    preview_token: cross_preview.preview_token,
+                    profiles: vec![ProfileImportDecision {
+                        export_key: "p2".into(),
+                        action: ProfileImportAction::Overwrite {
+                            existing_id: pid.clone(),
+                            keep_existing_secret: false,
+                        },
+                    }],
+                    jobs: vec![],
+                })
+                .await
+                .unwrap();
+            steps.push((
+                "cross-endpoint overwrite marks profile Missing",
+                check(
+                    cross_apply.profiles_overwritten == 1
+                        && cross_apply.missing_credential_profiles.len() == 1,
+                    format!("{cross_apply:?}"),
+                ),
+            ));
+            let after_evict = requests
+                .list_typed(
+                    Location::objects(&pid, &bucket, ""),
+                    None,
+                    true,
+                    crate::listing::Sort::default(),
+                )
+                .await;
+            steps.push((
+                "warm S3 client cache evicted immediately after Missing overwrite",
+                check(
+                    after_evict
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e.kind == BackendErrorKind::MissingCredentials),
+                    format!("{after_evict:?}"),
+                ),
+            ));
+
+            let _ = requests.delete_profile(pid).await;
+        });
+        drop(backend);
+    }
+
+    let _ = std::fs::remove_dir_all(src_config);
+    let _ = std::fs::remove_dir_all(dst_config);
+    let _ = std::fs::remove_dir_all(sync_dir);
+
+    for (step, result) in &steps {
+        println!("{step}: {}", if result.is_ok() { "ok" } else { "FAILED" });
+    }
+    let failed: Vec<_> = steps.iter().filter(|(_, r)| r.is_err()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}

@@ -49,6 +49,9 @@ pub enum LoadState {
     /// Further pages are on their way; the loaded rows stay visible.
     LoadingMore,
     Loaded,
+    /// The connection has no usable local credentials yet; prompt the user to
+    /// enter them rather than sending network requests.
+    MissingCredentials(String),
     /// The last request failed with this message. Rows loaded earlier stay.
     Failed(String),
 }
@@ -130,10 +133,21 @@ impl Listing {
         Some((self.generation, token))
     }
 
-    /// Records the answer to a request. Returns the rows to append when it
-    /// was applied; `None` for a failure or for an answer from an earlier
-    /// generation, which is ignored entirely.
-    pub fn finish(&mut self, generation: u64, result: Result<Page, String>) -> Option<Vec<Entry>> {
+    /// Enters the missing-credentials state directly without starting a network
+    /// request, bumping generation so any earlier in-flight response is dropped.
+    pub fn set_missing_credentials(&mut self, message: String) {
+        self.generation += 1;
+        self.count = 0;
+        self.next_token = None;
+        self.state = LoadState::MissingCredentials(message);
+    }
+
+    /// Records the answer to a structured backend listing request.
+    pub fn finish_typed(
+        &mut self,
+        generation: u64,
+        result: Result<Page, crate::backend::BackendError>,
+    ) -> Option<Vec<Entry>> {
         if generation != self.generation {
             return None;
         }
@@ -144,11 +158,28 @@ impl Listing {
                 self.state = LoadState::Loaded;
                 Some(page.entries)
             }
-            Err(message) => {
-                self.state = LoadState::Failed(message);
+            Err(error) => {
+                if error.is_missing_credentials() {
+                    self.count = 0;
+                    self.next_token = None;
+                    self.state = LoadState::MissingCredentials(error.message);
+                } else {
+                    self.state = LoadState::Failed(error.message);
+                }
                 Some(Vec::new())
             }
         }
+    }
+
+    /// Records the answer to a request. Returns the rows to append when it
+    /// was applied; `None` for a failure or for an answer from an earlier
+    /// generation, which is ignored entirely.
+    #[cfg(test)]
+    pub fn finish(&mut self, generation: u64, result: Result<Page, String>) -> Option<Vec<Entry>> {
+        self.finish_typed(
+            generation,
+            result.map_err(crate::backend::BackendError::other),
+        )
     }
 }
 

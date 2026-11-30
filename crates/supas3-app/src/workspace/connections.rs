@@ -270,7 +270,7 @@ impl Render for SsoLoginDialog {
 }
 
 /// The connection of the object a file view shows, if it shows one.
-fn editor_profile(view: &Entity<ObjectView>, cx: &App) -> Option<String> {
+pub(super) fn editor_profile(view: &Entity<ObjectView>, cx: &App) -> Option<String> {
     match view.read(cx).file() {
         FileRef::Remote(object) => Some(object.profile_id.clone()),
         FileRef::Local(_) => None,
@@ -278,10 +278,20 @@ fn editor_profile(view: &Entity<ObjectView>, cx: &App) -> Option<String> {
 }
 
 impl Workspace {
-    /// Reads the saved connections. On first load the right pane opens the
-    /// first connection, so the window starts as "this computer | storage",
-    /// unless the user has already gone somewhere in it.
+    /// Reads the saved connections and their secret storage states. On first
+    /// load the right pane opens the first connection, so the window starts as
+    /// "this computer | storage", unless the user has already gone somewhere in it.
     pub(super) fn reload_connections(&mut self, first_load: bool, cx: &mut Context<Self>) {
+        self.reload_connections_and_panes(first_load, Vec::new(), cx);
+    }
+
+    pub(super) fn reload_connections_and_panes(
+        &mut self,
+        first_load: bool,
+        reload_profile_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_profile_reloads.extend(reload_profile_ids);
         let Some(requests) = AppBackend::requests(cx) else {
             return;
         };
@@ -294,16 +304,16 @@ impl Workspace {
             .map(|profile| profile.name)
             .collect();
         cx.spawn(async move |workspace, cx| {
-            let result = requests.profiles().await;
+            let result = requests.profiles_with_secret_states().await;
             let _ = workspace.update(cx, |workspace, cx| {
                 // A slower, earlier read must not replace a newer one.
                 if generation != workspace.reload_generation {
                     return;
                 }
                 match result {
-                    Ok(profiles) => {
+                    Ok(profiles_with_states) => {
                         workspace.connections.update(cx, |connections, cx| {
-                            connections.set(profiles);
+                            connections.set_with_states(profiles_with_states);
                             cx.notify();
                         });
                         let first = workspace
@@ -320,6 +330,12 @@ impl Workspace {
                                 .right
                                 .update(cx, |pane, cx| pane.open(location, cx));
                         }
+                        let to_reload = std::mem::take(&mut workspace.pending_profile_reloads);
+                        for id in &to_reload {
+                            for pane in [workspace.left.clone(), workspace.right.clone()] {
+                                pane.update(cx, |pane, cx| pane.reload_profile(id, cx));
+                            }
+                        }
                         // A connection's name or endpoint may have changed.
                         workspace.refresh_details(cx);
                     }
@@ -332,6 +348,18 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    pub(super) fn edit_connection_by_id(
+        &mut self,
+        profile_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.connections.read(cx).get(profile_id).cloned() else {
+            return;
+        };
+        self.show_form(Some(profile), window, cx);
     }
     /// Closes tabs, favorites and recent places of connections that no
     /// longer exist, for example after the profile file was replaced.
@@ -388,7 +416,11 @@ impl Workspace {
             None => t!("connection.add_title").into_owned().into(),
         };
         let editing = existing.is_some();
-        let form = cx.new(|cx| ConnectionForm::new(existing, window, cx));
+        let secret_state = existing
+            .as_ref()
+            .map(|profile| self.connections.read(cx).secret_state(&profile.id))
+            .unwrap_or(supas3_core::credentials::SecretState::NotNeeded);
+        let form = cx.new(|cx| ConnectionForm::new(existing, secret_state, window, cx));
         cx.subscribe_in(&form, window, move |workspace, form, event, window, cx| {
             // The dialog on top belongs to this form only while the workspace
             // still holds it; an answer that arrives after the form was
@@ -402,15 +434,51 @@ impl Workspace {
                 workspace.form = None;
             }
             if let ConnectionFormEvent::Saved(profile) = event {
+                let saved_profile = (**profile).clone();
+                let saved_id = saved_profile.id.clone();
+                let saved_identity = saved_profile.cache_identity();
+                // Optimistically update secret state so immediate pane reloads
+                // leave the missing-credentials screen right away.
+                workspace.connections.update(cx, |connections, cx| {
+                    connections.update_saved_profile(saved_profile.clone());
+                    cx.notify();
+                });
                 workspace.reload_connections(false, cx);
                 if editing {
                     // Tabs already showing this connection hold rows and
                     // paging tokens fetched with the old settings.
                     for pane in [workspace.left.clone(), workspace.right.clone()] {
-                        pane.update(cx, |pane, cx| pane.reload_profile(&profile.id, cx));
+                        pane.update(cx, |pane, cx| pane.reload_profile(&saved_id, cx));
+                    }
+                    // Inform the user if editing this connection caused saved
+                    // sync jobs to require destination re-approval.
+                    if let Some(requests) = AppBackend::requests(cx) {
+                        cx.spawn_in(window, async move |_, cx| {
+                            if let Ok(jobs) = requests.list_saved_jobs().await {
+                                let drifted = jobs
+                                    .iter()
+                                    .filter(|job| {
+                                        job.config.profile_id == saved_id
+                                            && job.profile_identity != saved_identity
+                                    })
+                                    .count();
+                                if drifted > 0 {
+                                    let _ = cx.update(|window, cx| {
+                                        Self::notify(
+                                            NotificationType::Info,
+                                            t!("jobs.drifted_after_edit", count = drifted)
+                                                .into_owned(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
                     }
                 } else if is_open {
-                    workspace.open_in_active(start_of(profile), cx);
+                    workspace.open_in_active(start_of(&saved_profile), cx);
                 }
             }
         })

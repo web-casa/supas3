@@ -14,28 +14,32 @@ pub struct BucketWithRegion {
     pub total_size_formatted: Option<String>,
 }
 
-/// List all accessible S3 buckets
-pub async fn list_buckets(
+/// List all accessible S3 buckets, preserving structured [`crate::error::AppError`]
+/// variants (such as [`crate::error::AppError::MissingCredentials`]).
+pub async fn list_buckets_typed(
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
-) -> Result<Vec<BucketInfo>, String> {
-    // Get active profile
+) -> crate::error::Result<Vec<BucketInfo>> {
     let profile_manager = profile_state.read().await;
     let active_profile = profile_manager
         .get_active_profile()
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "No active profile selected".to_string())?;
-
+        .await?
+        .ok_or_else(|| crate::error::AppError::ConfigError("No active profile selected".into()))?;
     drop(profile_manager);
+
+    crate::credentials::ensure_profile_credentials_ready(&active_profile)?;
 
     // Bucket-bound custom domains serve a single bucket and have no ListBuckets endpoint.
     if active_profile.compat.addressing == crate::credentials::Addressing::BucketDomain {
-        crate::s3::client::validate_profile_compat(&active_profile).map_err(|e| e.to_string())?;
+        crate::s3::client::validate_profile_compat(&active_profile)?;
         let bucket = active_profile
             .compat
             .bound_bucket()
-            .ok_or_else(|| "Bucket-bound custom domain requires a bucket name.".to_string())?
+            .ok_or_else(|| {
+                crate::error::AppError::ConfigError(
+                    "Bucket-bound custom domain requires a bucket name.".into(),
+                )
+            })?
             .to_string();
         return Ok(vec![BucketInfo {
             name: bucket,
@@ -47,21 +51,21 @@ pub async fn list_buckets(
         }]);
     }
 
-    // Get S3 client
     let s3_manager = s3_state.read().await;
-    let client = s3_manager
-        .get_client(&active_profile)
-        .await
-        .map_err(|e| e.to_string())?
-        .clone();
+    let client = s3_manager.get_client(&active_profile).await?.clone();
     drop(s3_manager);
 
-    // List buckets
-    let buckets = s3::client::list_buckets(&client)
-        .await
-        .map_err(|e| e.to_string())?;
+    s3::client::list_buckets(&client).await
+}
 
-    Ok(buckets)
+/// List all accessible S3 buckets
+pub async fn list_buckets(
+    profile_state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
+) -> Result<Vec<BucketInfo>, String> {
+    list_buckets_typed(profile_state, s3_state)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// List buckets with their regions
@@ -78,6 +82,11 @@ pub async fn list_buckets_with_regions(
         .ok_or_else(|| "No active profile selected".to_string())?;
 
     drop(profile_manager);
+
+    if let Err(err) = crate::credentials::ensure_profile_credentials_ready(&active_profile) {
+        s3_state.read().await.invalidate_profile(&active_profile.id);
+        return Err(err.to_string());
+    }
 
     // Bucket-bound custom domains serve a single bucket and have no ListBuckets endpoint.
     if active_profile.compat.addressing == crate::credentials::Addressing::BucketDomain {
@@ -204,6 +213,11 @@ pub async fn get_bucket_region(
         .ok_or_else(|| "No active profile selected".to_string())?;
 
     drop(profile_manager);
+
+    if let Err(err) = crate::credentials::ensure_profile_credentials_ready(&active_profile) {
+        s3_state.read().await.invalidate_profile(&active_profile.id);
+        return Err(err.to_string());
+    }
 
     crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)
         .map_err(|e| e.to_string())?;

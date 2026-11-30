@@ -297,6 +297,10 @@ pub async fn list_objects(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    if let Err(err) = crate::credentials::ensure_profile_credentials_ready(&active_profile) {
+        s3_state.read().await.invalidate_profile(&active_profile.id);
+        return Err(err);
+    }
     crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     // 1. Try Read Lock first for Cache (highly concurrent)
@@ -667,6 +671,10 @@ pub async fn search_objects_cancellable(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    if let Err(err) = crate::credentials::ensure_profile_credentials_ready(&active_profile) {
+        s3_state.read().await.invalidate_profile(&active_profile.id);
+        return Err(err);
+    }
     crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     let prefix_str = prefix.unwrap_or_default();
@@ -1039,6 +1047,10 @@ pub async fn get_presigned_urls_batch(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    if let Err(err) = crate::credentials::ensure_profile_credentials_ready(&active_profile) {
+        s3_state.read().await.invalidate_profile(&active_profile.id);
+        return Err(err);
+    }
     crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     let mut resolved_region = {
@@ -1169,6 +1181,10 @@ pub async fn get_object_content(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    if let Err(err) = crate::credentials::ensure_profile_credentials_ready(&active_profile) {
+        s3_state.read().await.invalidate_profile(&active_profile.id);
+        return Err(err);
+    }
     crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     let bucket_region = {
@@ -1304,6 +1320,10 @@ pub async fn put_object_content(
         .ok_or_else(|| crate::error::AppError::ProfileNotFound("No active profile".into()))?;
     drop(profile_manager);
     super::operations::validate_operation_profile(Some(&expected_profile_id), &active_profile.id)?;
+    if let Err(err) = crate::credentials::ensure_profile_credentials_ready(&active_profile) {
+        s3_state.read().await.invalidate_profile(&active_profile.id);
+        return Err(err);
+    }
     crate::s3::client::ensure_bucket_allowed(&active_profile, &bucket_name)?;
 
     let bucket_region = {
