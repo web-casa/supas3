@@ -657,21 +657,28 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("sync-root");
         std::fs::create_dir(&target).unwrap();
-        let (canonical, _file, first_id) = super::open_verified_folder(&target).unwrap();
+        let (canonical, first_handle, first_id) = super::open_verified_folder(&target).unwrap();
         assert!(canonical.is_absolute());
 
         // Adding a file inside the directory must NOT change FolderIdentity.
         std::fs::write(target.join("a.txt"), b"hello").unwrap();
-        let (_, _, same_id) = super::open_verified_folder(&target).unwrap();
+        let (_, second_handle, same_id) = super::open_verified_folder(&target).unwrap();
         assert_eq!(first_id, same_id);
+        drop(second_handle);
+        // On Windows, the open directory handle omits FILE_SHARE_DELETE so the
+        // directory stays pinned until the handle is closed.
+        #[cfg(windows)]
+        assert!(std::fs::remove_dir_all(&target).is_err());
+        drop(first_handle);
 
         // Replacing the directory with a different directory changes FolderIdentity.
         let replacement = root.path().join("replacement");
         std::fs::create_dir(&replacement).unwrap();
         std::fs::remove_dir_all(&target).unwrap();
         std::fs::rename(&replacement, &target).unwrap();
-        let (_, _, replaced_id) = super::open_verified_folder(&target).unwrap();
+        let (_, replaced_handle, replaced_id) = super::open_verified_folder(&target).unwrap();
         assert_ne!(first_id, replaced_id);
+        drop(replaced_handle);
 
         // Symlinked folder is rejected.
         #[cfg(unix)]
