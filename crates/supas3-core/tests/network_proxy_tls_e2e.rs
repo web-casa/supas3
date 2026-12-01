@@ -40,8 +40,24 @@ fn generate_ephemeral_pki(dir: &Path) -> Option<GeneratedPki> {
     let srv_key = dir.join("server.key");
     let srv_csr = dir.join("server.csr");
     let srv_cert = dir.join("server.pem");
+    let ca_cfg = dir.join("ca.cnf");
+    let csr_cfg = dir.join("csr.cnf");
     let ext_cfg = dir.join("san.cnf");
 
+    // Self-contained OpenSSL/LibreSSL configs isolate tests from the host's
+    // default `openssl.cnf` (macOS LibreSSL's `/etc/ssl/openssl.cnf` sets
+    // `x509_extensions = v3_ca`, which collides with `-addext` and produces
+    // duplicate `basicConstraints` OIDs rejected by `rustls-webpki`).
+    std::fs::write(
+        &ca_cfg,
+        "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n[dn]\nCN=supas3-test-ca\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &csr_cfg,
+        "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=127.0.0.1\n",
+    )
+    .unwrap();
     std::fs::write(
         &ext_cfg,
         "[v3_req]\nsubjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
@@ -62,12 +78,10 @@ fn generate_ephemeral_pki(dir: &Path) -> Option<GeneratedPki> {
             ca_cert.to_str().unwrap(),
             "-days",
             "2",
-            "-subj",
-            "/CN=supas3-test-ca",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
+            "-config",
+            ca_cfg.to_str().unwrap(),
+            "-extensions",
+            "v3_ca",
         ])
         .status()
         .ok()?;
@@ -84,8 +98,8 @@ fn generate_ephemeral_pki(dir: &Path) -> Option<GeneratedPki> {
             srv_key.to_str().unwrap(),
             "-out",
             srv_csr.to_str().unwrap(),
-            "-subj",
-            "/CN=127.0.0.1",
+            "-config",
+            csr_cfg.to_str().unwrap(),
         ])
         .status()
         .ok()?;
