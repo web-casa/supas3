@@ -1477,6 +1477,7 @@ mod tests {
                 bandwidth: 0,
                 interval_minutes: Some(60),
                 allow_replacement: false,
+                direction: supas3_core::transfer::controls::SyncDirection::Upload,
             },
         };
         for _ in 0..40 {

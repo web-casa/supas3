@@ -23,6 +23,8 @@ pub enum Provider {
     IdriveE2,
     /// MinIO (self-hosted S3-compatible storage).
     Minio,
+    /// Cloudflare R2.
+    R2,
 }
 
 /// Where the bucket name goes in a request URL.
@@ -135,6 +137,11 @@ impl Compatibility {
             // Copy/CompleteMultipart/Delete/If-Match writes, remaining safe across
             // both recent and older MinIO releases.
             Provider::Minio => (Addressing::Path, ListVersion::V2, WriteGuard::Conditional),
+            // Measured on Cloudflare R2: PutObject enforces If-None-Match and
+            // If-Match, CompleteMultipartUpload enforces If-None-Match, GetObject
+            // enforces If-Match, while CopyObject and DeleteObject ignore
+            // conditional headers. Matches WriteGuard::Conditional semantics.
+            Provider::R2 => (Addressing::Path, ListVersion::V2, WriteGuard::Conditional),
         };
         Self {
             provider,
@@ -162,6 +169,7 @@ impl Compatibility {
 
     /// Validates compatibility invariants for the given custom endpoint URL.
     pub fn validate_for_endpoint(&self, endpoint_url: Option<&str>) -> Result<(), String> {
+        normalize_default_prefix(self.default_prefix.as_deref())?;
         if self.addressing != Addressing::BucketDomain {
             return Ok(());
         }
@@ -187,6 +195,46 @@ impl Compatibility {
         }
         Ok(())
     }
+
+    /// Normalizes and validates [`Self::default_prefix`] in place.
+    pub fn normalize_default_prefix_in_place(&mut self) -> Result<(), String> {
+        self.default_prefix = normalize_default_prefix(self.default_prefix.as_deref())?;
+        Ok(())
+    }
+}
+
+/// Maximum UTF-8 byte length permitted for [`Compatibility::default_prefix`].
+pub const MAX_DEFAULT_PREFIX_BYTES: usize = 1024;
+
+/// Normalizes and validates an optional default bucket prefix:
+/// - trims whitespace and leading `/` separators;
+/// - rejects control characters, `..` path segments, and values longer than 1024 bytes;
+/// - ensures a trailing `/` when non-empty.
+pub fn normalize_default_prefix(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(char::is_control) {
+        return Err("Default prefix cannot contain control characters.".to_string());
+    }
+    let stripped = trimmed.trim_start_matches('/');
+    if stripped.is_empty() {
+        return Ok(None);
+    }
+    if stripped.split('/').any(|segment| segment == "..") {
+        return Err("Default prefix cannot contain '..' path segments.".to_string());
+    }
+    let normalized = if stripped.ends_with('/') {
+        stripped.to_string()
+    } else {
+        format!("{stripped}/")
+    };
+    if normalized.len() > MAX_DEFAULT_PREFIX_BYTES {
+        return Err(format!(
+            "Default prefix must be at most {MAX_DEFAULT_PREFIX_BYTES} bytes."
+        ));
+    }
+    Ok(Some(normalized))
 }
 
 /// Validates and normalizes an [`Addressing::BucketDomain`] endpoint URL.
@@ -277,10 +325,35 @@ mod tests {
         assert_eq!(minio.write_guard, WriteGuard::Conditional);
         assert!(Compatibility::is_verified(Provider::Minio));
 
+        let r2 = Compatibility::preset(Provider::R2);
+        assert_eq!(r2.addressing, Addressing::Path);
+        assert_eq!(r2.list_version, ListVersion::V2);
+        assert_eq!(r2.write_guard, WriteGuard::Conditional);
+        assert!(Compatibility::is_verified(Provider::R2));
+
         assert_eq!(
             Compatibility::preset(Provider::Generic),
             Compatibility::default()
         );
+    }
+
+    #[test]
+    fn default_prefix_normalizes_and_rejects_unsafe_values() {
+        assert_eq!(normalize_default_prefix(None).unwrap(), None);
+        assert_eq!(normalize_default_prefix(Some("   ")).unwrap(), None);
+        assert_eq!(normalize_default_prefix(Some("///")).unwrap(), None);
+        assert_eq!(
+            normalize_default_prefix(Some("/team/reports")).unwrap(),
+            Some("team/reports/".into())
+        );
+        assert_eq!(
+            normalize_default_prefix(Some("2026/")).unwrap(),
+            Some("2026/".into())
+        );
+        assert!(normalize_default_prefix(Some("a/../b")).is_err());
+        assert!(normalize_default_prefix(Some("bad\0prefix")).is_err());
+        let too_long = "a".repeat(MAX_DEFAULT_PREFIX_BYTES + 1);
+        assert!(normalize_default_prefix(Some(&too_long)).is_err());
     }
 
     #[test]
@@ -298,6 +371,13 @@ mod tests {
         assert_eq!(minio_json["write_guard"], "conditional");
         let minio_back: Compatibility = serde_json::from_value(minio_json).unwrap();
         assert_eq!(minio_back, Compatibility::preset(Provider::Minio));
+
+        let r2_json = serde_json::to_value(Compatibility::preset(Provider::R2)).unwrap();
+        assert_eq!(r2_json["provider"], "r2");
+        assert_eq!(r2_json["addressing"], "path");
+        assert_eq!(r2_json["write_guard"], "conditional");
+        let r2_back: Compatibility = serde_json::from_value(r2_json).unwrap();
+        assert_eq!(r2_back, Compatibility::preset(Provider::R2));
 
         let mut bound = Compatibility::preset(Provider::Oss);
         bound.addressing = Addressing::BucketDomain;

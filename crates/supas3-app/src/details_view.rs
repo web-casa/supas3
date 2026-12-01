@@ -37,6 +37,7 @@ pub struct ConnectionInfo {
     pub name: String,
     pub endpoint: Option<String>,
     pub region: Option<String>,
+    pub provider: supas3_core::credentials::Provider,
     /// IDrive e2: its default ACL has an owner without an ID, and it
     /// refuses changes to object ACLs.
     pub idrive_e2: bool,
@@ -121,6 +122,47 @@ pub enum DetailsEvent {
         current: Access,
         etag: Option<String>,
     },
+    /// Initiate or extend an archive restore (`RestoreObject`).
+    RestoreArchive {
+        object: ObjectRef,
+        version_id: Option<String>,
+        storage_class: Option<String>,
+        archive_status: Option<String>,
+        extending: bool,
+    },
+    /// Open the incomplete multipart uploads manager for `bucket`.
+    OpenMultipartUploads {
+        profile_id: String,
+        bucket: String,
+        prefix: Option<String>,
+    },
+    /// Open storage usage analytics for `bucket` (optionally scoped to `prefix`).
+    OpenStorageStats {
+        profile_id: String,
+        bucket: String,
+        prefix: String,
+    },
+    /// Show and edit a bucket's default server-side encryption.
+    EditEncryption {
+        profile_id: String,
+        bucket: String,
+    },
+    /// Show and edit a bucket's Public Access Block guardrails.
+    EditPublicAccessBlock {
+        profile_id: String,
+        bucket: String,
+    },
+    /// Show and edit a bucket's Object Lock configuration.
+    EditBucketObjectLock {
+        profile_id: String,
+        bucket: String,
+    },
+    /// Inspect and update an object version's WORM Retention & Legal Hold.
+    ManageObjectLock {
+        object: ObjectRef,
+        version_id: String,
+        expected_etag: Option<String>,
+    },
 }
 
 /// An object's ACL as read for the panel.
@@ -182,6 +224,8 @@ pub struct DetailsPanel {
     tags: Tags,
     /// A bucket's versioning, read for a bucket shown.
     versioning: Option<Result<Versioning, String>>,
+    /// Whether S3 Object Lock is enabled on the bucket shown (disables suspending versioning).
+    bucket_object_lock_enabled: Option<bool>,
     /// Counts subjects shown; an answer about an earlier one is dropped.
     generation: u64,
 }
@@ -199,6 +243,7 @@ impl DetailsPanel {
             permissions: Permissions::None,
             tags: Tags::None,
             versioning: None,
+            bucket_object_lock_enabled: None,
             generation: 0,
         }
     }
@@ -248,8 +293,21 @@ impl DetailsPanel {
         self.permissions = Permissions::None;
         self.tags = Tags::None;
         self.versioning = None;
-        if let Some(Subject::Bucket { profile_id, bucket }) = &self.subject {
-            let (profile_id, bucket) = (profile_id.clone(), bucket.clone());
+        self.bucket_object_lock_enabled = None;
+        let bucket_for_versioning = match &self.subject {
+            Some(Subject::Bucket { profile_id, bucket }) => {
+                Some((profile_id.clone(), bucket.clone()))
+            }
+            Some(Subject::Location {
+                location:
+                    Location::Objects {
+                        profile_id, bucket, ..
+                    },
+                ..
+            }) => Some((profile_id.clone(), bucket.clone())),
+            _ => None,
+        };
+        if let Some((profile_id, bucket)) = bucket_for_versioning {
             if let Some(requests) = AppBackend::requests(cx) {
                 cx.spawn(async move |panel, cx| {
                     cx.background_executor().timer(settle).await;
@@ -259,10 +317,21 @@ impl DetailsPanel {
                     if !current {
                         return;
                     }
+                    let (req_lock, pid_lock, bkt_lock) =
+                        (requests.clone(), profile_id.clone(), bucket.clone());
                     let result = requests.bucket_versioning(profile_id, bucket).await;
+                    let lock_res = req_lock.bucket_object_lock(pid_lock, bkt_lock).await;
+                    let lock_enabled = matches!(
+                        lock_res,
+                        Ok(
+                            supas3_core::commands::bucket_config::BucketConfigRead::Editable { .. }
+                                | supas3_core::commands::bucket_config::BucketConfigRead::ReadOnly { .. }
+                        )
+                    );
                     let _ = panel.update(cx, |panel, cx| {
                         if panel.generation == generation {
                             panel.versioning = Some(result);
+                            panel.bucket_object_lock_enabled = Some(lock_enabled);
                             cx.notify();
                         }
                     });
@@ -543,9 +612,16 @@ impl DetailsPanel {
         }
     }
 
-    /// A bucket's versioning with the choice to change it, and its policy / CORS / Lifecycle.
-    fn render_bucket(&self, profile_id: &str, bucket: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// A bucket's configuration and security/compliance controls.
+    fn render_bucket(
+        &self,
+        id_scope: &'static str,
+        profile_id: &str,
+        bucket: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let worm_locked = self.bucket_object_lock_enabled == Some(true);
         let event = |enabled: bool| DetailsEvent::SetVersioning {
             profile_id: profile_id.to_string(),
             bucket: bucket.to_string(),
@@ -559,11 +635,21 @@ impl DetailsPanel {
             }
             Some(Ok(Versioning::Off)) => (
                 t!("bucket.versioning_off").into_owned(),
-                Some(("versioning-on", t!("bucket.versioning_enable"), event(true))),
+                Some((
+                    "versioning-on",
+                    t!("bucket.versioning_enable"),
+                    event(true),
+                    false,
+                )),
             ),
             Some(Ok(Versioning::Suspended)) => (
                 t!("bucket.versioning_suspended").into_owned(),
-                Some(("versioning-on", t!("bucket.versioning_enable"), event(true))),
+                Some((
+                    "versioning-on",
+                    t!("bucket.versioning_enable"),
+                    event(true),
+                    false,
+                )),
             ),
             Some(Ok(Versioning::Enabled)) => (
                 t!("bucket.versioning_enabled").into_owned(),
@@ -571,6 +657,7 @@ impl DetailsPanel {
                     "versioning-off",
                     t!("bucket.versioning_suspend"),
                     event(false),
+                    worm_locked,
                 )),
             ),
         };
@@ -586,48 +673,153 @@ impl DetailsPanel {
             profile_id: profile_id.to_string(),
             bucket: bucket.to_string(),
         };
+        let mpu = DetailsEvent::OpenMultipartUploads {
+            profile_id: profile_id.to_string(),
+            bucket: bucket.to_string(),
+            prefix: None,
+        };
+        let stats = DetailsEvent::OpenStorageStats {
+            profile_id: profile_id.to_string(),
+            bucket: bucket.to_string(),
+            prefix: String::new(),
+        };
+        let encryption = DetailsEvent::EditEncryption {
+            profile_id: profile_id.to_string(),
+            bucket: bucket.to_string(),
+        };
+        let pab = DetailsEvent::EditPublicAccessBlock {
+            profile_id: profile_id.to_string(),
+            bucket: bucket.to_string(),
+        };
+        let obj_lock = DetailsEvent::EditBucketObjectLock {
+            profile_id: profile_id.to_string(),
+            bucket: bucket.to_string(),
+        };
         v_flex()
-            .gap_2()
+            .gap_3()
             .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .child(t!("bucket.versioning").into_owned()),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(t!("bucket_security.group_config").into_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{}: {status}", t!("bucket.versioning"))),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .when_some(change, |this, (id, label, event, locked)| {
+                                this.child(
+                                    Button::new((
+                                        id,
+                                        if id_scope == "loc" { 1usize } else { 0usize },
+                                    ))
+                                    .small()
+                                    .outline()
+                                    .label(label.into_owned())
+                                    .disabled(locked)
+                                    .when(locked, |b| {
+                                        b.tooltip(
+                                            t!("bucket_security.versioning_locked_by_worm")
+                                                .into_owned(),
+                                        )
+                                    })
+                                    .on_click(
+                                        cx.listener(move |_, _, _, cx| cx.emit(event.clone())),
+                                    ),
+                                )
+                            })
+                            .child(
+                                Button::new((id_scope, 1usize))
+                                    .small()
+                                    .outline()
+                                    .label(t!("bucket.policy_ellipsis").into_owned())
+                                    .on_click(
+                                        cx.listener(move |_, _, _, cx| cx.emit(policy.clone())),
+                                    ),
+                            )
+                            .child(
+                                Button::new((id_scope, 2usize))
+                                    .small()
+                                    .outline()
+                                    .label(t!("bucket.cors_ellipsis").into_owned())
+                                    .on_click(
+                                        cx.listener(move |_, _, _, cx| cx.emit(cors.clone())),
+                                    ),
+                            )
+                            .child(
+                                Button::new((id_scope, 3usize))
+                                    .small()
+                                    .outline()
+                                    .label(t!("bucket.lifecycle_ellipsis").into_owned())
+                                    .on_click(
+                                        cx.listener(move |_, _, _, cx| cx.emit(lifecycle.clone())),
+                                    ),
+                            )
+                            .child(
+                                Button::new((id_scope, 4usize))
+                                    .small()
+                                    .outline()
+                                    .label(t!("action.mpu_ellipsis").into_owned())
+                                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(mpu.clone()))),
+                            )
+                            .child(
+                                Button::new((id_scope, 5usize))
+                                    .small()
+                                    .outline()
+                                    .label(t!("action.storage_stats_ellipsis").into_owned())
+                                    .on_click(
+                                        cx.listener(move |_, _, _, cx| cx.emit(stats.clone())),
+                                    ),
+                            ),
+                    ),
             )
-            .child(div().text_sm().text_color(muted).child(status))
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .when_some(change, |this, (id, label, event)| {
-                        this.child(
-                            Button::new(id)
-                                .small()
-                                .outline()
-                                .label(label.into_owned())
-                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
-                        )
-                    })
+                v_flex()
+                    .gap_2()
                     .child(
-                        Button::new("bucket-policy")
-                            .small()
-                            .outline()
-                            .label(t!("bucket.policy_ellipsis").into_owned())
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(policy.clone()))),
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(t!("bucket_security.group_security").into_owned()),
                     )
                     .child(
-                        Button::new("bucket-cors")
-                            .small()
-                            .outline()
-                            .label(t!("bucket.cors_ellipsis").into_owned())
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(cors.clone()))),
-                    )
-                    .child(
-                        Button::new("bucket-lifecycle")
-                            .small()
-                            .outline()
-                            .label(t!("bucket.lifecycle_ellipsis").into_owned())
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(lifecycle.clone()))),
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                Button::new((id_scope, 6usize))
+                                    .small()
+                                    .outline()
+                                    .label(t!("bucket_security.encryption_ellipsis").into_owned())
+                                    .on_click(
+                                        cx.listener(move |_, _, _, cx| cx.emit(encryption.clone())),
+                                    ),
+                            )
+                            .child(
+                                Button::new((id_scope, 7usize))
+                                    .small()
+                                    .outline()
+                                    .label(t!("bucket_security.pab_ellipsis").into_owned())
+                                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(pab.clone()))),
+                            )
+                            .child(
+                                Button::new((id_scope, 8usize))
+                                    .small()
+                                    .outline()
+                                    .label(t!("bucket_security.object_lock_ellipsis").into_owned())
+                                    .on_click(
+                                        cx.listener(move |_, _, _, cx| cx.emit(obj_lock.clone())),
+                                    ),
+                            ),
                     ),
             )
             .into_any_element()
@@ -792,6 +984,10 @@ impl DetailsPanel {
                     PopupMenuItem::new(t!("action.versions_ellipsis").into_owned())
                         .on_click(emit(row(RowAction::Versions))),
                 )
+                .item(
+                    PopupMenuItem::new(t!("action.unfreeze_archive_ellipsis").into_owned())
+                        .on_click(emit(row(RowAction::RestoreArchive))),
+                )
                 .separator()
                 .item(
                     PopupMenuItem::new(t!("action.copy_address").into_owned()).on_click(emit(
@@ -940,7 +1136,8 @@ impl Render for DetailsPanel {
                     copyable_mono("copy-loc-place", place, mono.clone()),
                     1,
                 );
-                if let (Location::Buckets { .. }, Some(connection)) = (&location, &self.connection)
+                if let (Location::Buckets { .. } | Location::Objects { .. }, Some(connection)) =
+                    (&location, &self.connection)
                 {
                     let endpoint_el = match &connection.endpoint {
                         Some(ep) => copyable_mono("copy-loc-endpoint", ep.clone(), mono.clone()),
@@ -957,13 +1154,64 @@ impl Render for DetailsPanel {
                             1,
                         );
                 }
-                items
-                    .item(
-                        t!("details.loaded").into_owned(),
-                        mono_text(loaded.to_string(), mono.clone()),
-                        1,
-                    )
-                    .into_any_element()
+                items = items.item(
+                    t!("details.loaded").into_owned(),
+                    mono_text(loaded.to_string(), mono.clone()),
+                    1,
+                );
+                match &location {
+                    Location::Objects {
+                        profile_id,
+                        bucket,
+                        prefix,
+                    } => {
+                        let (pid, bkt, pfx) = (profile_id.clone(), bucket.clone(), prefix.clone());
+                        let (pid_mpu, bkt_mpu, pfx_mpu) =
+                            (profile_id.clone(), bucket.clone(), prefix.clone());
+                        v_flex()
+                            .gap_3()
+                            .child(items)
+                            .when(!prefix.is_empty(), |this| {
+                                this.child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("loc-prefix-stats")
+                                                .small()
+                                                .outline()
+                                                .label(
+                                                    t!("action.folder_storage_stats_ellipsis")
+                                                        .into_owned(),
+                                                )
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(DetailsEvent::OpenStorageStats {
+                                                        profile_id: pid.clone(),
+                                                        bucket: bkt.clone(),
+                                                        prefix: pfx.clone(),
+                                                    });
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("loc-prefix-mpu")
+                                                .small()
+                                                .outline()
+                                                .label(t!("action.mpu_ellipsis").into_owned())
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(DetailsEvent::OpenMultipartUploads {
+                                                        profile_id: pid_mpu.clone(),
+                                                        bucket: bkt_mpu.clone(),
+                                                        prefix: Some(pfx_mpu.clone()),
+                                                    });
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(self.render_bucket("loc", profile_id, bucket, cx))
+                            .into_any_element()
+                    }
+                    _ => items.into_any_element(),
+                }
             }
             Some(Subject::Many {
                 count,
@@ -1078,7 +1326,7 @@ impl Render for DetailsPanel {
                 v_flex()
                     .gap_3()
                     .child(items)
-                    .child(self.render_bucket(&profile_id, &bucket, cx))
+                    .child(self.render_bucket("bkt", &profile_id, &bucket, cx))
                     .into_any_element()
             }
             Some(Subject::Folder { location, entry }) => {
@@ -1104,7 +1352,9 @@ impl Render for DetailsPanel {
                             profile_id, bucket, ..
                         },
                         Some(prefix),
-                    ) if changes => {
+                    ) => {
+                        let (stats_pid, stats_bkt, stats_pfx) =
+                            (profile_id.clone(), bucket.clone(), prefix.clone());
                         let choice =
                             |id: &'static str, to: Access, label: String| {
                                 let (profile_id, bucket, prefix) =
@@ -1124,26 +1374,43 @@ impl Render for DetailsPanel {
                             .gap_3()
                             .child(items)
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(t!("access.title").into_owned()),
+                                h_flex().flex_wrap().gap_1().child(
+                                    Button::new("folder-storage-stats")
+                                        .small()
+                                        .outline()
+                                        .label(t!("action.storage_stats_ellipsis").into_owned())
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(DetailsEvent::OpenStorageStats {
+                                                profile_id: stats_pid.clone(),
+                                                bucket: stats_bkt.clone(),
+                                                prefix: stats_pfx.clone(),
+                                            });
+                                        })),
+                                ),
                             )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(choice(
-                                        "folder-private",
-                                        Access::Private,
-                                        t!("folder_access.make_private").into_owned(),
-                                    ))
-                                    .child(choice(
-                                        "folder-public",
-                                        Access::PublicRead,
-                                        t!("folder_access.make_public").into_owned(),
-                                    )),
-                            )
+                            .when(changes, |this| {
+                                this.child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(t!("access.title").into_owned()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(choice(
+                                            "folder-private",
+                                            Access::Private,
+                                            t!("folder_access.make_private").into_owned(),
+                                        ))
+                                        .child(choice(
+                                            "folder-public",
+                                            Access::PublicRead,
+                                            t!("folder_access.make_public").into_owned(),
+                                        )),
+                                )
+                            })
                             .into_any_element()
                     }
                     _ => items.into_any_element(),
@@ -1228,10 +1495,48 @@ impl Render for DetailsPanel {
                                 1,
                             )
                             .item("ETag", etag_el, 1);
+                        if let Some(sse) = &metadata.server_side_encryption {
+                            items = items.item(
+                                t!("properties.encryption").into_owned(),
+                                mono_text(sse.clone(), mono.clone()),
+                                1,
+                            );
+                        }
+                        if let Some(version_id) = &metadata.version_id {
+                            items = items.item(
+                                t!("properties.version_id").into_owned(),
+                                copyable_mono("copy-obj-version", version_id.clone(), mono.clone()),
+                                1,
+                            );
+                        }
                         if let Some(restore_label) = archive_status_label(metadata) {
                             items = items.item(
                                 t!("properties.restore_status").into_owned(),
                                 restore_label,
+                                1,
+                            );
+                        }
+                        if let Some(lock_mode) = &metadata.object_lock_mode {
+                            items = items.item(
+                                t!("properties.lock_mode").into_owned(),
+                                mono_text(lock_mode.clone(), mono.clone()),
+                                1,
+                            );
+                        }
+                        if let Some(until) = &metadata.object_lock_retain_until_date {
+                            let shown = crate::bucket_security_views::format_dual_utc_local(until)
+                                .map(|(u, l)| format!("{u} ({l})"))
+                                .unwrap_or_else(|| until.clone());
+                            items = items.item(
+                                t!("properties.retain_until").into_owned(),
+                                mono_text(shown, mono.clone()),
+                                1,
+                            );
+                        }
+                        if let Some(lh) = &metadata.object_lock_legal_hold_status {
+                            items = items.item(
+                                t!("properties.legal_hold").into_owned(),
+                                mono_text(lh.clone(), mono.clone()),
                                 1,
                             );
                         }
@@ -1244,20 +1549,120 @@ impl Render for DetailsPanel {
                                 1,
                             );
                         }
+                        let archive_state = classify_archive_state_now(
+                            metadata.storage_class.as_deref(),
+                            metadata.archive_status.as_deref(),
+                            metadata.restore_status.as_deref(),
+                        );
+                        let archive_action: Option<AnyElement> = match archive_state {
+                            ArchiveState::Archived
+                            | ArchiveState::RestoreExpired { .. }
+                            | ArchiveState::Unknown(_) => {
+                                let obj = object.clone();
+                                let vid = metadata.version_id.clone();
+                                let sc = metadata.storage_class.clone();
+                                let arch = metadata.archive_status.clone();
+                                Some(
+                                    Button::new("details-unfreeze-archive")
+                                        .small()
+                                        .primary()
+                                        .label(t!("restore.unfreeze_ellipsis").into_owned())
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(DetailsEvent::RestoreArchive {
+                                                object: obj.clone(),
+                                                version_id: vid.clone(),
+                                                storage_class: sc.clone(),
+                                                archive_status: arch.clone(),
+                                                extending: false,
+                                            });
+                                        }))
+                                        .into_any_element(),
+                                )
+                            }
+                            ArchiveState::Restoring => Some(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Tag::new()
+                                            .with_variant(TagVariant::Warning)
+                                            .small()
+                                            .child(t!("restore.in_progress_badge").into_owned()),
+                                    )
+                                    .child(
+                                        Button::new("details-refresh-restore")
+                                            .small()
+                                            .outline()
+                                            .label(t!("restore.refresh_status").into_owned())
+                                            .on_click(cx.listener(|panel, _, _, cx| {
+                                                panel.reload(cx);
+                                            })),
+                                    )
+                                    .into_any_element(),
+                            ),
+                            ArchiveState::Restored {
+                                expires_at: Some(_),
+                            } => {
+                                let obj = object.clone();
+                                let vid = metadata.version_id.clone();
+                                let sc = metadata.storage_class.clone();
+                                let arch = metadata.archive_status.clone();
+                                Some(
+                                    Button::new("details-extend-restore")
+                                        .small()
+                                        .outline()
+                                        .label(t!("restore.extend_ellipsis").into_owned())
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(DetailsEvent::RestoreArchive {
+                                                object: obj.clone(),
+                                                version_id: vid.clone(),
+                                                storage_class: sc.clone(),
+                                                archive_status: arch.clone(),
+                                                extending: true,
+                                            });
+                                        }))
+                                        .into_any_element(),
+                                )
+                            }
+                            ArchiveState::NotArchived
+                            | ArchiveState::Restored { expires_at: None } => None,
+                        };
                         let change = self.content_type_button(&object, &entry.name, metadata, cx);
                         let storage_class_btn =
                             self.storage_class_button(&object, &entry.name, metadata, cx);
                         let edit = self.metadata_button(&object, metadata, cx);
+                        let lock_btn = metadata
+                            .version_id
+                            .as_deref()
+                            .filter(|v| !v.is_empty() && *v != "null")
+                            .map(|vid| {
+                                let obj = object.clone();
+                                let vid = vid.to_string();
+                                let etag = metadata.e_tag.clone();
+                                Button::new("details-object-lock")
+                                    .small()
+                                    .outline()
+                                    .label(t!("bucket_security.object_lock_ellipsis").into_owned())
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(DetailsEvent::ManageObjectLock {
+                                            object: obj.clone(),
+                                            version_id: vid.clone(),
+                                            expected_etag: etag.clone(),
+                                        });
+                                    }))
+                            });
                         v_flex()
                             .gap_2()
                             .child(items)
+                            .when_some(archive_action, |this, el| this.child(el))
                             .child(
                                 h_flex()
                                     .flex_wrap()
                                     .gap_1()
                                     .children(change)
                                     .children(storage_class_btn)
-                                    .children(edit),
+                                    .children(edit)
+                                    .children(lock_btn),
                             )
                             .into_any_element()
                     }
@@ -1402,6 +1807,9 @@ mod tests {
             version_id: None,
             restore_status: restore_status.map(str::to_string),
             archive_status: archive_status.map(str::to_string),
+            object_lock_mode: None,
+            object_lock_retain_until_date: None,
+            object_lock_legal_hold_status: None,
         }
     }
 
@@ -1533,6 +1941,109 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             assert_eq!(host.read(cx).events, ["share_many", "batch_props"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn bucket_and_location_security_groups_render_uniquely_and_worm_disables_versioning_off(
+        cx: &mut TestAppContext,
+    ) {
+        use supas3_core::commands::bucket_admin::Versioning;
+        cx.update(gpui_kit::init);
+        let (window, host) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(400.), px(720.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |_, cx| {
+                cx.new(|cx| {
+                    let panel = cx.new(DetailsPanel::new);
+                    let sub = cx.subscribe(&panel, |host: &mut Host, _, event, _| match event {
+                        DetailsEvent::SetVersioning { enabled: false, .. } => {
+                            host.events.push("versioning_off");
+                        }
+                        DetailsEvent::EditEncryption { .. } => host.events.push("encryption"),
+                        DetailsEvent::EditPublicAccessBlock { .. } => host.events.push("pab"),
+                        DetailsEvent::EditBucketObjectLock { .. } => {
+                            host.events.push("object_lock")
+                        }
+                        _ => {}
+                    });
+                    Host {
+                        panel,
+                        events: Vec::new(),
+                        _sub: sub,
+                    }
+                })
+            })
+            .expect("open test window")
+        });
+
+        // 1. Subject::Bucket with Object Lock enabled -> versioning-off MUST be disabled.
+        cx.update_window(window, |_, window, cx| {
+            let panel = host.read(cx).panel.clone();
+            panel.update(cx, |p, cx| {
+                p.show(
+                    Location::Buckets {
+                        profile_id: "p1".into(),
+                    },
+                    Subject::Bucket {
+                        profile_id: "p1".into(),
+                        bucket: "worm-bucket".into(),
+                    },
+                    None,
+                    cx,
+                );
+                p.versioning = Some(Ok(Versioning::Enabled));
+                p.bucket_object_lock_enabled = Some(true);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click(("versioning-off", 0usize), cx);
+            window.click(("bkt", 6usize), cx);
+            window.click(("bkt", 7usize), cx);
+            window.click(("bkt", 8usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                host.read(cx).events,
+                ["encryption", "pab", "object_lock"],
+                "versioning-off must not fire when Object Lock is enabled"
+            );
+        });
+
+        // 2. Subject::Location renders cleanly with distinct ElementIds and allows versioning-off when unlocked.
+        cx.update_window(window, |_, window, cx| {
+            let panel = host.read(cx).panel.clone();
+            panel.update(cx, |p, cx| {
+                p.show(
+                    Location::objects("p1", "plain-bucket", "docs/"),
+                    Subject::Location {
+                        location: Location::objects("p1", "plain-bucket", "docs/"),
+                        loaded: 10,
+                    },
+                    None,
+                    cx,
+                );
+                p.versioning = Some(Ok(Versioning::Enabled));
+                p.bucket_object_lock_enabled = Some(false);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click(("versioning-off", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                host.read(cx).events,
+                ["encryption", "pab", "object_lock", "versioning_off"]
+            );
         });
     }
 }

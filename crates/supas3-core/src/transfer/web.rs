@@ -78,6 +78,31 @@ pub(crate) fn headers_for_hop(
     outgoing
 }
 
+/// Builds an isolated, proxy-free, system-CA-only HTTP client for public web
+/// fetches (`url_import`).
+///
+/// SECURITY BOUNDARY: This client MUST NEVER reuse `crate::s3::network::NetworkRuntime`,
+/// app proxy settings, environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`), or
+/// user-configured custom CA certificates — doing so would bypass SSRF public-IP
+/// enforcement or expose internal corporate hosts to public URL imports.
+pub(crate) fn build_public_client(
+    host: &str,
+    addresses: &[std::net::SocketAddr],
+) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .resolve_to_addrs(host, addresses)
+        .build()
+        .map_err(|_| AppError::ConfigError("Cannot initialize HTTP client.".into()))
+}
+
 pub async fn request(value: &str, method: Method, headers: HeaderMap) -> Result<Response> {
     request_with_resume(value, method, headers, HeaderMap::new()).await
 }
@@ -107,18 +132,7 @@ pub async fn request_with_resume(
         if addresses.is_empty() || addresses.iter().any(|a| !public_ip(a.ip())) {
             return Err(AppError::ConfigError("URL imports and access checks require a public internet address; private/local networks are blocked.".into()));
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .resolve_to_addrs(host, &addresses)
-            .build()
-            .map_err(|_| AppError::ConfigError("Cannot initialize HTTP client.".into()))?;
+        let client = build_public_client(host, &addresses)?;
         if url.origin() != original_origin {
             left_original_origin = true;
         }
@@ -234,5 +248,39 @@ mod tests {
             cross_origin.get(IF_RANGE).and_then(|v| v.to_str().ok()),
             Some("\"etag-1\"")
         );
+    }
+
+    #[tokio::test]
+    async fn web_request_blocks_local_targets_without_touching_local_proxy_or_s3_network() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let touched = Arc::new(AtomicBool::new(false));
+        let touched_bg = touched.clone();
+        let accept_task = tokio::spawn(async move {
+            if listener.accept().await.is_ok() {
+                touched_bg.store(true, Ordering::Release);
+            }
+        });
+
+        let err = request(
+            &format!("http://{addr}/secret"),
+            Method::GET,
+            HeaderMap::new(),
+        )
+        .await
+        .expect_err("loopback URL must be rejected before any network dial");
+        assert!(
+            matches!(err, AppError::ConfigError(_)),
+            "expected ConfigError, got {err:?}"
+        );
+        assert!(
+            !touched.load(Ordering::Acquire),
+            "web.rs must not dial loopback listener"
+        );
+        accept_task.abort();
     }
 }

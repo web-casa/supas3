@@ -153,6 +153,7 @@ async fn redownload(core: &Core, job: TransferJob) -> Result<String, String> {
 /// a sync, an import, a restore or a move waits on.
 fn retry_on_its_own(job: &TransferJob) -> bool {
     job.sync_source.is_none()
+        && job.download_sync.is_none()
         && job.url_import.is_none()
         && job.restore_guard.is_none()
         && !crate::auto_retry::is_awaited_by_app(&job.id)
@@ -560,19 +561,31 @@ impl Requests {
         self.run(move |core| async move {
             // A download from an earlier run lost where it was going; it is
             // queued afresh to the same file, never over one.
-            if let Some(job) = core.transfers().get_job(&id).await.filter(|job| {
-                matches!(job.transfer_type, TransferType::Download)
-                    && job.download_destination.is_none()
-            }) {
-                // One that kept part of the file goes on with it; if it
-                // cannot, what it kept goes and it starts afresh.
-                if job.resume.as_ref().is_some_and(ResumeState::is_download) {
-                    if continue_kept(&core, &job).await? {
-                        return Ok(Some(id));
-                    }
-                    release_kept(&core, &id).await?;
+            if let Some(job) = core.transfers().get_job(&id).await {
+                if job
+                    .download_sync
+                    .as_ref()
+                    .is_some_and(|ds| !ds.current_session)
+                {
+                    return Err(
+                        "Folder download sync transfers from an earlier session must be re-compared before retrying."
+                            .to_string(),
+                    );
                 }
-                return redownload(&core, job).await.map(Some);
+                if matches!(job.transfer_type, TransferType::Download)
+                    && job.download_destination.is_none()
+                    && job.download_sync.is_none()
+                {
+                    // One that kept part of the file goes on with it; if it
+                    // cannot, what it kept goes and it starts afresh.
+                    if job.resume.as_ref().is_some_and(ResumeState::is_download) {
+                        if continue_kept(&core, &job).await? {
+                            return Ok(Some(id));
+                        }
+                        release_kept(&core, &id).await?;
+                    }
+                    return redownload(&core, job).await.map(Some);
+                }
             }
             transfer::retry_transfer(id, core.app(), core.profiles(), core.s3(), core.transfers())
                 .await
@@ -659,6 +672,7 @@ impl Requests {
                             profile_id,
                             core.profiles(),
                             core.s3(),
+                            core.transfers(),
                         ),
                     )
                     .await
@@ -715,6 +729,7 @@ impl Requests {
                     profile_id,
                     core.profiles(),
                     core.s3(),
+                    core.transfers(),
                 ),
             )
             .await

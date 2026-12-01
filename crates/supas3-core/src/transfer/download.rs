@@ -10,6 +10,10 @@ pub struct DownloadDestination {
     root: Arc<Dir>,
     relative_path: PathBuf,
     overwrite: bool,
+    /// When true, every intermediate subdirectory under `root` is walked and
+    /// created component-by-component with `O_NOFOLLOW` / Windows reparse-point
+    /// rejection so symlinks inside a sync root can never redirect writes.
+    strict_nofollow: bool,
     /// When replacing: the file being replaced, by its full path, and the
     /// identity it had when the user chose to replace it. The replacement
     /// is refused if it has changed since.
@@ -36,8 +40,33 @@ impl DownloadDestination {
             root,
             relative_path,
             overwrite,
+            strict_nofollow: false,
             replace_only_if: None,
         })
+    }
+
+    /// Creates a no-overwrite destination inside an already-verified root handle
+    /// (from `open_verified_folder`) with strict per-component no-follow parent
+    /// creation.
+    pub fn new_verified_root(root: Arc<Dir>, relative_path: PathBuf) -> io::Result<Self> {
+        let mut dest = Self::new(root, relative_path, false)?;
+        dest.strict_nofollow = true;
+        Ok(dest)
+    }
+
+    /// Creates a conditional-replacement destination inside an already-verified
+    /// root handle with strict per-component no-follow parent creation and
+    /// `NOFOLLOW` target identity verification at commit time.
+    pub fn new_replacing_verified_root(
+        root: Arc<Dir>,
+        relative_path: PathBuf,
+        display_path: PathBuf,
+        identity: crate::fsutil::FileIdentity,
+    ) -> io::Result<Self> {
+        let mut dest = Self::new(root, relative_path, true)?;
+        dest.strict_nofollow = true;
+        dest.replace_only_if = Some((display_path, identity));
+        Ok(dest)
     }
 
     /// Replaces the file at `path` only if it still has `identity`.
@@ -84,6 +113,8 @@ impl DownloadDestination {
         let relative_parent = self.relative_path.parent().unwrap_or(Path::new(""));
         if relative_parent.as_os_str().is_empty() {
             self.root.try_clone()
+        } else if self.strict_nofollow {
+            crate::fsutil::open_or_create_subdir_nofollow(&self.root, relative_parent)
         } else {
             self.root.create_dir_all(relative_parent)?;
             self.root.open_dir(relative_parent)
@@ -136,7 +167,7 @@ impl DownloadDestination {
         let std_file = parent
             .open_with(
                 &temporary_name,
-                OpenOptions::new().write(true).create_new(true),
+                OpenOptions::new().read(true).write(true).create_new(true),
             )?
             .into_std();
         let committer = DownloadCommitter {
@@ -242,6 +273,12 @@ impl DownloadDestination {
     }
 }
 
+/// Returns true when `name` matches supaS3's `.supas3-<uuid>.part` temporary
+/// download filename pattern.
+pub fn is_temp_name(name: &str) -> bool {
+    validate_temp_name(name).is_ok()
+}
+
 fn validate_temp_name(temporary_name: &str) -> io::Result<()> {
     if !(temporary_name.starts_with(".supas3-") && temporary_name.ends_with(".part"))
         || temporary_name.contains(['/', '\\'])
@@ -292,18 +329,12 @@ fn open_regular_kept_file(
     }
     #[cfg(not(unix))]
     {
-        let metadata = parent.symlink_metadata(temporary_name)?;
-        if !metadata.is_file() {
-            return Err(io::Error::other(
-                "The kept part of the download is not a file",
-            ));
-        }
-        let mut opts = OpenOptions::new();
-        opts.write(true);
-        if read_write {
-            opts.read(true);
-        }
-        Ok(parent.open_with(temporary_name, &opts)?.into_std())
+        crate::fsutil::open_regular_file_in_dir_nofollow(
+            parent,
+            std::ffi::OsStr::new(temporary_name),
+            true,
+            read_write,
+        )
     }
 }
 
@@ -313,14 +344,55 @@ fn open_kept_std_file(
     expected_identity: crate::fsutil::FileIdentity,
     read_write: bool,
 ) -> io::Result<std::fs::File> {
-    let std_file = open_regular_kept_file(parent, temporary_name, read_write)?;
-    if crate::fsutil::FileIdentity::of_file(&std_file)? != expected_identity {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "The kept part of the download changed since",
-        ));
+    #[cfg(windows)]
+    {
+        validate_temp_name(temporary_name)?;
+        // On Windows 11 NTFS, opening a file with `GENERIC_WRITE` causes the
+        // `WdFilter.sys` minifilter to purge its `$KERNEL.PURGE.ESBCACHE` scan
+        // attribute during `IRP_MJ_CREATE`, advancing `ChangeTime` before the
+        // handle returns. Verify exact `FileIdentity` (including `ChangeTime`)
+        // on a non-following read-only handle first, then open the writable
+        // handle while keeping `ro_file` open so `(volume, index)` cannot be
+        // recycled in between.
+        let ro_file = crate::fsutil::open_regular_file_in_dir_nofollow(
+            parent,
+            std::ffi::OsStr::new(temporary_name),
+            false,
+            true,
+        )?;
+        if crate::fsutil::FileIdentity::of_file(&ro_file)? != expected_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The kept part of the download changed since",
+            ));
+        }
+        let std_file = open_regular_kept_file(parent, temporary_name, read_write)?;
+        let actual = crate::fsutil::FileIdentity::of_file(&std_file)?;
+        drop(ro_file);
+        let same_content = actual.volume == expected_identity.volume
+            && actual.index == expected_identity.index
+            && actual.size == expected_identity.size
+            && actual.modified_nanos == expected_identity.modified_nanos
+            && actual.changed_nanos >= expected_identity.changed_nanos;
+        if !same_content {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The kept part of the download changed since",
+            ));
+        }
+        Ok(std_file)
     }
-    Ok(std_file)
+    #[cfg(not(windows))]
+    {
+        let std_file = open_regular_kept_file(parent, temporary_name, read_write)?;
+        if crate::fsutil::FileIdentity::of_file(&std_file)? != expected_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The kept part of the download changed since",
+            ));
+        }
+        Ok(std_file)
+    }
 }
 
 fn open_kept_chunked_crash_file(
@@ -412,6 +484,32 @@ pub struct DownloadCommitter {
 impl DownloadCommitter {
     pub fn temporary_name(&self) -> &str {
         &self.temporary_name
+    }
+
+    pub fn try_clone_parent(&self) -> io::Result<Dir> {
+        self.parent.try_clone()
+    }
+
+    /// Re-reads the non-following [`crate::fsutil::FileIdentity`] of a `.part`
+    /// file immediately after its writable handle is closed (so Windows NTFS
+    /// has flushed `IRP_MJ_CLEANUP` metadata updates such as `ChangeTime`),
+    /// verifying that `(volume, index)` still matches the handle that wrote it.
+    pub fn verify_closed_identity(
+        parent: &Dir,
+        temporary_name: &str,
+        expected_volume: u64,
+        expected_index: u64,
+    ) -> io::Result<crate::fsutil::FileIdentity> {
+        validate_temp_name(temporary_name)?;
+        let identity =
+            crate::fsutil::FileIdentity::in_dir_nofollow(parent, temporary_name.as_ref())?;
+        if identity.volume != expected_volume || identity.index != expected_index {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The kept part of the download was replaced while closing",
+            ));
+        }
+        Ok(identity)
     }
 
     pub fn mark_kept(&mut self) {
@@ -564,9 +662,16 @@ fn commit_temp_file(
 ) -> io::Result<()> {
     if overwrite {
         if let Some((path, identity)) = replace_only_if {
-            // Read through the folder the download writes into, so the
-            // file checked is the file replaced.
-            if crate::fsutil::FileIdentity::in_dir(parent, final_name)? != *identity {
+            // Inspect without following symlinks so a symlink planted at the
+            // destination can never masquerade as the previously verified file.
+            let meta = parent.symlink_metadata(final_name)?;
+            if !meta.is_file() || meta.is_symlink() {
+                return Err(io::Error::other(format!(
+                    "{} is no longer a regular file; it was kept as it is.",
+                    path.display()
+                )));
+            }
+            if crate::fsutil::FileIdentity::in_dir_nofollow(parent, final_name)? != *identity {
                 return Err(io::Error::other(format!(
                     "{} changed after it was chosen to be replaced; it was kept as it is.",
                     path.display()
@@ -786,10 +891,18 @@ mod tests {
         file.seek(SeekFrom::Start(8)).unwrap();
         file.write_all(b"ABCDEFGH").unwrap();
         file.sync_data().unwrap();
-        let identity = crate::fsutil::FileIdentity::of_file(&file).unwrap();
-        assert_eq!(identity.size, 16);
-        committer.mark_kept();
+        let pre_close = crate::fsutil::FileIdentity::of_file(&file).unwrap();
+        assert_eq!(pre_close.size, 16);
+        let parent_clone = committer.try_clone_parent().unwrap();
         drop(file);
+        let identity = DownloadCommitter::verify_closed_identity(
+            &parent_clone,
+            &temp_name,
+            pre_close.volume,
+            pre_close.index,
+        )
+        .unwrap();
+        committer.mark_kept();
         drop(committer);
 
         // Reopen must preserve the second half without truncating and commit cleanly.

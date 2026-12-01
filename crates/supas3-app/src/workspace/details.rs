@@ -15,6 +15,7 @@ use crate::listing::Entry;
 use crate::location::Location;
 use crate::metadata_view::{MetadataDialog, MetadataEvent};
 use crate::object_actions::{access_of, brief_error, Access, Grant, ObjectRef};
+use crate::restore_view::{RestoreArchiveDialog, RestoreArchiveEvent};
 use crate::storage_class_view::{StorageClassDialog, StorageClassEvent};
 use crate::tags_view::{TagsDialog, TagsEvent};
 use crate::tasks::{TaskFailure, TaskKind, TaskState};
@@ -37,14 +38,15 @@ impl Workspace {
             .read(cx)
             .get(location.profile_id()?)?
             .clone();
-        let endpoint = match &profile.credential_type {
+        let (endpoint, provider) = match &profile.credential_type {
             supas3_core::credentials::CredentialType::CustomEndpoint { endpoint_url, .. } => {
-                Some(endpoint_url.clone())
+                (Some(endpoint_url.clone()), profile.compat.provider)
             }
-            _ => None,
+            _ => (None, supas3_core::credentials::Provider::Generic),
         };
         Some(ConnectionInfo {
             idrive_e2: profile.compat.provider == supas3_core::credentials::Provider::IdriveE2,
+            provider,
             name: profile.name,
             endpoint,
             region: profile.region,
@@ -163,6 +165,28 @@ impl Workspace {
                     cx,
                 );
             }
+            DetailsEvent::EditEncryption { profile_id, bucket } => {
+                self.show_bucket_encryption(profile_id.clone(), bucket.clone(), window, cx);
+            }
+            DetailsEvent::EditPublicAccessBlock { profile_id, bucket } => {
+                self.show_public_access_block(profile_id.clone(), bucket.clone(), window, cx);
+            }
+            DetailsEvent::EditBucketObjectLock { profile_id, bucket } => {
+                self.show_bucket_object_lock(profile_id.clone(), bucket.clone(), window, cx);
+            }
+            DetailsEvent::ManageObjectLock {
+                object,
+                version_id,
+                expected_etag,
+            } => {
+                self.show_object_lock(
+                    object.clone(),
+                    version_id.clone(),
+                    expected_etag.clone(),
+                    window,
+                    cx,
+                );
+            }
             DetailsEvent::EditMetadata { object, seen } => {
                 self.show_metadata(object.clone(), seen.clone(), window, cx);
             }
@@ -213,7 +237,157 @@ impl Workspace {
                 let (object, etag) = (object.clone(), etag.clone());
                 self.confirm_access(object, *to, *current, etag, window, cx);
             }
+            DetailsEvent::RestoreArchive {
+                object,
+                version_id,
+                storage_class,
+                archive_status,
+                extending,
+            } => {
+                self.show_restore_archive(
+                    object.clone(),
+                    version_id.clone(),
+                    storage_class.clone(),
+                    archive_status.clone(),
+                    *extending,
+                    window,
+                    cx,
+                );
+            }
+            DetailsEvent::OpenMultipartUploads {
+                profile_id,
+                bucket,
+                prefix,
+            } => {
+                self.show_multipart_uploads(
+                    profile_id.clone(),
+                    bucket.clone(),
+                    prefix.clone(),
+                    window,
+                    cx,
+                );
+            }
+            DetailsEvent::OpenStorageStats {
+                profile_id,
+                bucket,
+                prefix,
+            } => {
+                self.show_storage_stats(
+                    profile_id.clone(),
+                    bucket.clone(),
+                    prefix.clone(),
+                    window,
+                    cx,
+                );
+            }
         }
+    }
+
+    /// Opens the provider-aware archive restore (`RestoreObject`) dialog.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn show_restore_archive(
+        &mut self,
+        object: ObjectRef,
+        version_id: Option<String>,
+        storage_class: Option<String>,
+        archive_status: Option<String>,
+        extending: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let provider = self
+            .connections
+            .read(cx)
+            .get(&object.profile_id)
+            .map(|profile| match &profile.credential_type {
+                supas3_core::credentials::CredentialType::CustomEndpoint { .. } => {
+                    profile.compat.provider
+                }
+                _ => supas3_core::credentials::Provider::Generic,
+            })
+            .unwrap_or(supas3_core::credentials::Provider::Generic);
+        let dialog = cx.new(|cx| {
+            RestoreArchiveDialog::new(
+                object.clone(),
+                version_id.clone(),
+                provider,
+                storage_class.clone(),
+                archive_status.clone(),
+                extending,
+                window,
+                cx,
+            )
+        });
+        let title_name = object
+            .key
+            .rsplit('/')
+            .next()
+            .unwrap_or(object.key.as_str())
+            .to_string();
+        cx.subscribe_in(&dialog, window, move |_, dialog, event, window, cx| {
+            let RestoreArchiveEvent::Submitted { days, tier } = event;
+            let Some(requests) = AppBackend::requests(cx) else {
+                let message = t!("error.backend_stopped").into_owned();
+                dialog.update(cx, |dialog, cx| dialog.failed(message, cx));
+                return;
+            };
+            let (dialog, object, version_id, storage_class, archive_status, days, tier) = (
+                dialog.clone(),
+                object.clone(),
+                version_id.clone(),
+                storage_class.clone(),
+                archive_status.clone(),
+                *days,
+                *tier,
+            );
+            cx.spawn_in(window, async move |workspace, cx| {
+                let result = requests
+                    .restore_archived_object(
+                        object.clone(),
+                        version_id,
+                        days,
+                        tier,
+                        storage_class,
+                        archive_status,
+                    )
+                    .await;
+                let _ = workspace.update_in(cx, |workspace, window, cx| match result {
+                    Ok(outcome) => {
+                        window.close_dialog(cx);
+                        let kind = match outcome.status {
+                            supas3_core::commands::operations::RestoreOutcomeStatus::AlreadyInProgress => {
+                                NotificationType::Info
+                            }
+                            _ => NotificationType::Success,
+                        };
+                        Self::notify(kind, outcome.message, window, cx);
+                        workspace.details.update(cx, |details, cx| details.reload(cx));
+                    }
+                    Err(error) => dialog.update(cx, |dialog, cx| dialog.failed(error, cx)),
+                });
+            })
+            .detach();
+        })
+        .detach();
+        let title: SharedString = if extending {
+            t!("restore.extend_title", name = title_name.as_str())
+        } else {
+            t!("restore.title", name = title_name.as_str())
+        }
+        .into_owned()
+        .into();
+        let width = rems(FORM_WIDTH).to_pixels(window.rem_size());
+        window.open_dialog(cx, move |modal, _, cx| {
+            let busy = dialog.read(cx).is_busy();
+            modal
+                .title(title.clone())
+                .width(width)
+                .keyboard(!busy)
+                .overlay_closable(!busy)
+                .close_button(!busy)
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+        });
     }
 
     /// An object was changed from the details panel: shows it anew, and

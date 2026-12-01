@@ -5,8 +5,10 @@ use crate::{
     error::{AppError, Result},
     s3::S3State,
     transfer::{
-        controls::{validate_bandwidth, Filters, SyncOptions},
-        sync, TransferJob, TransferStatus, TransferType,
+        controls::{validate_bandwidth, Filters, SyncDirection, SyncOptions},
+        sync,
+        sync_download::{self, DownloadAction},
+        TransferJob, TransferStatus, TransferType,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,57 @@ pub struct JobConfig {
     pub bandwidth: u64,
     pub interval_minutes: Option<u32>,
     pub allow_replacement: bool,
+    /// One-way sync direction. Omitted when `Upload` so upload-only job files
+    /// remain 100% compatible with `v0.9.0`, while `Download` fails closed on
+    /// `v0.9.0`'s `deny_unknown_fields` instead of uploading in reverse.
+    #[serde(default, skip_serializing_if = "SyncDirection::is_upload")]
+    pub direction: SyncDirection,
+}
+
+/// Returns names of existing saved jobs that target the same `(profile, local
+/// folder, bucket)` with an overlapping prefix in the **opposite** direction.
+pub fn opposite_direction_conflicts(
+    jobs: &[SavedJob],
+    exclude_job_id: Option<&str>,
+    candidate: &JobConfig,
+    folder_identity: Option<crate::fsutil::FolderIdentity>,
+) -> Vec<String> {
+    jobs.iter()
+        .filter(|existing| {
+            if exclude_job_id.is_some_and(|id| existing.id == id) {
+                return false;
+            }
+            if existing.config.direction == candidate.direction {
+                return false;
+            }
+            if existing.config.profile_id != candidate.profile_id
+                || existing.config.bucket != candidate.bucket
+            {
+                return false;
+            }
+            let same_folder = match (folder_identity, existing.folder_identity) {
+                (Some(a), Some(b)) => a == b,
+                _ => {
+                    fn norm_path(s: &str) -> &str {
+                        let trimmed = s.trim();
+                        if trimmed.len() > 1 {
+                            trimmed.trim_end_matches(['/', '\\'])
+                        } else {
+                            trimmed
+                        }
+                    }
+                    norm_path(&existing.config.local_path) == norm_path(&candidate.local_path)
+                }
+            };
+            if !same_folder {
+                return false;
+            }
+            let a = existing.config.prefix.as_str();
+            let b = candidate.prefix.as_str();
+            a.starts_with(b) || b.starts_with(a)
+        })
+        .map(|existing| existing.config.name.clone())
+        .collect()
 }
 impl JobConfig {
     pub(crate) fn validate(&self) -> Result<()> {
@@ -61,7 +114,9 @@ impl JobConfig {
         if self.profile_id.is_empty()
             || self.bucket.is_empty()
             || self.bucket.len() > 255
+            || self.bucket.chars().any(char::is_control)
             || self.prefix.len() > 1024
+            || self.prefix.chars().any(char::is_control)
             || (!self.prefix.is_empty() && !self.prefix.ends_with('/'))
         {
             return Err(invalid("Choose a profile, bucket, and folder destination."));
@@ -121,15 +176,22 @@ impl SavedJob {
         Ok(run.transfer_ids.clone())
     }
     fn mark_running(&mut self, ids: Vec<String>) -> Result<()> {
+        let noun = if self.config.direction.is_download() {
+            "downloads"
+        } else {
+            "uploads"
+        };
         let run = self
             .last_run
             .as_mut()
             .ok_or_else(|| invalid("Run disappeared."))?;
         if run.cancel_requested || run.finished_at.is_some() {
-            return Err(invalid("Run cancelled before uploads were queued."));
+            return Err(invalid(&format!(
+                "Run cancelled before {noun} were queued."
+            )));
         }
         run.message = format!(
-            "{} uploads queued. View or cancel them in Uploads.",
+            "{} {noun} queued. View or cancel them in Transfers.",
             ids.len()
         );
         run.transfer_ids = ids;
@@ -479,17 +541,16 @@ pub async fn update_saved_job(
                 "This saved job changed while you were editing it. Reopen and review the destination before saving.",
             ));
         }
-        let folder_changed = job
-            .folder_identity
-            .is_some_and(|existing| existing != folder_identity);
+        let folder_changed = job.folder_identity != Some(folder_identity);
         let destination_or_policy_changed = job.profile_identity != new_identity
             || job.config.profile_id != config.profile_id
             || job.config.bucket != config.bucket
             || job.config.region != config.region
             || job.config.prefix != config.prefix
             || job.config.local_path != config.local_path
+            || job.config.direction != config.direction
             || folder_changed
-            || (!job.config.allow_replacement && config.allow_replacement);
+            || job.config.allow_replacement != config.allow_replacement;
         if destination_or_policy_changed && approved_profile_identity.is_none() {
             return Err(invalid(
                 "Re-approve the destination and replacement settings before saving these changes.",
@@ -673,15 +734,23 @@ async fn launch(app: AppHandle, state: JobState, job: SavedJob) {
         let result = if cancelled {
             Err(invalid("Run cancelled before preparation."))
         } else {
-            // What earlier sync uploads recorded, so unchanged files are
-            // not uploaded again on services without content ETags.
-            let records = transfers.sync_records().await;
-            prepare(&job, &profiles, &s3, &records).await
+            // What earlier sync uploads/downloads recorded, so unchanged files
+            // are not transferred again on services without content ETags.
+            let upload_records = transfers.sync_records().await;
+            let download_records = if job.config.direction.is_download() {
+                transfers.download_sync_records().await
+            } else {
+                Default::default()
+            };
+            prepare(&job, &profiles, &s3, &upload_records, &download_records).await
         };
         drop(permit);
         let mut queued = vec![];
+        let mut skip_summary = (0usize, 0usize);
         let result = match result {
-            Ok(jobs) => {
+            Ok(prepared) => {
+                skip_summary = (prepared.unverified_skipped, prepared.archived_skipped);
+                let jobs = prepared.jobs;
                 // Record IDs before queueing, so restart recovery can never repeat this run.
                 let ids: Vec<_> = jobs.iter().map(|j| j.id.clone()).collect();
                 // Serialize cancellation with publication to the transfer queue.
@@ -716,7 +785,16 @@ async fn launch(app: AppHandle, state: JobState, job: SavedJob) {
         };
         let (status, message) = match result {
             Err(error) => ("Failed", error.to_string()),
-            Ok(()) => monitor(&transfers, &queued).await,
+            Ok(()) => {
+                monitor(
+                    &transfers,
+                    &queued,
+                    job.config.direction,
+                    skip_summary.0,
+                    skip_summary.1,
+                )
+                .await
+            }
         };
         let completed = state.lock().await.change(|data| {
             let current = find(data, &job.id)?;
@@ -725,10 +803,15 @@ async fn launch(app: AppHandle, state: JobState, job: SavedJob) {
                 .as_ref()
                 .is_some_and(|r| r.cancel_requested)
             {
+                let noun = if current.config.direction.is_download() {
+                    "downloads"
+                } else {
+                    "uploads"
+                };
                 current.finish(
                     now(),
                     "Cancelled",
-                    "Run cancelled. Completed uploads are kept. Schedule paused.".into(),
+                    format!("Run cancelled. Completed {noun} are kept. Schedule paused."),
                 );
             } else {
                 current.finish(now(), status, message);
@@ -751,12 +834,23 @@ async fn launch(app: AppHandle, state: JobState, job: SavedJob) {
     store.launches.push(handle.abort_handle());
 }
 
+#[derive(Debug)]
+struct PreparedRun {
+    jobs: Vec<TransferJob>,
+    unverified_skipped: usize,
+    archived_skipped: usize,
+}
+
 async fn prepare(
     job: &SavedJob,
     profiles: &ProfileState,
     s3: &S3State,
-    records: &std::collections::HashMap<String, String>,
-) -> Result<Vec<TransferJob>> {
+    upload_records: &std::collections::HashMap<String, String>,
+    download_records: &std::collections::HashMap<
+        String,
+        crate::transfer::sync_state::DownloadRecord,
+    >,
+) -> Result<PreparedRun> {
     let profile = profiles
         .read()
         .await
@@ -769,17 +863,6 @@ async fn prepare(
     }
     crate::credentials::ensure_profile_credentials_ready(&profile)?;
     crate::s3::client::ensure_bucket_allowed(&profile, &job.config.bucket)?;
-    let config = job.config.clone();
-    let expected_folder = job.folder_identity;
-    let local = tokio::task::spawn_blocking(move || {
-        sync::scan_verified(
-            &PathBuf::from(config.local_path),
-            &config.prefix,
-            expected_folder,
-        )
-    })
-    .await
-    .map_err(|e| invalid(&e.to_string()))??;
     let client = {
         let manager = s3.read().await;
         match &job.config.region {
@@ -790,15 +873,130 @@ async fn prepare(
             None => manager.get_client(&profile).await?.clone(),
         }
     };
-    let (_, files) = super::sync::compare_options(
-        &client,
-        &job.config.bucket,
-        &job.config.prefix,
-        local,
-        &job.config.options,
-        Some((&job.profile_identity, records)),
-    )
-    .await?;
+
+    let prepared = match job.config.direction {
+        SyncDirection::Upload => {
+            let config = job.config.clone();
+            let expected_folder = job.folder_identity;
+            let local = tokio::task::spawn_blocking(move || {
+                sync::scan_verified(
+                    &PathBuf::from(config.local_path),
+                    &config.prefix,
+                    expected_folder,
+                )
+            })
+            .await
+            .map_err(|e| invalid(&e.to_string()))??;
+            let (_, files) = super::sync::compare_options(
+                &client,
+                &job.config.bucket,
+                &job.config.prefix,
+                local,
+                &job.config.options,
+                Some((&job.profile_identity, upload_records)),
+            )
+            .await?;
+            let run = job
+                .last_run
+                .as_ref()
+                .ok_or_else(|| invalid("Missing run reservation."))?;
+            let jobs = files
+                .into_iter()
+                .map(|mut file| {
+                    file.source.profile_identity = job.profile_identity.clone();
+                    let mut transfer = TransferJob::new(
+                        TransferType::Upload,
+                        job.config.profile_id.clone(),
+                        job.config.bucket.clone(),
+                        job.config.region.clone(),
+                        file.key,
+                        file.source.root.join(&file.source.relative),
+                        file.source.size,
+                    )
+                    .with_group(run.id.clone(), format!("Job: {}", job.config.name));
+                    transfer.sync_source = Some(file.source);
+                    transfer.bandwidth_limit = Some(job.config.bandwidth);
+                    transfer
+                })
+                .collect();
+            PreparedRun {
+                jobs,
+                unverified_skipped: 0,
+                archived_skipped: 0,
+            }
+        }
+        SyncDirection::Download => {
+            let local_path = PathBuf::from(&job.config.local_path);
+            let expected_folder = job.folder_identity;
+            let inventory = tokio::task::spawn_blocking(move || {
+                sync_download::scan_local_target_folder(&local_path, expected_folder)
+            })
+            .await
+            .map_err(|e| invalid(&e.to_string()))??;
+            let cmp = sync_download::compare_download_options(
+                &client,
+                &job.config.bucket,
+                &job.config.prefix,
+                inventory,
+                &job.config.options,
+                &job.profile_identity,
+                upload_records,
+                download_records,
+                true,
+            )
+            .await?;
+            if cmp.blocked_entries > 0 {
+                return Err(invalid(&format!(
+                    "Download sync aborted: {} remote path(s) are unsafe or collide locally. Update job filters.",
+                    cmp.blocked_entries
+                )));
+            }
+            let run = job
+                .last_run
+                .as_ref()
+                .ok_or_else(|| invalid("Missing run reservation."))?;
+            let mut unverified_skipped = 0usize;
+            let mut jobs = Vec::new();
+            for item in cmp.items {
+                match item.action {
+                    DownloadAction::New => {}
+                    DownloadAction::Changed => {
+                        if !job.config.allow_replacement {
+                            continue;
+                        }
+                    }
+                    // Scheduled Download Sync NEVER auto-overwrites Unverified
+                    // local files (fail-closed skip with explicit summary warning).
+                    DownloadAction::Unverified => {
+                        unverified_skipped += 1;
+                        continue;
+                    }
+                    _ => continue,
+                }
+                let local_target = item.source.root.join(&item.source.relative);
+                let mut transfer = TransferJob::new(
+                    TransferType::Download,
+                    job.config.profile_id.clone(),
+                    job.config.bucket.clone(),
+                    job.config.region.clone(),
+                    item.key,
+                    local_target,
+                    item.size,
+                )
+                .with_group(run.id.clone(), format!("Job: {}", job.config.name));
+                transfer.version_id = item.source.expected_version_id.clone();
+                transfer.download_sync = Some(item.source);
+                transfer.bandwidth_limit = Some(job.config.bandwidth);
+                jobs.push(transfer);
+            }
+            PreparedRun {
+                jobs,
+                unverified_skipped,
+                archived_skipped: cmp.archived_files,
+            }
+        }
+    };
+
     if profiles
         .read()
         .await
@@ -811,32 +1009,21 @@ async fn prepare(
             "Profile changed while preparing this run. Recreate the saved job.",
         ));
     }
-    let run = job
-        .last_run
-        .as_ref()
-        .ok_or_else(|| invalid("Missing run reservation."))?;
-    Ok(files
-        .into_iter()
-        .map(|mut file| {
-            file.source.profile_identity = job.profile_identity.clone();
-            let mut transfer = TransferJob::new(
-                TransferType::Upload,
-                job.config.profile_id.clone(),
-                job.config.bucket.clone(),
-                job.config.region.clone(),
-                file.key,
-                file.source.root.join(&file.source.relative),
-                file.source.size,
-            )
-            .with_group(run.id.clone(), format!("Job: {}", job.config.name));
-            transfer.sync_source = Some(file.source);
-            transfer.bandwidth_limit = Some(job.config.bandwidth);
-            transfer
-        })
-        .collect())
+    Ok(prepared)
 }
 
-async fn monitor(transfers: &TransferState, ids: &[String]) -> (&'static str, String) {
+async fn monitor(
+    transfers: &TransferState,
+    ids: &[String],
+    direction: SyncDirection,
+    unverified_skipped: usize,
+    archived_skipped: usize,
+) -> (&'static str, String) {
+    let noun = if direction.is_download() {
+        "downloads"
+    } else {
+        "uploads"
+    };
     // Remember terminal outcomes even if the user later clears transfer history.
     let mut pending: std::collections::HashSet<_> = ids.iter().cloned().collect();
     let mut failed = 0;
@@ -864,20 +1051,37 @@ async fn monitor(transfers: &TransferState, ids: &[String]) -> (&'static str, St
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
+    let mut skip_notes = Vec::new();
+    if unverified_skipped > 0 {
+        skip_notes.push(format!("{unverified_skipped} unverified skipped"));
+    }
+    if archived_skipped > 0 {
+        skip_notes.push(format!("{archived_skipped} archived skipped"));
+    }
+    let skip_suffix = if skip_notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", skip_notes.join(", "))
+    };
     if failed > 0 {
-        ("Failed", format!("{failed} failed or unavailable transfers; {cancelled} cancelled. Schedule paused. Review Uploads."))
+        (
+            "Failed",
+            format!(
+                "{failed} failed or unavailable transfers; {cancelled} cancelled{skip_suffix}. Schedule paused. Review Transfers."
+            ),
+        )
     } else if cancelled > 0 {
         (
             "Cancelled",
-            format!("{cancelled} transfers cancelled. Schedule paused."),
+            format!("{cancelled} transfers cancelled{skip_suffix}. Schedule paused."),
         )
     } else {
         (
             "Completed",
             if ids.is_empty() {
-                "No uploads needed. Destination already matches these rules.".into()
+                format!("No {noun} needed. Destination already matches these rules{skip_suffix}.")
             } else {
-                format!("{} uploads completed.", ids.len())
+                format!("{} {noun} completed{skip_suffix}.", ids.len())
             },
         )
     }
@@ -971,6 +1175,7 @@ mod tests {
                 bandwidth: 65536,
                 interval_minutes: Some(15),
                 allow_replacement: false,
+                direction: SyncDirection::Upload,
             },
         }
     }
@@ -1071,9 +1276,16 @@ mod tests {
         job.config.bucket = bucket.clone();
         job.reserve(0).unwrap();
         std::fs::write(local.join("fresh.txt"), b"saved job content").unwrap();
-        let transfers = prepare(&job, &profiles, &s3, &Default::default())
-            .await
-            .unwrap();
+        let transfers = prepare(
+            &job,
+            &profiles,
+            &s3,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .jobs;
         assert_eq!(transfers.len(), 1);
         let ids: Vec<_> = transfers.iter().map(|t| t.id.clone()).collect();
         let manager = Arc::new(TransferManager::new());
@@ -1086,9 +1298,12 @@ mod tests {
             .clone()
             .process_queue(s3.clone(), profiles.clone())
             .await;
-        let outcome = tokio::time::timeout(Duration::from_secs(30), monitor(&manager, &ids))
-            .await
-            .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            monitor(&manager, &ids, SyncDirection::Upload, 0, 0),
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.0, "Completed", "{}", outcome.1);
         let body = client
             .get_object()
@@ -1103,16 +1318,30 @@ mod tests {
             .unwrap()
             .into_bytes();
         assert_eq!(body.as_ref(), b"saved job content");
-        assert!(prepare(&job, &profiles, &s3, &Default::default())
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(prepare(
+            &job,
+            &profiles,
+            &s3,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .jobs
+        .is_empty());
         // A later run sees files created after the job was saved.
         std::fs::write(local.join("later.txt"), b"later content").unwrap();
         assert_eq!(
-            prepare(&job, &profiles, &s3, &Default::default())
-                .await
-                .unwrap()[0]
+            prepare(
+                &job,
+                &profiles,
+                &s3,
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap()
+            .jobs[0]
                 .key,
             "backup/later.txt"
         );
@@ -1252,8 +1481,18 @@ mod tests {
     #[tokio::test]
     async fn monitor_handles_empty_cancelled_failed_and_cleared_jobs_conservatively() {
         let transfers = Arc::new(TransferManager::new());
-        assert_eq!(monitor(&transfers, &[]).await.0, "Completed");
-        assert_eq!(monitor(&transfers, &["missing".into()]).await.0, "Failed");
+        assert_eq!(
+            monitor(&transfers, &[], SyncDirection::Upload, 0, 0)
+                .await
+                .0,
+            "Completed"
+        );
+        assert_eq!(
+            monitor(&transfers, &["missing".into()], SyncDirection::Upload, 0, 0)
+                .await
+                .0,
+            "Failed"
+        );
         let transfer = TransferJob::new(
             TransferType::Upload,
             "a".into(),
@@ -1266,7 +1505,12 @@ mod tests {
         let id = transfer.id.clone();
         transfers.add_jobs(vec![transfer]).await;
         transfers.cancel_job(&id).await;
-        assert_eq!(monitor(&transfers, &[id]).await.0, "Cancelled");
+        assert_eq!(
+            monitor(&transfers, &[id], SyncDirection::Upload, 0, 0)
+                .await
+                .0,
+            "Cancelled"
+        );
     }
     async fn setup(root: &std::path::Path, endpoint: String) -> (ProfileState, S3State, Profile) {
         let mut profiles = ProfileManager::new(root.join("profiles"), true).unwrap();
@@ -1308,9 +1552,16 @@ mod tests {
         job.reserve(0).unwrap();
         std::fs::write(local.join("fresh.txt"), b"fresh").unwrap();
         std::fs::write(local.join("skip.tmp"), b"skip").unwrap();
-        let transfers = prepare(&job, &profiles, &s3, &Default::default())
-            .await
-            .unwrap();
+        let transfers = prepare(
+            &job,
+            &profiles,
+            &s3,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .jobs;
         assert_eq!(transfers.len(), 1);
         assert_eq!(transfers[0].key, "backup/fresh.txt");
         assert_eq!(transfers[0].bandwidth_limit, Some(65536));
@@ -1331,16 +1582,28 @@ mod tests {
         let mut job = job(root.path());
         job.config.profile_id = profile.id.clone();
         job.reserve(0).unwrap();
-        assert!(prepare(&job, &profiles, &s3, &Default::default())
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("Profile settings changed"));
+        assert!(prepare(
+            &job,
+            &profiles,
+            &s3,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Profile settings changed"));
         job.profile_identity = profile.cache_identity();
         job.config.local_path = root.path().join("missing").to_string_lossy().into();
-        assert!(prepare(&job, &profiles, &s3, &Default::default())
-            .await
-            .is_err());
+        assert!(prepare(
+            &job,
+            &profiles,
+            &s3,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -1646,6 +1909,7 @@ mod tests {
                     bandwidth: 0,
                     interval_minutes: Some(30),
                     allow_replacement: false,
+                    direction: SyncDirection::Upload,
                 },
             }])
             .unwrap();
@@ -1705,12 +1969,95 @@ mod tests {
         std::fs::rename(&decoy, &sync_dir).unwrap();
 
         let s3 = Arc::new(RwLock::new(S3ClientManager::new()));
-        let err = prepare(&reapproved, &profiles, &s3, &Default::default())
-            .await
-            .expect_err("replaced directory must fail closed");
+        let err = prepare(
+            &reapproved,
+            &profiles,
+            &s3,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .expect_err("replaced directory must fail closed");
         assert!(
             err.to_string().contains("replaced or moved"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn download_job_serialization_downgrade_fail_closed_and_scheduled_unverified_skip() {
+        use crate::commands::test_s3::{response, scripted_endpoint};
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("target");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::write(local.join("unverified.bin"), b"12345").unwrap();
+        std::fs::write(local.join("changed.txt"), b"old").unwrap();
+
+        // 1. Upload JobConfig omits `direction` (compatible with v0.9.0);
+        // Download JobConfig emits `"direction":"download"` so v0.9.0 deny_unknown_fields fails closed.
+        let mut cfg = job(&local).config;
+        let upload_json = serde_json::to_string(&cfg).unwrap();
+        assert!(!upload_json.contains("direction"));
+        cfg.direction = SyncDirection::Download;
+        let download_json = serde_json::to_string(&cfg).unwrap();
+        assert!(download_json.contains("\"direction\":\"download\""));
+        let decoded: JobConfig = serde_json::from_str(&download_json).unwrap();
+        assert_eq!(decoded.direction, SyncDirection::Download);
+
+        // 2. Opposite-direction conflict detection matches overlapping prefixes on same folder.
+        let existing_upload = job(&local);
+        let conflicts = opposite_direction_conflicts(&[existing_upload], None, &cfg, None);
+        assert_eq!(conflicts, vec!["Backup".to_string()]);
+
+        // 3. Scheduled Download prepare skips Unverified & Archived fail-closed,
+        //    queues only New + provably Changed (when allow_replacement=true).
+        let list_xml = r#"<ListBucketResult><IsTruncated>false</IsTruncated>
+          <Contents><Key>backup/new.txt</Key><Size>3</Size><ETag>"aaa"</ETag></Contents>
+          <Contents><Key>backup/changed.txt</Key><Size>7</Size><ETag>"bbb"</ETag></Contents>
+          <Contents><Key>backup/unverified.bin</Key><Size>5</Size><ETag>"mp-2"</ETag></Contents>
+          <Contents><Key>backup/glacier.dat</Key><Size>9</Size><StorageClass>GLACIER</StorageClass><ETag>"ccc"</ETag></Contents>
+        </ListBucketResult>"#;
+        let head = |len: usize, etag: &str, extra: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nETag: {etag}\r\n{extra}Connection: close\r\n\r\n"
+            )
+        };
+        let (endpoint, server) = scripted_endpoint(vec![
+            response(200, "", list_xml),
+            head(7, "\"bbb\"", ""),
+            head(5, "\"mp-2\"", ""),
+            head(9, "\"ccc\"", "x-amz-storage-class: GLACIER\r\n"),
+        ])
+        .await;
+        let (profiles, s3, profile) = setup(dir.path(), endpoint).await;
+        let (_, fid) = crate::fsutil::inspect_local_folder(&local).unwrap();
+        let mut dl_job = job(&local);
+        dl_job.config.profile_id = profile.id.clone();
+        dl_job.profile_identity = profile.cache_identity();
+        dl_job.folder_identity = Some(fid);
+        dl_job.config.direction = SyncDirection::Download;
+        dl_job.config.options.skip_existing = false;
+        dl_job.config.allow_replacement = true;
+        dl_job.reserve(0).unwrap();
+
+        let prepared = prepare(
+            &dl_job,
+            &profiles,
+            &s3,
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.unverified_skipped, 1);
+        assert_eq!(prepared.archived_skipped, 1);
+        assert_eq!(prepared.jobs.len(), 2);
+        assert!(prepared.jobs.iter().all(
+            |j| matches!(j.transfer_type, TransferType::Download) && j.download_sync.is_some()
+        ));
+        let keys: Vec<_> = prepared.jobs.iter().map(|j| j.key.as_str()).collect();
+        assert_eq!(keys, vec!["backup/changed.txt", "backup/new.txt"]);
+        assert_eq!(server.await.unwrap().len(), 4);
     }
 }

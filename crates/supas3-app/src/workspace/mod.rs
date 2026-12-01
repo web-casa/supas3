@@ -19,6 +19,10 @@ mod tests;
 
 use crate::app_state::{AppBackend, Connections};
 use crate::backend::default_config_dir;
+use crate::bucket_config_view::BucketConfigKind;
+use crate::command_palette::{
+    CommandPaletteEvent, CommandPaletteView, PaletteCommand, PaletteContext,
+};
 use crate::connection_form::ConnectionForm;
 use crate::details_view::DetailsPanel;
 use crate::entries_table::RowAction;
@@ -77,6 +81,9 @@ pub struct Workspace {
     places_save_task: Option<Task<()>>,
     /// Settings changed since the last write completed (e.g., debounced resize).
     settings_dirty: bool,
+    /// Temporary launch-time viewport clamped to fit a smaller display; kept so
+    /// the initial `WM_SIZE` callback does not overwrite saved default dimensions.
+    clamped_launch_viewport: Option<(u32, u32)>,
     /// Debounced trigger for saving window bounds changes.
     window_bounds_save_task: Option<Task<()>>,
     /// Background writer for `interface.json`.
@@ -149,11 +156,15 @@ pub(crate) const WIDE_WIDTH: f32 = 44.;
 /// its list of buckets.
 fn start_of(profile: &Profile) -> Location {
     match &profile.compat.default_bucket {
-        Some(bucket) => Location::objects(
-            &profile.id,
-            bucket,
-            profile.compat.default_prefix.as_deref().unwrap_or(""),
-        ),
+        Some(bucket) => {
+            let prefix = supas3_core::credentials::normalize_default_prefix(
+                profile.compat.default_prefix.as_deref(),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            Location::objects(&profile.id, bucket, &prefix)
+        }
         None => Location::Buckets {
             profile_id: profile.id.clone(),
         },
@@ -390,6 +401,7 @@ impl Workspace {
             places_dirty: false,
             places_save_task: None,
             settings_dirty: false,
+            clamped_launch_viewport: None,
             window_bounds_save_task: None,
             settings_save_task: None,
             pending_renames: Default::default(),
@@ -573,13 +585,59 @@ impl Workspace {
                 self.show_rename(side, source.clone(), entry.clone(), window, cx);
             }
             PaneEvent::RowActionRequested(RowAction::Sync, source, entry) => {
-                self.show_sync(side, source, Some(&entry.name), window, cx);
+                self.show_sync(side, source, Some(entry), window, cx);
             }
             PaneEvent::RowActionRequested(
                 RowAction::DeleteBucket,
                 Location::Buckets { profile_id },
                 entry,
             ) => self.confirm_delete_bucket(profile_id.clone(), entry.name.clone(), window, cx),
+            PaneEvent::RowActionRequested(
+                RowAction::MultipartUploads,
+                Location::Buckets { profile_id },
+                entry,
+            ) => self.show_multipart_uploads(
+                profile_id.clone(),
+                entry.name.clone(),
+                None,
+                window,
+                cx,
+            ),
+            PaneEvent::RowActionRequested(
+                RowAction::StorageStats,
+                Location::Buckets { profile_id },
+                entry,
+            ) => self.show_storage_stats(
+                profile_id.clone(),
+                entry.name.clone(),
+                String::new(),
+                window,
+                cx,
+            ),
+            PaneEvent::RowActionRequested(
+                RowAction::StorageStats,
+                Location::Objects {
+                    profile_id,
+                    bucket,
+                    prefix,
+                },
+                entry,
+            ) => {
+                let folder_prefix = entry.prefix.clone().unwrap_or_else(|| {
+                    let mut p = format!("{prefix}{}", entry.name);
+                    if !p.ends_with('/') {
+                        p.push('/');
+                    }
+                    p
+                });
+                self.show_storage_stats(
+                    profile_id.clone(),
+                    bucket.clone(),
+                    folder_prefix,
+                    window,
+                    cx,
+                );
+            }
             PaneEvent::RowActionRequested(action, source, entry) => {
                 self.show_file(*action, source, entry, window, cx);
             }
@@ -656,6 +714,179 @@ impl Workspace {
             PaneCommand::Copy => pane.copy_selection(cx),
             PaneCommand::Move => pane.move_selection(cx),
         });
+    }
+
+    /// Opens a new tab in the active pane (`Cmd/Ctrl+T`). Ignored while a modal dialog is open.
+    pub fn new_tab_in_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let side = self.active;
+        let current = self.pane(side).read(cx).location().clone();
+        self.pane(side)
+            .clone()
+            .update(cx, |pane, cx| pane.add_tab(current, window, cx));
+        self.remember_layout(side, cx);
+    }
+
+    /// Focuses the location / address bar in the active pane (`Cmd/Ctrl+L`).
+    pub fn focus_active_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let side = self.active;
+        self.pane(side)
+            .clone()
+            .update(cx, |pane, cx| pane.focus_location(window, cx));
+    }
+
+    /// Opens the global prefix search dialog on the active pane (`Cmd/Ctrl+Shift+F`).
+    pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let side = self.active;
+        let location = self.pane(side).read(cx).location().clone();
+        if matches!(location, Location::Objects { .. }) {
+            self.show_search(side, location, String::new(), window, cx);
+        } else {
+            Self::notify(
+                NotificationType::Info,
+                t!("search.objects_only").into_owned(),
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Opens the unified Settings dialog (`Cmd/Ctrl+,`).
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(0, window, cx);
+    }
+
+    /// Opens the modal global Command Palette (`Cmd/Ctrl+K`).
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let active_location = self.pane(self.active).read(cx).location().clone();
+        let connections_ref = self.connections.read(cx);
+        let connections: Vec<(String, Location)> = connections_ref
+            .profiles()
+            .iter()
+            .map(|p| (p.name.clone(), start_of(p)))
+            .collect();
+        let places = self.places.read(cx);
+        let describe_place = |loc: &Location| -> String {
+            let conn = loc
+                .profile_id()
+                .map(|id| connections_ref.name_of(id))
+                .unwrap_or_default();
+            crate::places::full_name(loc, &conn)
+        };
+        let favorites: Vec<(String, Location)> = places
+            .favorites
+            .iter()
+            .map(|loc| (describe_place(loc), loc.clone()))
+            .collect();
+        let recent: Vec<(String, Location)> = places
+            .recent
+            .iter()
+            .filter(|loc| !places.favorites.contains(loc))
+            .take(5)
+            .map(|loc| (describe_place(loc), loc.clone()))
+            .collect();
+        let ctx = PaletteContext {
+            connections,
+            favorites,
+            recent,
+            active_location,
+        };
+        let palette = cx.new(|cx| CommandPaletteView::new(ctx, window, cx));
+        cx.subscribe_in(
+            &palette,
+            window,
+            |workspace, _, event: &CommandPaletteEvent, window, cx| {
+                let CommandPaletteEvent::Run(cmd) = event;
+                let cmd = cmd.clone();
+                window.close_dialog(cx);
+                workspace.execute_palette_command(cmd, window, cx);
+            },
+        )
+        .detach();
+        let width = rems(36.).to_pixels(window.rem_size());
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(t!("palette.title").into_owned())
+                .width(width)
+                .on_ok(|_, _, _| false)
+                .child(palette.clone())
+        });
+    }
+
+    fn execute_palette_command(
+        &mut self,
+        cmd: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let side = self.active;
+        let loc = self.pane(side).read(cx).location().clone();
+        match cmd {
+            PaletteCommand::OpenLocation(target) => self.open_in_active(target, cx),
+            PaletteCommand::NewTab => self.new_tab_in_active(window, cx),
+            PaletteCommand::FocusLocation => self.focus_active_location(window, cx),
+            PaletteCommand::NewFolder => self.pane_command(PaneCommand::NewFolder, window, cx),
+            PaletteCommand::UploadFiles => self.prompt_upload(loc, false, window, cx),
+            PaletteCommand::UploadFolder => self.prompt_upload(loc, true, window, cx),
+            PaletteCommand::GlobalSearch => self.open_global_search(window, cx),
+            PaletteCommand::OpenMultipartUploads {
+                profile_id,
+                bucket,
+                prefix,
+            } => self.show_multipart_uploads(profile_id, bucket, prefix, window, cx),
+            PaletteCommand::OpenStorageStats {
+                profile_id,
+                bucket,
+                prefix,
+            } => self.show_storage_stats(profile_id, bucket, prefix, window, cx),
+            PaletteCommand::EditPolicy { profile_id, bucket } => {
+                self.show_policy(profile_id, bucket, window, cx)
+            }
+            PaletteCommand::EditCors { profile_id, bucket } => {
+                self.show_bucket_config(profile_id, bucket, BucketConfigKind::Cors, window, cx)
+            }
+            PaletteCommand::EditLifecycle { profile_id, bucket } => {
+                self.show_bucket_config(profile_id, bucket, BucketConfigKind::Lifecycle, window, cx)
+            }
+            PaletteCommand::EditEncryption { profile_id, bucket } => {
+                self.show_bucket_encryption(profile_id, bucket, window, cx)
+            }
+            PaletteCommand::EditPublicAccessBlock { profile_id, bucket } => {
+                self.show_public_access_block(profile_id, bucket, window, cx)
+            }
+            PaletteCommand::EditBucketObjectLock { profile_id, bucket } => {
+                self.show_bucket_object_lock(profile_id, bucket, window, cx)
+            }
+            PaletteCommand::AddConnection => self.show_form(None, window, cx),
+            PaletteCommand::FocusTaskCenter => {
+                let focus = self.task_center.read(cx).focus_handle();
+                window.focus(&focus, cx);
+            }
+            PaletteCommand::OpenScheduledJobs => self.show_jobs(window, cx),
+            PaletteCommand::ExportConfig => self.show_export_config(window, cx),
+            PaletteCommand::ImportConfig => self.start_import_config(window, cx),
+            PaletteCommand::OpenSettings => self.show_settings(0, window, cx),
+            PaletteCommand::ToggleSidebar => self.toggle_sidebar(window, cx),
+            PaletteCommand::ToggleDetails => self.toggle_details(window, cx),
+            PaletteCommand::ToggleTheme => {
+                let next = match self.settings.appearance {
+                    Appearance::Dark => Appearance::Light,
+                    Appearance::Light | Appearance::System => Appearance::Dark,
+                };
+                self.change_settings(move |s| s.appearance = next, window, cx);
+            }
+        }
     }
 
     fn render_pane(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {

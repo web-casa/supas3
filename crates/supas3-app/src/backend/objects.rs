@@ -12,7 +12,7 @@ use std::sync::{
 use supas3_core::commands::objects::BatchPresignedResult;
 use supas3_core::commands::operations::{
     BatchPropertyEdit, BatchPropertyOutcome, ObjectMetadata, ObjectPermissions, ObjectTag,
-    ObjectTags, SeenProperties,
+    ObjectTags, RestoreObjectOutcome, RestoreTier, SeenProperties,
 };
 use supas3_core::commands::preview::{ObjectSlice, MAX_HEAD_TAIL_WINDOW};
 use supas3_core::commands::{objects, operations, preview, urls, versions};
@@ -884,6 +884,77 @@ impl Requests {
                     core.s3(),
                     core.transfers(),
                     core.app(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Reads one pinned object version as bounded UTF-8 text (`<= 2 MiB`) for
+    /// version diffing.
+    pub async fn object_version_text(
+        &self,
+        object: ObjectRef,
+        version_id: String,
+    ) -> Result<supas3_core::commands::versions::ObjectVersionText, String> {
+        self.run(move |core| async move {
+            let ObjectRef {
+                profile_id,
+                bucket,
+                key,
+            } = object;
+            with_profile(
+                profile_id.clone(),
+                versions::get_object_version_content(
+                    bucket,
+                    None,
+                    key,
+                    version_id,
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    /// Initiates or extends an archive restore (`RestoreObject`) for an archived
+    /// object (or one of its specific versions).
+    pub async fn restore_archived_object(
+        &self,
+        object: ObjectRef,
+        version_id: Option<String>,
+        days: Option<i32>,
+        tier: Option<RestoreTier>,
+        storage_class_hint: Option<String>,
+        archive_status_hint: Option<String>,
+    ) -> Result<RestoreObjectOutcome, String> {
+        self.run(move |core| async move {
+            let ObjectRef {
+                profile_id,
+                bucket,
+                key,
+            } = object;
+            let region = bucket_region(&core, &profile_id, &bucket).await;
+            with_profile(
+                profile_id.clone(),
+                operations::restore_archived_object(
+                    bucket,
+                    Some(region),
+                    key,
+                    version_id,
+                    days,
+                    tier,
+                    storage_class_hint,
+                    archive_status_hint,
+                    profile_id,
+                    core.profiles(),
+                    core.s3(),
                 ),
             )
             .await

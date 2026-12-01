@@ -5,6 +5,7 @@ mod copy_move;
 mod crud;
 mod permissions;
 mod properties;
+mod restore;
 mod tags;
 
 pub use batch_properties::{
@@ -17,10 +18,18 @@ pub use permissions::{
     get_object_permissions, set_object_permissions, ObjectAclGrant, ObjectPermissions,
     SetObjectPermissionsResult,
 };
+pub(crate) use properties::{
+    classify_archive_read_error, ensure_head_object_readable_for_read,
+    storage_class_may_be_archived,
+};
 pub use properties::{
     classify_archive_state, classify_archive_state_now, get_object_metadata,
     normalize_storage_class, set_object_content_type, set_object_metadata,
     set_object_storage_class, validate_storage_class, ArchiveState, ObjectMetadata, SeenProperties,
+};
+pub use restore::{
+    restore_archived_object, restore_constraints, RestoreConstraints, RestoreObjectOutcome,
+    RestoreOutcomeStatus, RestoreTier,
 };
 pub use tags::{
     delete_object_tags, get_object_tags, put_object_tags, validate_object_tags, ObjectTag,

@@ -310,6 +310,14 @@ impl TransferManager {
             Some(kept) => crate::transfer::resume::plan_of(file_size, kept.part_size),
             None => plan,
         };
+        let _pending_create = if resumed.is_none() {
+            Some(
+                self.upload_registry
+                    .begin_create(&job.profile_id, &job.bucket, &job.key),
+            )
+        } else {
+            None
+        };
         let upload_id = match &resumed {
             Some(kept) => kept.upload_id.clone(),
             None => {
@@ -397,7 +405,16 @@ impl TransferManager {
                 upload_id
             }
         };
-        let mut guard = MultipartUploadGuard::new(client.clone(), &job.bucket, &job.key, upload_id);
+        let mut guard = MultipartUploadGuard::with_tracking(
+            client.clone(),
+            &job.bucket,
+            &job.key,
+            upload_id,
+            &self.upload_registry,
+            &job.profile_id,
+            Some(job.id.clone()),
+        );
+        drop(_pending_create);
         let kept_parts = resumed.map(|kept| kept.parts).unwrap_or_default();
         let mut completed_map: std::collections::BTreeMap<i32, crate::transfer::resume::DonePart> =
             kept_parts

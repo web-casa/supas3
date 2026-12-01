@@ -109,6 +109,16 @@ pub fn validate_storage_class(value: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Returns true when a storage class reported by `ListObjects` may require an
+/// archive restore check via `HeadObject` (either an archived tier or
+/// `INTELLIGENT_TIERING`, whose `x-amz-archive-status` is only returned on HEAD).
+pub(crate) fn storage_class_may_be_archived(storage_class: Option<&str>) -> bool {
+    let Some(raw) = storage_class.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    is_archived_storage_class(Some(raw)) || normalize_class_token(raw) == "intelligenttiering"
+}
+
 fn is_archived_storage_class(storage_class: Option<&str>) -> bool {
     let Some(raw) = storage_class.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -243,6 +253,80 @@ pub fn classify_archive_state_now(
     classify_archive_state(storage_class, archive_status, restore_status, Utc::now())
 }
 
+/// Checks whether a `HeadObject` response indicates that an object's bytes are
+/// currently readable for read/download/preview/copy workflows.
+///
+/// Unlike destructive in-place property edits (which fail closed on
+/// [`ArchiveState::Unknown`]), read paths block confirmed unreadable states
+/// (`Archived`, `Restoring`, `RestoreExpired`) with [`AppError::ArchiveBlocked`]
+/// while allowing `Unknown` to proceed so non-standard provider restore headers
+/// fall through to the authoritative [`classify_archive_read_error`] guard.
+pub(crate) fn ensure_head_object_readable_for_read(
+    storage_class: Option<&str>,
+    archive_status: Option<&str>,
+    restore_status: Option<&str>,
+    action_label: &str,
+) -> Result<()> {
+    match classify_archive_state_now(storage_class, archive_status, restore_status) {
+        ArchiveState::NotArchived | ArchiveState::Restored { .. } | ArchiveState::Unknown(_) => {
+            Ok(())
+        }
+        ArchiveState::Archived => Err(AppError::ArchiveBlocked(format!(
+            "Cannot {action_label}: this object is in an archive storage class and has not been restored yet. Restore (unfreeze) it first."
+        ))),
+        ArchiveState::Restoring => Err(AppError::ArchiveBlocked(format!(
+            "Cannot {action_label}: this archived object is currently being restored. Wait until the restore completes."
+        ))),
+        ArchiveState::RestoreExpired { expired_at } => Err(AppError::ArchiveBlocked(format!(
+            "Cannot {action_label}: the temporary restored copy expired at {expired_at}. Restore (unfreeze) it again."
+        ))),
+    }
+}
+
+/// Inspects an S3 `GetObject` / `CopyObject` / `UploadPartCopy` SDK error and
+/// maps archive-state refusals (`InvalidObjectState` or archive-restore 403
+/// messages) to [`AppError::ArchiveBlocked`].
+///
+/// Always run this BEFORE bucket region-discovery retries so archived objects
+/// never trigger useless `GetBucketLocation` calls and `GetObject`-only IAM
+/// accounts still receive an actionable restore prompt.
+pub(crate) fn classify_archive_read_error<E>(
+    error: &aws_sdk_s3::error::SdkError<E>,
+) -> Option<AppError>
+where
+    E: ProvideErrorMetadata,
+{
+    let code = error
+        .as_service_error()
+        .and_then(|service| service.code())
+        .unwrap_or_default();
+    if code.eq_ignore_ascii_case("InvalidObjectState") {
+        return Some(AppError::ArchiveBlocked(
+            "This object is in an archive storage class and is not currently readable. Restore (unfreeze) it first and wait for the restore to complete."
+                .into(),
+        ));
+    }
+    let status = error.raw_response().map(|raw| raw.status().as_u16());
+    let message = error
+        .as_service_error()
+        .and_then(|service| service.message())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if status == Some(403)
+        && (message.contains("invalidobjectstate")
+            || message.contains("not valid for the object's storage class")
+            || message.contains("must be restored")
+            || message.contains("restore object first")
+            || message.contains("is archived"))
+    {
+        return Some(AppError::ArchiveBlocked(
+            "This object is in an archive storage class and is not currently readable. Restore (unfreeze) it first and wait for the restore to complete."
+                .into(),
+        ));
+    }
+    None
+}
+
 pub(in crate::commands) async fn save_object_text(
     client: &Client,
     bucket: &str,
@@ -341,12 +425,22 @@ pub(in crate::commands) async fn save_object_text(
         Err(refusal) => return Err(refusal.into()),
     }
     let bytes = content.into_bytes();
+    let content_md5 = {
+        use md5::Digest as _;
+        aws_smithy_types::base64::encode(md5::Md5::digest(&bytes))
+    };
+    let (active_lock_mode, active_retain_until) =
+        crate::transfer::sync::active_object_lock_retention(
+            head.object_lock_mode.as_ref(),
+            head.object_lock_retain_until_date,
+        );
     let build_request = |acl: Option<&CopyAclHeaders>| {
         let mut request = client
             .put_object()
             .bucket(bucket)
             .key(key)
             .if_match(expected_etag)
+            .content_md5(content_md5.clone())
             .body(aws_sdk_s3::primitives::ByteStream::from(bytes.clone()))
             .set_content_type(head.content_type.clone())
             .set_cache_control(head.cache_control.clone())
@@ -361,8 +455,8 @@ pub(in crate::commands) async fn save_object_text(
             .set_server_side_encryption(head.server_side_encryption.clone())
             .set_ssekms_key_id(head.ssekms_key_id.clone())
             .set_bucket_key_enabled(head.bucket_key_enabled)
-            .set_object_lock_mode(head.object_lock_mode.clone())
-            .set_object_lock_retain_until_date(head.object_lock_retain_until_date)
+            .set_object_lock_mode(active_lock_mode.clone())
+            .set_object_lock_retain_until_date(active_retain_until)
             .set_object_lock_legal_hold_status(head.object_lock_legal_hold_status.clone())
             .set_tagging(tags.clone());
         #[allow(deprecated)]
@@ -810,8 +904,20 @@ pub(super) async fn replace_in_place_with_client(
             .set_server_side_encryption(head.server_side_encryption.clone())
             .set_ssekms_key_id(head.ssekms_key_id.clone())
             .set_bucket_key_enabled(head.bucket_key_enabled)
-            .set_object_lock_mode(head.object_lock_mode.clone())
-            .set_object_lock_retain_until_date(head.object_lock_retain_until_date)
+            .set_object_lock_mode({
+                let (m, _) = crate::transfer::sync::active_object_lock_retention(
+                    head.object_lock_mode.as_ref(),
+                    head.object_lock_retain_until_date,
+                );
+                m
+            })
+            .set_object_lock_retain_until_date({
+                let (_, u) = crate::transfer::sync::active_object_lock_retention(
+                    head.object_lock_mode.as_ref(),
+                    head.object_lock_retain_until_date,
+                );
+                u
+            })
             .set_object_lock_legal_hold_status(head.object_lock_legal_hold_status.clone());
 
         if enforces_dest_if_match {
@@ -903,6 +1009,15 @@ pub struct ObjectMetadata {
     /// Intelligent-Tiering archive tier (`ARCHIVE_ACCESS`, `DEEP_ARCHIVE_ACCESS`, etc.).
     #[serde(default)]
     pub archive_status: Option<String>,
+    /// Object Lock retention mode (`GOVERNANCE` or `COMPLIANCE`) from `HeadObject`.
+    #[serde(default)]
+    pub object_lock_mode: Option<String>,
+    /// Object Lock retain-until timestamp (RFC 3339 / ISO-8601 UTC) from `HeadObject`.
+    #[serde(default)]
+    pub object_lock_retain_until_date: Option<String>,
+    /// Object Lock Legal Hold status (`ON` or `OFF`) from `HeadObject`.
+    #[serde(default)]
+    pub object_lock_legal_hold_status: Option<String>,
 }
 
 pub async fn get_object_metadata(
@@ -978,6 +1093,14 @@ pub async fn get_object_metadata(
         version_id: output.version_id,
         restore_status: output.restore,
         archive_status: output.archive_status.map(|s| s.as_str().to_string()),
+        object_lock_mode: output.object_lock_mode.map(|m| m.as_str().to_string()),
+        object_lock_retain_until_date: output.object_lock_retain_until_date.map(|d| {
+            d.fmt(aws_smithy_types::date_time::Format::DateTime)
+                .unwrap_or_else(|_| d.to_string())
+        }),
+        object_lock_legal_hold_status: output
+            .object_lock_legal_hold_status
+            .map(|s| s.as_str().to_string()),
     })
 }
 
@@ -1311,5 +1434,72 @@ mod tests {
         assert!(reqs[2].starts_with("HEAD "));
         assert_eq!(header(&reqs[3], "if-match"), None);
         assert_eq!(header(&reqs[3], "x-amz-storage-class"), Some("IA"));
+    }
+
+    #[test]
+    fn oss_semicolon_restore_header_and_read_guard_policies_work() {
+        let now = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let state = classify_archive_state(
+            Some("Archive"),
+            None,
+            Some("ongoing-request=\"false\"; expiry-date=\"Thu, 01 Jan 2099 00:00:00 GMT\""),
+            now,
+        );
+        assert!(matches!(state, ArchiveState::Restored { .. }));
+        assert!(state.is_readable());
+
+        // Confirmed archived / restoring / expired -> ArchiveBlocked on read paths
+        assert!(matches!(
+            ensure_head_object_readable_for_read(Some("GLACIER"), None, None, "download"),
+            Err(AppError::ArchiveBlocked(_))
+        ));
+        assert!(matches!(
+            ensure_head_object_readable_for_read(
+                Some("GLACIER"),
+                None,
+                Some("ongoing-request=\"true\""),
+                "preview",
+            ),
+            Err(AppError::ArchiveBlocked(_))
+        ));
+        assert!(matches!(
+            ensure_head_object_readable_for_read(
+                Some("GLACIER"),
+                None,
+                Some("ongoing-request=\"false\", expiry-date=\"Wed, 01 Jan 2020 00:00:00 GMT\""),
+                "copy",
+            ),
+            Err(AppError::ArchiveBlocked(_))
+        ));
+        // Unknown restore header allows read path to attempt GET (fallback to InvalidObjectState error mapping)
+        assert!(ensure_head_object_readable_for_read(
+            Some("GLACIER"),
+            None,
+            Some("custom-nonstandard-token"),
+            "download",
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn invalid_object_state_get_error_maps_to_archive_blocked() {
+        let (endpoint, _server) = scripted_endpoint(vec![response(
+            403,
+            "",
+            "<Error><Code>InvalidObjectState</Code><Message>The operation is not valid for the object's storage class</Message></Error>",
+        )])
+        .await;
+        let client = test_client(&endpoint, None);
+        let err = client
+            .get_object()
+            .bucket("b")
+            .key("archived.bin")
+            .send()
+            .await
+            .unwrap_err();
+        let mapped = classify_archive_read_error(&err);
+        assert!(matches!(mapped, Some(AppError::ArchiveBlocked(_))));
     }
 }

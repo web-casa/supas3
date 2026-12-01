@@ -42,11 +42,11 @@ fn text_preview_size_error(actual_bytes: Option<u64>, max_bytes: u64) -> crate::
     crate::error::AppError::InvalidContent(message)
 }
 
-fn preview_chunk_fits(current_bytes: usize, chunk_bytes: usize, max_bytes: u64) -> bool {
+pub(crate) fn preview_chunk_fits(current_bytes: usize, chunk_bytes: usize, max_bytes: u64) -> bool {
     (chunk_bytes as u64) <= max_bytes.saturating_sub(current_bytes as u64)
 }
 
-fn is_likely_binary_text_mismatch(bytes: &[u8]) -> bool {
+pub(crate) fn is_likely_binary_text_mismatch(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
@@ -1215,6 +1215,9 @@ pub async fn get_object_content(
     let response = match result {
         Ok(res) => res,
         Err(err) => {
+            if let Some(archive_err) = super::operations::classify_archive_read_error(&err) {
+                return Err(archive_err);
+            }
             log::warn!(
                 "get_object_content failed, attempting region discovery: {}",
                 err
@@ -1245,6 +1248,11 @@ pub async fn get_object_content(
                     .send()
                     .await
                     .map_err(|e| {
+                        if let Some(archive_err) =
+                            super::operations::classify_archive_read_error(&e)
+                        {
+                            return archive_err;
+                        }
                         crate::error::AppError::S3Error(format!("Retry get content failed: {}", e))
                     })?
             } else {

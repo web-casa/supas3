@@ -6,10 +6,12 @@ use crate::app_state::AppBackend;
 use crate::error_details::ErrorDetails;
 use crate::listing::{format_modified, format_size};
 use crate::object_actions::{
-    can_delete_version, can_download_version, can_restore, short_version_id, version_delete_note,
-    versioning_key, ObjectRef,
+    can_delete_version, can_download_version, can_restore, content_kind, short_version_id,
+    version_delete_note, versioning_key, ContentKind, ObjectRef,
 };
+use crate::version_diff_view::DiffVersionMeta;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
@@ -28,11 +30,34 @@ enum Confirm {
     Delete,
 }
 
+pub enum VersionsViewEvent {
+    /// User asked to unfreeze an archived version (closes versions dialog and
+    /// opens the provider-aware archive restore dialog).
+    UnfreezeVersion {
+        object: ObjectRef,
+        version_id: String,
+    },
+    /// User asked to inspect or update Object Lock retention / Legal Hold for a version.
+    ManageObjectLock {
+        object: ObjectRef,
+        version_id: String,
+    },
+    /// Compare two pinned data versions as UTF-8 text (`side_a` = base, `side_b` = target).
+    CompareVersions {
+        object: ObjectRef,
+        side_a: DiffVersionMeta,
+        side_b: DiffVersionMeta,
+    },
+}
+
 pub struct VersionsView {
     object: ObjectRef,
+    text_diffable: bool,
     /// The bucket's versioning status as the service reports it.
     versioning: Option<String>,
     versions: Vec<Version>,
+    /// Up to 2 selected version IDs for arbitrary pair diffing.
+    selected_for_diff: Vec<String>,
     next: Option<Cursor>,
     loading: bool,
     error: Option<String>,
@@ -44,12 +69,20 @@ pub struct VersionsView {
     generation: u64,
 }
 
+impl EventEmitter<VersionsViewEvent> for VersionsView {}
+
 impl VersionsView {
     pub fn new(object: ObjectRef, cx: &mut Context<Self>) -> Self {
+        let text_diffable = matches!(
+            content_kind(&object.key),
+            ContentKind::Text | ContentKind::Svg
+        );
         let mut view = Self {
             object,
+            text_diffable,
             versioning: None,
             versions: Vec::new(),
+            selected_for_diff: Vec::new(),
             next: None,
             loading: false,
             error: None,
@@ -64,6 +97,7 @@ impl VersionsView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.versions.clear();
+        self.selected_for_diff.clear();
         self.next = None;
         self.confirming = None;
         self.load(None, cx);
@@ -108,6 +142,67 @@ impl VersionsView {
             .iter()
             .find(|version| version.is_latest)
             .map(|version| version.version_id.as_str())
+    }
+
+    fn current_data_version(&self) -> Option<&Version> {
+        self.versions
+            .iter()
+            .find(|version| version.is_latest && !version.is_delete_marker)
+    }
+
+    fn toggle_diff_selection(&mut self, version_id: String, checked: bool, cx: &mut Context<Self>) {
+        if checked {
+            if self.selected_for_diff.len() < 2
+                && !self.selected_for_diff.iter().any(|v| v == &version_id)
+            {
+                self.selected_for_diff.push(version_id);
+                cx.notify();
+            }
+        } else {
+            self.selected_for_diff.retain(|v| v != &version_id);
+            cx.notify();
+        }
+    }
+
+    fn compare_selected_pair(&mut self, cx: &mut Context<Self>) {
+        if self.selected_for_diff.len() != 2 {
+            return;
+        }
+        let v0 = &self.selected_for_diff[0];
+        let v1 = &self.selected_for_diff[1];
+        if v0 == v1 {
+            return;
+        }
+        let pos0 = self
+            .versions
+            .iter()
+            .position(|v| &v.version_id == v0 && !v.is_delete_marker);
+        let pos1 = self
+            .versions
+            .iter()
+            .position(|v| &v.version_id == v1 && !v.is_delete_marker);
+        let (Some(i0), Some(i1)) = (pos0, pos1) else {
+            return;
+        };
+        // `self.versions` is ordered newest-first, so the larger index is the older base version!
+        let (older, newer) = if i0 > i1 {
+            (&self.versions[i0], &self.versions[i1])
+        } else {
+            (&self.versions[i1], &self.versions[i0])
+        };
+        cx.emit(VersionsViewEvent::CompareVersions {
+            object: self.object.clone(),
+            side_a: DiffVersionMeta {
+                version_id: older.version_id.clone(),
+                modified: older.modified.clone(),
+                size: older.size,
+            },
+            side_b: DiffVersionMeta {
+                version_id: newer.version_id.clone(),
+                modified: newer.modified.clone(),
+                size: newer.size,
+            },
+        });
     }
 
     fn restore(&mut self, version_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,6 +396,24 @@ impl VersionsView {
             .map(format_modified)
             .unwrap_or_default();
         let mono = cx.theme().mono_font_family.clone();
+        let max_diff = supas3_core::commands::versions::MAX_VERSION_DIFF_BYTES;
+        let fits_diff_limit = version.size.is_none_or(|sz| sz <= max_diff);
+        let diff_selectable = self.text_diffable && !version.is_delete_marker;
+        let is_selected_for_diff = diff_selectable
+            && fits_diff_limit
+            && self
+                .selected_for_diff
+                .iter()
+                .any(|selected| selected == &id);
+        let disable_diff_check =
+            !fits_diff_limit || (!is_selected_for_diff && self.selected_for_diff.len() >= 2);
+        let current_data = self.current_data_version().cloned();
+        let can_quick_compare_current = diff_selectable
+            && fits_diff_limit
+            && !version.is_latest
+            && current_data.as_ref().is_some_and(|curr| {
+                curr.version_id != id && curr.size.is_none_or(|sz| sz <= max_diff)
+            });
         v_flex()
             .w_full()
             .px_2()
@@ -312,7 +425,19 @@ impl VersionsView {
                 h_flex()
                     .w_full()
                     .gap_3()
+                    .items_center()
                     .text_sm()
+                    .when(diff_selectable, |this| {
+                        let vid = id.clone();
+                        this.child(
+                            Checkbox::new(("diff-check", index))
+                                .checked(is_selected_for_diff)
+                                .disabled(self.restoring || disable_diff_check)
+                                .on_change(cx.listener(move |view, checked: &bool, _, cx| {
+                                    view.toggle_diff_selection(vid.clone(), *checked, cx);
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .w(rems(11.))
@@ -353,6 +478,34 @@ impl VersionsView {
                                 .child(t!("versions.delete_marker").into_owned()),
                         )
                     })
+                    .when(can_quick_compare_current && confirming.is_none(), |this| {
+                        let obj = self.object.clone();
+                        let older = DiffVersionMeta {
+                            version_id: version.version_id.clone(),
+                            modified: version.modified.clone(),
+                            size: version.size,
+                        };
+                        let curr = current_data.unwrap();
+                        let newer = DiffVersionMeta {
+                            version_id: curr.version_id,
+                            modified: curr.modified,
+                            size: curr.size,
+                        };
+                        this.child(
+                            Button::new(("diff-with-current", index))
+                                .ghost()
+                                .xsmall()
+                                .label(t!("versions.compare_with_current").into_owned())
+                                .disabled(self.restoring)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(VersionsViewEvent::CompareVersions {
+                                        object: obj.clone(),
+                                        side_a: older.clone(),
+                                        side_b: newer.clone(),
+                                    });
+                                })),
+                        )
+                    })
                     .when(downloadable && confirming.is_none(), |this| {
                         let version = version.clone();
                         this.child(
@@ -365,6 +518,43 @@ impl VersionsView {
                                 })),
                         )
                     })
+                    .when(!version.is_delete_marker && confirming.is_none(), |this| {
+                        let obj = self.object.clone();
+                        let vid = id.clone();
+                        this.child(
+                            Button::new(("unfreeze-version", index))
+                                .ghost()
+                                .xsmall()
+                                .label(t!("versions.unfreeze_ellipsis").into_owned())
+                                .disabled(self.restoring)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(VersionsViewEvent::UnfreezeVersion {
+                                        object: obj.clone(),
+                                        version_id: vid.clone(),
+                                    });
+                                })),
+                        )
+                    })
+                    .when(
+                        !version.is_delete_marker && id != "null" && confirming.is_none(),
+                        |this| {
+                            let obj = self.object.clone();
+                            let vid = id.clone();
+                            this.child(
+                                Button::new(("lock-version", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t!("versions.lock").into_owned())
+                                    .disabled(self.restoring)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(VersionsViewEvent::ManageObjectLock {
+                                            object: obj.clone(),
+                                            version_id: vid.clone(),
+                                        });
+                                    })),
+                            )
+                        },
+                    )
                     .when(restorable && confirming.is_none(), |this| {
                         let id = id.clone();
                         this.child(
@@ -505,7 +695,9 @@ impl Render for VersionsView {
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_color(muted)
                     .truncate()
-                    .child(self.object.display()),
+                    .child(crate::syntax::sanitize_display_label(
+                        &self.object.display(),
+                    )),
             )
             .when_some(status, |this, status| {
                 this.child(div().text_sm().child(status))
@@ -557,7 +749,35 @@ impl Render for VersionsView {
             .child(
                 h_flex()
                     .gap_2()
-                    .justify_end()
+                    .items_center()
+                    .when(self.text_diffable, |this| {
+                        let sel_count = self.selected_for_diff.len();
+                        this.child(
+                            Button::new("compare-selected-versions")
+                                .primary()
+                                .small()
+                                .label(
+                                    t!("versions.compare_selected", count = sel_count).into_owned(),
+                                )
+                                .disabled(sel_count != 2 || self.loading || self.restoring)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.compare_selected_pair(cx);
+                                })),
+                        )
+                        .when(sel_count > 0, |this| {
+                            this.child(
+                                Button::new("clear-diff-selection")
+                                    .ghost()
+                                    .small()
+                                    .label(t!("versions.clear_selection").into_owned())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.selected_for_diff.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                    })
+                    .child(div().flex_1())
                     .child(
                         Button::new("reload-versions")
                             .ghost()
@@ -572,5 +792,89 @@ impl Render for VersionsView {
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VersionsView, VersionsViewEvent};
+    use crate::object_actions::ObjectRef;
+    use gpui_kit::{open_window, AppContext as _, TestAppContext, WindowOptions};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use supas3_core::s3::versions::Version;
+
+    fn sample_version(version_id: &str, is_latest: bool, is_delete_marker: bool) -> Version {
+        Version {
+            version_id: version_id.to_string(),
+            is_latest,
+            is_delete_marker,
+            modified: Some(format!("t-{version_id}")),
+            size: if is_delete_marker { None } else { Some(42) },
+            etag: Some(format!("\"etag-{version_id}\"")),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn diff_selection_caps_at_two_orders_older_to_newer_and_resets_on_reload(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let obj = ObjectRef {
+            profile_id: "p1".to_string(),
+            bucket: "bucket".to_string(),
+            key: "config/app.json".to_string(),
+        };
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, view) = cx.update(|cx| {
+            open_window(WindowOptions::default(), cx, |_, cx| {
+                let view = cx.new(|cx| VersionsView::new(obj.clone(), cx));
+                let events_sub = events.clone();
+                cx.subscribe(&view, move |_, event: &VersionsViewEvent, _| {
+                    if let VersionsViewEvent::CompareVersions { side_a, side_b, .. } = event {
+                        events_sub
+                            .borrow_mut()
+                            .push((side_a.version_id.clone(), side_b.version_id.clone()));
+                    }
+                })
+                .detach();
+                view
+            })
+            .unwrap()
+        });
+
+        view.update(cx, |v, cx| {
+            // Ordered newest-first: v3 (latest), dm2 (delete marker), v1 (older), v0 (oldest)
+            v.versions = vec![
+                sample_version("v3", true, false),
+                sample_version("dm2", false, true),
+                sample_version("v1", false, false),
+                sample_version("v0", false, false),
+            ];
+
+            // Select newest first ("v3"), then oldest ("v0"), then try selecting third ("v1")
+            v.toggle_diff_selection("v3".to_string(), true, cx);
+            v.toggle_diff_selection("v3".to_string(), true, cx); // duplicate ignored
+            v.toggle_diff_selection("v0".to_string(), true, cx);
+            v.toggle_diff_selection("v1".to_string(), true, cx); // capped at 2
+            assert_eq!(v.selected_for_diff, vec!["v3", "v0"]);
+
+            // Compare Selected must order older ("v0") -> newer ("v3") even though v3 was clicked first
+            v.compare_selected_pair(cx);
+
+            // Delete markers cannot be compared even if injected into selection
+            v.selected_for_diff = vec!["v3".to_string(), "dm2".to_string()];
+            v.compare_selected_pair(cx);
+
+            // Reload clears stale selection
+            v.reload(cx);
+            assert!(v.selected_for_diff.is_empty());
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[("v0".to_string(), "v3".to_string())]
+        );
     }
 }

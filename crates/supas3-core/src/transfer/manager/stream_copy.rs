@@ -304,10 +304,12 @@ impl TransferManager {
         .await?
         .map_err(|_| AppError::S3Error("Reading the source timed out.".into()))?
         .map_err(|error| {
-            AppError::S3Error(format!(
-                "Cannot read source object: {}",
-                DisplayErrorContext(&error)
-            ))
+            crate::commands::operations::classify_archive_read_error(&error).unwrap_or_else(|| {
+                AppError::S3Error(format!(
+                    "Cannot read source object: {}",
+                    DisplayErrorContext(&error)
+                ))
+            })
         })?;
 
         if !output
@@ -457,10 +459,12 @@ impl TransferManager {
         .await?
         .map_err(|_| AppError::S3Error("Reading the source timed out.".into()))?
         .map_err(|error| {
-            AppError::S3Error(format!(
-                "Cannot read source object: {}",
-                DisplayErrorContext(&error)
-            ))
+            crate::commands::operations::classify_archive_read_error(&error).unwrap_or_else(|| {
+                AppError::S3Error(format!(
+                    "Cannot read source object: {}",
+                    DisplayErrorContext(&error)
+                ))
+            })
         })?;
 
         if source
@@ -520,6 +524,9 @@ impl TransferManager {
         //    if cancellation arrives while the request is already in flight,
         //    wait briefly to observe any server-created `upload_id` and abort it.
         self.ensure_multipart_job_active(&job.id).await?;
+        let _pending_create =
+            self.upload_registry
+                .begin_create(&job.profile_id, &job.bucket, &job.key);
         let create_build = |include_acl: bool| {
             let req = crate::transfer::sync::apply_multipart(
                 destination_client
@@ -602,8 +609,16 @@ impl TransferManager {
             })?
             .to_string();
 
-        let mut guard =
-            MultipartUploadGuard::new(destination_client.clone(), &job.bucket, &job.key, upload_id);
+        let mut guard = MultipartUploadGuard::with_tracking(
+            destination_client.clone(),
+            &job.bucket,
+            &job.key,
+            upload_id,
+            &self.upload_registry,
+            &job.profile_id,
+            Some(job.id.clone()),
+        );
+        drop(_pending_create);
 
         if let Err(err) = self.ensure_multipart_job_active(&job.id).await {
             let _ = guard.abort().await;

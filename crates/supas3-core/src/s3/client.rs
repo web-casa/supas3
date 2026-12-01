@@ -69,6 +69,8 @@ fn write_guard(profile: &Profile) -> crate::credentials::WriteGuard {
 /// Validates compatibility invariants for a profile before saving or building
 /// an S3 client.
 pub fn validate_profile_compat(profile: &Profile) -> Result<()> {
+    crate::credentials::normalize_default_prefix(profile.compat.default_prefix.as_deref())
+        .map_err(AppError::ConfigError)?;
     if profile.compat.addressing != Addressing::BucketDomain {
         return Ok(());
     }
@@ -177,6 +179,16 @@ fn non_empty_region(region: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Shared AWS SDK config loader injecting the active S3 [`super::network::NetworkRuntime`]
+/// consistently across all four credential branches (covering STS/SSO as well as S3).
+fn base_sdk_loader(network: &super::network::NetworkRuntime) -> Result<aws_config::ConfigLoader> {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    if let Some(http_client) = network.http_client()? {
+        loader = loader.http_client(http_client);
+    }
+    Ok(loader)
+}
+
 /// Build an S3 client for both production operations and connection tests so
 /// profile, endpoint, and compatibility behavior cannot drift between them.
 ///
@@ -184,9 +196,10 @@ fn non_empty_region(region: Option<String>) -> Option<String> {
 /// - `SharedConfig`: `override_region > profile.region > env (AWS_REGION/AWS_DEFAULT_REGION) > ~/.aws/config profile region > "us-east-1"`.
 /// - `Environment`: `override_region > profile.region > env (AWS_REGION/AWS_DEFAULT_REGION) > "us-east-1"`.
 /// - `Manual` / `CustomEndpoint`: `override_region > profile.region > "us-east-1"`.
-pub(crate) async fn load_sdk_config(
+pub(crate) async fn load_sdk_config_with_network(
     profile: &Profile,
     override_region: Option<String>,
+    network: &super::network::NetworkRuntime,
 ) -> Result<aws_config::SdkConfig> {
     crate::credentials::ensure_profile_credentials_ready(profile)?;
     let explicit_region =
@@ -200,9 +213,10 @@ pub(crate) async fn load_sdk_config(
         }
     };
 
+    let base = base_sdk_loader(network)?;
     let config = match &profile.credential_type {
         CredentialType::Environment => {
-            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+            let mut loader = base;
             if let Some(region) = explicit_region {
                 loader = loader.region(Region::new(region));
             }
@@ -220,11 +234,7 @@ pub(crate) async fn load_sdk_config(
                     .build(),
             )
             .or_else(Region::new("us-east-1"));
-            aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .profile_name(name)
-                .region(region_provider)
-                .load()
-                .await
+            base.profile_name(name).region(region_provider).load().await
         }
         CredentialType::Manual {
             access_key_id,
@@ -238,11 +248,7 @@ pub(crate) async fn load_sdk_config(
                 None,
                 "manual",
             );
-            aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(region)
-                .credentials_provider(creds)
-                .load()
-                .await
+            base.region(region).credentials_provider(creds).load().await
         }
         CredentialType::CustomEndpoint {
             access_key_id,
@@ -257,14 +263,19 @@ pub(crate) async fn load_sdk_config(
                 None,
                 "custom_endpoint",
             );
-            aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(region)
-                .credentials_provider(creds)
-                .load()
-                .await
+            base.region(region).credentials_provider(creds).load().await
         }
     };
     Ok(config)
+}
+
+#[cfg(test)]
+pub(crate) async fn load_sdk_config(
+    profile: &Profile,
+    override_region: Option<String>,
+) -> Result<aws_config::SdkConfig> {
+    let default_net = super::network::NetworkRuntime::default();
+    load_sdk_config_with_network(profile, override_region, &default_net).await
 }
 
 pub(crate) fn client_from_sdk_config(
@@ -277,13 +288,14 @@ pub(crate) fn client_from_sdk_config(
 pub(crate) async fn build_s3_client_with_provider(
     profile: &Profile,
     override_region: Option<String>,
+    network: &super::network::NetworkRuntime,
 ) -> Result<(
     Client,
     Option<aws_credential_types::provider::SharedCredentialsProvider>,
 )> {
     validate_profile_compat(profile)?;
     crate::credentials::ensure_profile_credentials_ready(profile)?;
-    let sdk_config = load_sdk_config(profile, override_region).await?;
+    let sdk_config = load_sdk_config_with_network(profile, override_region, network).await?;
     let provider = sdk_config.credentials_provider();
     Ok((client_from_sdk_config(&sdk_config, profile), provider))
 }
@@ -293,7 +305,8 @@ pub(crate) async fn build_s3_client(
     profile: &Profile,
     override_region: Option<String>,
 ) -> Result<Client> {
-    build_s3_client_with_provider(profile, override_region)
+    let default_net = super::network::NetworkRuntime::default();
+    build_s3_client_with_provider(profile, override_region, &default_net)
         .await
         .map(|(client, _)| client)
 }
@@ -319,6 +332,7 @@ struct CachedClient {
     /// Retained from `SdkConfig::credentials_provider()` because
     /// `aws_sdk_s3::Config::credentials_provider()` is deprecated and always returns `None`.
     credentials_provider: Option<aws_credential_types::provider::SharedCredentialsProvider>,
+    network_revision: u64,
 }
 
 #[derive(Default)]
@@ -328,6 +342,7 @@ struct ClientCache {
     owners: HashMap<(String, String), String>,
     profile_generations: HashMap<String, u64>,
     global_generation: u64,
+    network_revision: u64,
 }
 
 #[derive(Default)]
@@ -375,7 +390,7 @@ impl ClientBuildError {
     }
 }
 
-type InFlightKey = (String, String, u64, u64);
+type InFlightKey = (String, String, u64, u64, u64);
 type InFlightCell = Arc<tokio::sync::OnceCell<std::result::Result<CachedClient, ClientBuildError>>>;
 
 /// S3 Client Manager - creates and caches S3 clients per profile and region.
@@ -389,6 +404,9 @@ pub struct S3ClientManager {
     in_flight: Mutex<HashMap<InFlightKey, InFlightCell>>,
     regions: RwLock<RegionCache>,
     folder_cache: RwLock<FolderCache>,
+    network: RwLock<Arc<super::network::NetworkRuntime>>,
+    next_network_revision: std::sync::atomic::AtomicU64,
+    upload_registry: RwLock<Arc<super::multipart::ActiveUploadRegistry>>,
 }
 
 impl S3ClientManager {
@@ -398,7 +416,96 @@ impl S3ClientManager {
             in_flight: Mutex::new(HashMap::new()),
             regions: RwLock::new(RegionCache::default()),
             folder_cache: RwLock::new(FolderCache::default()),
+            network: RwLock::new(Arc::new(super::network::NetworkRuntime::default())),
+            next_network_revision: std::sync::atomic::AtomicU64::new(1),
+            upload_registry: RwLock::new(Arc::new(super::multipart::ActiveUploadRegistry::new())),
         }
+    }
+
+    /// Allocates a strictly monotonic network revision number safe across
+    /// concurrent `save_network_settings` / CA reload invocations.
+    pub fn allocate_network_revision(&self) -> u64 {
+        self.next_network_revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub(crate) fn upload_registry(&self) -> Arc<super::multipart::ActiveUploadRegistry> {
+        self.upload_registry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_upload_registry(
+        &self,
+        registry: Arc<super::multipart::ActiveUploadRegistry>,
+    ) {
+        *self
+            .upload_registry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = registry;
+    }
+
+    /// Returns the active immutable S3 network/TLS runtime snapshot.
+    pub fn network_runtime(&self) -> Arc<super::network::NetworkRuntime> {
+        self.network
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Atomically installs a new [`super::network::NetworkRuntime`], advancing
+    /// `network_revision` and evicting cached S3 clients under consistent lock
+    /// ordering (`network` -> `clients`) so readers can never observe a stale
+    /// runtime/revision mismatch.
+    pub fn set_network_runtime(&self, runtime: Arc<super::network::NetworkRuntime>) {
+        let rev = runtime.revision();
+        // Keep the monotonic generator at least `rev + 1` in case a startup or
+        // test runtime was installed with an explicit revision.
+        self.next_network_revision
+            .fetch_max(rev.saturating_add(1), std::sync::atomic::Ordering::AcqRel);
+        let mut slot = self
+            .network
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self
+            .clients
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = runtime;
+        cache.network_revision = rev;
+        cache.clients.clear();
+        cache.owners.clear();
+    }
+
+    /// Conditionally swaps the active [`super::network::NetworkRuntime`] only if
+    /// the currently installed runtime still has `expected_revision` (CAS).
+    /// Prevents background CA auto-reloads from overwriting a concurrent
+    /// user `save_network_settings` call.
+    pub fn compare_and_swap_network_runtime(
+        &self,
+        expected_revision: u64,
+        runtime: Arc<super::network::NetworkRuntime>,
+    ) -> bool {
+        let rev = runtime.revision();
+        let mut slot = self
+            .network
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.revision() != expected_revision {
+            return false;
+        }
+        self.next_network_revision
+            .fetch_max(rev.saturating_add(1), std::sync::atomic::Ordering::AcqRel);
+        let mut cache = self
+            .clients
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = runtime;
+        cache.network_revision = rev;
+        cache.clients.clear();
+        cache.owners.clear();
+        true
     }
 
     fn default_region_key(profile: &Profile) -> String {
@@ -463,11 +570,13 @@ impl S3ClientManager {
             .clients
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let network_revision = cache.network_revision;
         cache.clients.insert(
             key.clone(),
             CachedClient {
                 client,
                 credentials_provider,
+                network_revision,
             },
         );
         cache.owners.insert(key, profile.id.clone());
@@ -475,7 +584,7 @@ impl S3ClientManager {
 
     /// Get or create an S3 client for the given profile and specific region.
     /// Fast path holds only a short read lock; misses build off-lock using
-    /// per-`(identity, region, generation)` single-flight coalescing.
+    /// per-`(identity, region, generation, network_revision)` single-flight coalescing.
     pub async fn get_client_for_region(&self, profile: &Profile, region: &str) -> Result<Client> {
         self.get_client_with_provider_for_region(profile, region)
             .await
@@ -501,67 +610,107 @@ impl S3ClientManager {
         let identity = profile.cache_identity();
         let key = (identity.clone(), region.to_string());
 
-        let (profile_gen, global_gen) = {
-            let cache = self
-                .clients
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(cached) = cache.clients.get(&key) {
-                return Ok((cached.client.clone(), cached.credentials_provider.clone()));
+        for attempt in 0..2 {
+            let network = self.network_runtime();
+            let observed_net_rev = network.revision();
+
+            let (profile_gen, global_gen) = {
+                let cache = self
+                    .clients
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(cached) = cache.clients.get(&key) {
+                    if cached.network_revision == observed_net_rev {
+                        return Ok((cached.client.clone(), cached.credentials_provider.clone()));
+                    }
+                }
+                (
+                    cache
+                        .profile_generations
+                        .get(&profile.id)
+                        .copied()
+                        .unwrap_or(0),
+                    cache.global_generation,
+                )
+            };
+
+            let flight_key = (
+                identity.clone(),
+                region.to_string(),
+                profile_gen,
+                global_gen,
+                observed_net_rev,
+            );
+            let cell = {
+                let mut flights = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                flights
+                    .entry(flight_key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                    .clone()
+            };
+
+            struct InFlightCleanupGuard<'a> {
+                in_flight: &'a Mutex<HashMap<InFlightKey, InFlightCell>>,
+                key: InFlightKey,
+                cell: InFlightCell,
             }
-            (
-                cache
-                    .profile_generations
-                    .get(&profile.id)
-                    .copied()
-                    .unwrap_or(0),
-                cache.global_generation,
-            )
-        };
-
-        let flight_key = (
-            identity.clone(),
-            region.to_string(),
-            profile_gen,
-            global_gen,
-        );
-        let cell = {
-            let mut flights = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            flights
-                .entry(flight_key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
-                .clone()
-        };
-
-        let override_region = non_empty_region(Some(region.to_string()));
-        let built = cell
-            .get_or_init(|| async {
-                self.build_client_entry(profile, override_region)
-                    .await
-                    .map_err(ClientBuildError::from_app_error)
-            })
-            .await
-            .clone();
-
-        {
-            let mut flights = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if flights
-                .get(&flight_key)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &cell))
-            {
-                flights.remove(&flight_key);
+            impl Drop for InFlightCleanupGuard<'_> {
+                fn drop(&mut self) {
+                    let mut flights = self
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if flights
+                        .get(&self.key)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.cell))
+                    {
+                        flights.remove(&self.key);
+                    }
+                }
             }
+            let _flight_cleanup = InFlightCleanupGuard {
+                in_flight: &self.in_flight,
+                key: flight_key.clone(),
+                cell: cell.clone(),
+            };
+
+            let override_region = non_empty_region(Some(region.to_string()));
+            let built = cell
+                .get_or_init(|| async {
+                    self.build_client_entry(profile, override_region, &network)
+                        .await
+                        .map_err(ClientBuildError::from_app_error)
+                })
+                .await
+                .clone();
+
+            drop(_flight_cleanup);
+
+            let cached = built.map_err(ClientBuildError::into_app_error)?;
+            let accepted = self.store_built_client(
+                profile,
+                key.clone(),
+                profile_gen,
+                global_gen,
+                observed_net_rev,
+                cached.clone(),
+            );
+            if accepted {
+                return Ok((cached.client, cached.credentials_provider));
+            }
+            if attempt == 0 {
+                // Network settings or profile generation changed mid-flight;
+                // discard the stale client and rebuild once against the new snapshot.
+                continue;
+            }
+            return Err(AppError::ConfigError(
+                "Connection or network settings changed while initializing the S3 client. Retry the operation.".into(),
+            ));
         }
-
-        let cached = built.map_err(ClientBuildError::into_app_error)?;
-        self.store_built_client(profile, key, profile_gen, global_gen, cached.clone());
-        Ok((cached.client, cached.credentials_provider))
+        unreachable!("loop returns on attempt 0 or 1")
     }
 
     fn store_built_client(
@@ -570,8 +719,9 @@ impl S3ClientManager {
         key: (String, String),
         observed_profile_gen: u64,
         observed_global_gen: u64,
+        observed_net_rev: u64,
         cached: CachedClient,
-    ) {
+    ) -> bool {
         let mut cache = self
             .clients
             .write()
@@ -583,10 +733,11 @@ impl S3ClientManager {
             .unwrap_or(0);
         if cache.global_generation != observed_global_gen
             || current_profile_gen != observed_profile_gen
+            || cache.network_revision != observed_net_rev
         {
-            // A newer invalidation or cache clear happened while building:
-            // never store or evict using stale state.
-            return;
+            // A newer invalidation, cache clear, or network update happened
+            // while building: reject this stale client.
+            return false;
         }
         // Evict older cached revisions of the same profile ID once this build
         // is verified to belong to the current generation.
@@ -604,6 +755,7 @@ impl S3ClientManager {
         }
         cache.clients.entry(key.clone()).or_insert(cached);
         cache.owners.insert(key, profile.id.clone());
+        true
     }
 
     /// Build a new S3 client + credentials provider entry for the given profile.
@@ -611,12 +763,14 @@ impl S3ClientManager {
         &self,
         profile: &Profile,
         override_region: Option<String>,
+        network: &super::network::NetworkRuntime,
     ) -> Result<CachedClient> {
         let (client, credentials_provider) =
-            build_s3_client_with_provider(profile, override_region).await?;
+            build_s3_client_with_provider(profile, override_region, network).await?;
         Ok(CachedClient {
             client,
             credentials_provider,
+            network_revision: network.revision(),
         })
     }
 
@@ -1311,28 +1465,33 @@ mod tests {
         // edited (invalidate_profile bumps generation to 1) and p2 is stored.
         let stale_gen = 0;
         let global_gen = 0;
+        let net_rev = 0;
         manager.invalidate_profile(&p1.id);
-        manager.store_built_client(
+        assert!(manager.store_built_client(
             &p2,
             (p2.cache_identity(), "us-east-1".into()),
             1,
             global_gen,
+            net_rev,
             super::CachedClient {
                 client: dummy_client("us-east-1"),
                 credentials_provider: None,
+                network_revision: net_rev,
             },
-        );
+        ));
         // Late completion of p1 at stale_gen=0 must NOT insert p1 or evict p2.
-        manager.store_built_client(
+        assert!(!manager.store_built_client(
             &p1,
             (p1.cache_identity(), "us-east-1".into()),
             stale_gen,
             global_gen,
+            net_rev,
             super::CachedClient {
                 client: dummy_client("us-east-1"),
                 credentials_provider: None,
+                network_revision: net_rev,
             },
-        );
+        ));
         {
             let cache = manager.clients.read().unwrap();
             assert!(cache
@@ -1480,5 +1639,92 @@ mod tests {
             manager.clients.read().unwrap().clients.is_empty(),
             "stale cached client must be evicted"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_network_runtime_injects_into_all_four_credential_branches_and_evicts_cache() {
+        use super::super::network::{
+            NetworkRuntime, NetworkSettings, ProxyMode, ValidatedCaBundle,
+        };
+        use aws_sdk_s3::config::HttpClient as _;
+        use std::sync::Arc;
+
+        let settings = NetworkSettings {
+            proxy_mode: ProxyMode::Manual,
+            proxy_url: Some("http://127.0.0.1:8888".into()),
+            proxy_username: None,
+            no_proxy: Some("localhost".into()),
+            custom_ca_paths: Vec::new(),
+        };
+        let runtime =
+            Arc::new(NetworkRuntime::build(settings, ValidatedCaBundle::empty(), None, 7).unwrap());
+        let expected_client = runtime.http_client().unwrap().expect("custom client");
+
+        let profiles = [
+            Profile::new(
+                "Env".into(),
+                CredentialType::Environment,
+                Some("us-east-1".into()),
+            ),
+            Profile::new(
+                "Shared".into(),
+                CredentialType::SharedConfig {
+                    profile_name: Some("default".into()),
+                },
+                Some("us-east-1".into()),
+            ),
+            Profile::new(
+                "Manual".into(),
+                CredentialType::Manual {
+                    access_key_id: "AKIA1".into(),
+                    secret_access_key: "secret1".into(),
+                },
+                Some("us-east-1".into()),
+            ),
+            Profile::new(
+                "Custom".into(),
+                CredentialType::CustomEndpoint {
+                    endpoint_url: "https://s3.example.com".into(),
+                    access_key_id: "AKIA2".into(),
+                    secret_access_key: "secret2".into(),
+                },
+                Some("us-east-1".into()),
+            ),
+        ];
+
+        for profile in &profiles {
+            let sdk = super::load_sdk_config_with_network(profile, None, &runtime)
+                .await
+                .unwrap();
+            let attached = sdk
+                .http_client()
+                .expect("every credential branch must inherit custom http client");
+            assert_eq!(
+                attached.connector_metadata(),
+                expected_client.connector_metadata()
+            );
+        }
+
+        // Verify set_network_runtime evicts warm clients and advances revision.
+        let manager = super::S3ClientManager::new();
+        let _ = manager.get_client(&profiles[3]).await.unwrap();
+        assert_eq!(manager.clients.read().unwrap().clients.len(), 1);
+        assert_eq!(manager.clients.read().unwrap().network_revision, 0);
+
+        manager.set_network_runtime(runtime.clone());
+        assert!(manager.clients.read().unwrap().clients.is_empty());
+        assert_eq!(manager.clients.read().unwrap().network_revision, 7);
+
+        let _ = manager.get_client(&profiles[3]).await.unwrap();
+        let cached = manager
+            .clients
+            .read()
+            .unwrap()
+            .clients
+            .values()
+            .next()
+            .unwrap()
+            .network_revision;
+        assert_eq!(cached, 7);
     }
 }

@@ -437,6 +437,7 @@ impl ConfigImportDialog {
                             bandwidth: job.preview.bandwidth,
                             interval_minutes: job.preview.interval_minutes,
                             allow_replacement: job.allow_replacement,
+                            direction: job.preview.direction,
                         })
                 } else {
                     None
@@ -793,10 +794,44 @@ impl Render for ConfigImportDialog {
                     &job.preview.profile_name,
                     cx,
                 );
-                let target = format!(
-                    "{} / s3://{}/{}",
-                    effective_profile, job.preview.bucket, job.preview.prefix
-                );
+                let is_download = job.preview.direction.is_download();
+                let target = if is_download {
+                    format!(
+                        "{} / s3://{}/{} → {}",
+                        effective_profile,
+                        job.preview.bucket,
+                        job.preview.prefix,
+                        job.verified_folder
+                            .as_ref()
+                            .map(|(p, _)| p.as_str())
+                            .unwrap_or(&job.preview.local_path)
+                    )
+                } else {
+                    format!(
+                        "{} → {} / s3://{}/{}",
+                        job.verified_folder
+                            .as_ref()
+                            .map(|(p, _)| p.as_str())
+                            .unwrap_or(&job.preview.local_path),
+                        effective_profile,
+                        job.preview.bucket,
+                        job.preview.prefix
+                    )
+                };
+                let direction_badge = if is_download {
+                    Tag::info()
+                        .small()
+                        .child(t!("sync.direction_download").into_owned())
+                } else {
+                    Tag::secondary()
+                        .small()
+                        .child(t!("sync.direction_upload").into_owned())
+                };
+                let replace_badge_key = if is_download {
+                    "config.import_job_replaces_local_badge"
+                } else {
+                    "config.import_job_replaces_badge"
+                };
                 let filters_count =
                     job.preview.options.include.len() + job.preview.options.exclude.len();
 
@@ -840,6 +875,7 @@ impl Render for ConfigImportDialog {
                                     .font_semibold()
                                     .child(job.preview.name.clone()),
                             )
+                            .child(direction_badge)
                             .child(
                                 Tag::secondary()
                                     .small()
@@ -849,7 +885,7 @@ impl Render for ConfigImportDialog {
                                 this.child(
                                     Tag::danger()
                                         .small()
-                                        .child(t!("config.import_job_replaces_badge").into_owned()),
+                                        .child(t!(replace_badge_key).into_owned()),
                                 )
                             })
                             .child(
@@ -933,11 +969,22 @@ impl Render for ConfigImportDialog {
                             )
                         })
                         .when(job.preview.allow_replacement && active_row, |this| {
+                            let is_dl = job.preview.direction.is_download();
+                            let replace_label = if is_dl {
+                                t!("config.import_job_allow_replacement_download").into_owned()
+                            } else {
+                                t!("config.import_job_allow_replacement").into_owned()
+                            };
+                            let skip_note = if is_dl {
+                                t!("config.import_job_switched_skip_existing_download").into_owned()
+                            } else {
+                                t!("config.import_job_switched_skip_existing").into_owned()
+                            };
                             this.child(
                                 Checkbox::new(("import-job-replace", idx))
                                     .checked(job.allow_replacement)
                                     .disabled(busy)
-                                    .label(t!("config.import_job_allow_replacement").into_owned())
+                                    .label(replace_label)
                                     .on_click(cx.listener(move |dialog, checked: &bool, _, cx| {
                                         if let Some(j) = dialog.jobs.get_mut(idx) {
                                             j.allow_replacement = *checked;
@@ -955,9 +1002,7 @@ impl Render for ConfigImportDialog {
                             .when(
                                 !job.allow_replacement && job.skip_existing,
                                 |this| {
-                                    this.child(div().text_xs().text_color(muted).child(
-                                        t!("config.import_job_switched_skip_existing").into_owned(),
-                                    ))
+                                    this.child(div().text_xs().text_color(muted).child(skip_note))
                                 },
                             )
                         })
@@ -1204,6 +1249,7 @@ mod tests {
                 bandwidth: 0,
                 interval_minutes: Some(30),
                 allow_replacement: true,
+                direction: supas3_core::transfer::controls::SyncDirection::Upload,
                 target_needs_secret: true,
             }],
         }

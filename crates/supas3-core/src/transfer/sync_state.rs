@@ -35,10 +35,31 @@ const ERROR_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Writes go through one at a time: uploads finish concurrently.
 static WRITING: Mutex<()> = Mutex::new(());
 
+/// Persisted integrity record for a file downloaded via Cloud → Local sync.
+/// Allows avoiding redundant downloads of external Multipart/KMS objects while
+/// their remote ETag and local SHA-256 remain unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DownloadRecord {
+    pub etag: String,
+    pub size: u64,
+    pub local_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_identity: Option<crate::fsutil::FileIdentity>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Records {
     /// By [`record_key`], the ETag and when it was written.
     entries: HashMap<String, (String, i64)>,
+    /// By [`download_record_key`], the recorded remote ETag, size, and local
+    /// SHA-256 of files committed by Download Sync. Omitted when empty so
+    /// upload-only installations remain byte-compatible with `v0.9.0`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    download_entries: HashMap<String, DownloadRecord>,
 }
 
 fn trim_oldest(records: &mut Records) {
@@ -53,6 +74,20 @@ fn trim_oldest(records: &mut Records) {
             records.entries.remove(&key);
         }
     }
+    if records.download_entries.len() > LIMIT {
+        let mut by_age: Vec<(String, i64)> = records
+            .download_entries
+            .iter()
+            .map(|(key, rec)| (key.clone(), rec.updated_at))
+            .collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        for (key, _) in by_age
+            .into_iter()
+            .take(records.download_entries.len() - LIMIT)
+        {
+            records.download_entries.remove(&key);
+        }
+    }
 }
 
 fn write_records(path: &Path, records: &Records) -> std::io::Result<()> {
@@ -60,19 +95,7 @@ fn write_records(path: &Path, records: &Records) -> std::io::Result<()> {
     let _writing = WRITING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        use std::io::Write as _;
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    crate::credentials::write_private_file(path, &bytes).map_err(std::io::Error::other)
 }
 
 #[derive(Default)]
@@ -114,6 +137,15 @@ impl SyncStateStore {
     /// Binds this store to `path`, loads any persisted records, and starts its
     /// background debounced flusher when a Tokio runtime is available.
     pub fn configure(&self, path: PathBuf) {
+        {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.path.as_deref() == Some(path.as_path()) {
+                return;
+            }
+        }
         self.stop_worker_handle();
         let loaded = read(&path);
         {
@@ -121,6 +153,9 @@ impl SyncStateStore {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner.path.as_deref() == Some(path.as_path()) {
+                return;
+            }
             inner.path = Some(path);
             inner.records = loaded;
             inner.dirty_gen = 0;
@@ -260,6 +295,77 @@ impl SyncStateStore {
         generation
     }
 
+    /// Records a downloaded sync file's remote ETag, size, and local SHA-256 in
+    /// memory and schedules a debounced flush.
+    pub fn record_download(&self, key: String, mut record: DownloadRecord) -> u64 {
+        if record.updated_at == 0 {
+            record.updated_at = chrono::Utc::now().timestamp();
+        }
+        let generation = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.records.download_entries.insert(key, record);
+            trim_oldest(&mut inner.records);
+            inner.dirty_gen += 1;
+            inner.dirty_gen
+        };
+        self.notify.notify_one();
+        generation
+    }
+
+    /// Returns every recorded Download Sync entry currently known.
+    pub fn download_snapshot(
+        &self,
+        fallback_path: Option<&Path>,
+    ) -> HashMap<String, DownloadRecord> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.path.is_some() {
+            return inner.records.download_entries.clone();
+        }
+        drop(inner);
+        fallback_path
+            .map(|p| read(p).download_entries)
+            .unwrap_or_default()
+    }
+
+    /// Whether any prior Download Sync record exists for this `(profile, folder, bucket)`
+    /// pair, used to warn when targeting an existing non-empty local directory for
+    /// the first time.
+    pub fn has_download_records_for_folder(
+        &self,
+        fallback_path: Option<&Path>,
+        identity: &str,
+        folder: crate::fsutil::FolderIdentity,
+        bucket: &str,
+    ) -> bool {
+        let prefix = download_record_folder_prefix(identity, folder, bucket);
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.path.is_some() {
+            return inner
+                .records
+                .download_entries
+                .keys()
+                .any(|k| k.starts_with(&prefix));
+        }
+        drop(inner);
+        fallback_path
+            .map(|p| {
+                read(p)
+                    .download_entries
+                    .keys()
+                    .any(|k| k.starts_with(&prefix))
+            })
+            .unwrap_or(false)
+    }
+
     /// Returns every recorded ETag currently known (including unflushed writes).
     /// When `fallback_path` is provided and this store has not been configured
     /// yet (e.g. a test writing the journal path directly), reads from disk.
@@ -367,12 +473,49 @@ pub fn record_key(identity: &str, bucket: &str, key: &str) -> String {
     format!("{identity}\u{1f}{bucket}\u{1f}{key}")
 }
 
+fn download_record_folder_prefix(
+    identity: &str,
+    folder: crate::fsutil::FolderIdentity,
+    bucket: &str,
+) -> String {
+    format!(
+        "{identity}\u{1f}{}:{}\u{1f}{bucket}\u{1f}",
+        folder.volume, folder.index
+    )
+}
+
+/// Formats a relative [`Path`] into canonical `/` segments for [`download_record_key`].
+pub fn normalized_relative_key(relative: &Path) -> String {
+    relative
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Composite key for Download Sync integrity records: scoped by connection
+/// identity, verified local target [`FolderIdentity`], bucket, normalized local
+/// relative path, and remote object key.
+pub fn download_record_key(
+    identity: &str,
+    folder: crate::fsutil::FolderIdentity,
+    bucket: &str,
+    relative: &str,
+    key: &str,
+) -> String {
+    format!(
+        "{}{relative}\u{1f}{key}",
+        download_record_folder_prefix(identity, folder, bucket)
+    )
+}
+
 pub fn path_beside(journal: &Path) -> Option<PathBuf> {
     journal.parent().map(|dir| dir.join(FILE_NAME))
 }
 
 fn read(path: &Path) -> Records {
-    std::fs::read(path)
+    const MAX_SYNC_STATE_BYTES: usize = 32 * 1024 * 1024;
+    crate::fsutil::read_bounded_file(path, MAX_SYNC_STATE_BYTES)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -446,6 +589,83 @@ pub fn uploaded_unchanged(
     let etag_matches = matches!((recorded, head.e_tag()), (Some(then), Some(now))
         if crate::s3::guard::same_etag(then, now));
     size_matches && hash_matches && etag_matches
+}
+
+/// Whether a local file and remote object match a previous Download Sync commit:
+/// remote size, remote ETag, and local SHA-256 must all agree with the recorded
+/// download entry.
+pub fn downloaded_unchanged(
+    head: &HeadObjectOutput,
+    local_size: u64,
+    local_sha256: &str,
+    recorded: Option<&DownloadRecord>,
+) -> bool {
+    let Some(record) = recorded else {
+        return false;
+    };
+    let size_matches =
+        record.size == local_size && head.content_length() == Some(local_size as i64);
+    let hash_matches = record.local_sha256.eq_ignore_ascii_case(local_sha256);
+    let etag_matches = head
+        .e_tag()
+        .is_some_and(|now| crate::s3::guard::same_etag(&record.etag, now));
+    size_matches && hash_matches && etag_matches
+}
+
+/// Whether a remote object's ETag has NOT changed since the recorded download,
+/// meaning a mismatch in `local_sha256` proves the local file was edited
+/// (so the pair is provably `Changed` rather than `Unverified`).
+pub fn downloaded_remote_etag_unchanged(
+    head: &HeadObjectOutput,
+    recorded: Option<&DownloadRecord>,
+) -> bool {
+    let Some(record) = recorded else {
+        return false;
+    };
+    head.e_tag()
+        .is_some_and(|now| crate::s3::guard::same_etag(&record.etag, now))
+}
+
+/// Whether the local file still matches the exact `(size, local_sha256)` written
+/// by Download Sync, proving the user has NOT edited the local file even when
+/// the remote Multipart/SSE-KMS object was updated to a new same-size version.
+pub fn downloaded_local_unchanged(
+    local_size: u64,
+    local_sha256: &str,
+    recorded: Option<&DownloadRecord>,
+) -> bool {
+    let Some(record) = recorded else {
+        return false;
+    };
+    record.size == local_size && record.local_sha256.eq_ignore_ascii_case(local_sha256)
+}
+
+/// Fast-path O(1) check whether a local file's non-following [`FileIdentity`]
+/// (including `ctime`/`mtime`/inode/size) and the remote object's `(size, ETag,
+/// version_id)` are completely unchanged since Download Sync committed it.
+pub fn downloaded_unchanged_by_identity(
+    head: &HeadObjectOutput,
+    local_identity: crate::fsutil::FileIdentity,
+    recorded: Option<&DownloadRecord>,
+) -> bool {
+    let Some(record) = recorded else {
+        return false;
+    };
+    let Some(saved_id) = record.local_identity else {
+        return false;
+    };
+    if saved_id != local_identity || record.size != local_identity.size {
+        return false;
+    }
+    if head.content_length() != Some(local_identity.size as i64) {
+        return false;
+    }
+    let remote_vid = head.version_id().filter(|v| !v.is_empty());
+    if record.version_id.as_deref() != remote_vid {
+        return false;
+    }
+    head.e_tag()
+        .is_some_and(|now| crate::s3::guard::same_etag(&record.etag, now))
 }
 
 #[cfg(test)]

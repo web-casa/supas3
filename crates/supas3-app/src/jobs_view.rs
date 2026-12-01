@@ -5,6 +5,7 @@ use crate::app_state::{AppBackend, Connections};
 use crate::error_details::ErrorDetails;
 use crate::object_actions::{brief_error, split_patterns, SyncFilters, SyncPair};
 use crate::settings::{TransferSettings, BANDWIDTH_KIB};
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, Form};
@@ -21,9 +22,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 use std::path::PathBuf;
-use supas3_core::commands::jobs::{JobConfig, SavedJob};
+use supas3_core::commands::jobs::{opposite_direction_conflicts, JobConfig, SavedJob};
 use supas3_core::credentials::{CredentialType, Profile};
-use supas3_core::transfer::controls::{Filters, SyncOptions};
+use supas3_core::transfer::controls::{Filters, SyncDirection, SyncOptions};
 
 /// Schedule presets offered in [`JobForm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,7 @@ pub struct OriginalDestination {
     pub region: Option<String>,
     pub prefix: String,
     pub local_path: String,
+    pub direction: SyncDirection,
     pub allow_replacement: bool,
 }
 
@@ -96,6 +98,7 @@ pub struct JobFormSeed {
     pub editing_id: Option<String>,
     pub original: Option<OriginalDestination>,
     pub was_enabled: bool,
+    pub direction: SyncDirection,
     pub name: String,
     pub local_path: String,
     pub profile_id: String,
@@ -116,6 +119,7 @@ impl JobFormSeed {
             editing_id: None,
             original: None,
             was_enabled: false,
+            direction: SyncDirection::Upload,
             name: String::new(),
             local_path: String::new(),
             profile_id: default_profile_id.unwrap_or_default(),
@@ -141,11 +145,16 @@ impl JobFormSeed {
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
             .unwrap_or(&pair.bucket);
-        let suggested = format!("{folder_name} → {}", pair.bucket);
+        let suggested = if pair.direction.is_download() {
+            format!("{folder_name} ← {}", pair.bucket)
+        } else {
+            format!("{folder_name} → {}", pair.bucket)
+        };
         Self {
             editing_id: None,
             original: None,
             was_enabled: false,
+            direction: pair.direction,
             name: suggested.chars().take(100).collect(),
             local_path: pair.local.display().to_string(),
             profile_id: pair.profile_id,
@@ -179,9 +188,11 @@ impl JobFormSeed {
                 region: job.config.region.clone(),
                 prefix: job.config.prefix.clone(),
                 local_path: job.config.local_path.clone(),
+                direction: job.config.direction,
                 allow_replacement: job.config.allow_replacement,
             }),
             was_enabled: job.enabled,
+            direction: job.config.direction,
             name: job.config.name.clone(),
             local_path: job.config.local_path.clone(),
             profile_id: job.config.profile_id.clone(),
@@ -284,8 +295,9 @@ pub fn parse_interval(
 
 /// Whether saving this job requires explicit destination/policy confirmation.
 /// New jobs always require confirmation; edited jobs require confirmation if
-/// any destination component, the connection's `cache_identity()`, or the
-/// replacement policy (`false -> true`) changed.
+/// any destination component, the sync direction, the connection's
+/// `cache_identity()`, or the replacement policy changed.
+#[allow(clippy::too_many_arguments)]
 pub fn needs_destination_reapproval(
     original: Option<&OriginalDestination>,
     current_profile_identity: Option<&str>,
@@ -293,6 +305,7 @@ pub fn needs_destination_reapproval(
     bucket: &str,
     prefix: &str,
     local_path: &str,
+    direction: SyncDirection,
     allow_replacement: bool,
 ) -> bool {
     let Some(orig) = original else {
@@ -303,7 +316,8 @@ pub fn needs_destination_reapproval(
         || orig.bucket != bucket
         || orig.prefix != prefix
         || orig.local_path != local_path
-        || (!orig.allow_replacement && allow_replacement)
+        || orig.direction != direction
+        || orig.allow_replacement != allow_replacement
 }
 
 /// Formats a Unix epoch timestamp (seconds) in local time as `YYYY-MM-DD HH:MM`.
@@ -567,10 +581,25 @@ impl JobsView {
             .is_secret_missing(&job.config.profile_id);
         let profile_id_for_edit = job.config.profile_id.clone();
 
+        let is_download = job.config.direction.is_download();
+        let direction_badge = if is_download {
+            Tag::info()
+                .small()
+                .child(t!("sync.direction_download").into_owned())
+        } else {
+            Tag::secondary()
+                .small()
+                .child(t!("sync.direction_upload").into_owned())
+        };
         let target = format!(
             "{} / s3://{}/{}",
             connection_name, job.config.bucket, job.config.prefix
         );
+        let flow_line = if is_download {
+            format!("{target} → {}", job.config.local_path)
+        } else {
+            format!("{} → {target}", job.config.local_path)
+        };
         let schedule = format_interval(job.config.interval_minutes);
         let next_run_text = job
             .next_run
@@ -616,12 +645,20 @@ impl JobsView {
                             .text_sm()
                             .child(job.config.name.clone()),
                     )
+                    .child(direction_badge)
                     .child(
                         Tag::new()
                             .with_variant(badge_variant)
                             .small()
                             .child(t!(badge_key).into_owned()),
                     )
+                    .when(is_download && job.config.allow_replacement, |this| {
+                        this.child(
+                            Tag::danger()
+                                .small()
+                                .child(t!("config.import_job_replaces_local_badge").into_owned()),
+                        )
+                    })
                     .when(secret_missing, |this| {
                         this.child(
                             Tag::warning()
@@ -651,7 +688,7 @@ impl JobsView {
                     .text_xs()
                     .font_family(mono.clone())
                     .text_color(muted)
-                    .child(format!("{} → {}", job.config.local_path, target)),
+                    .child(flow_line),
             )
             .when_some(next_run_text, |this, text| {
                 this.child(
@@ -918,7 +955,10 @@ pub struct JobForm {
     editing_id: Option<String>,
     original: Option<OriginalDestination>,
     was_enabled: bool,
+    direction: SyncDirection,
     profiles: Vec<Profile>,
+    existing_jobs: Vec<SavedJob>,
+    loading_existing_jobs: bool,
     /// True if editing a job whose original profile no longer exists; index 0
     /// of `profile_select` then holds a placeholder row.
     missing_profile_slot: bool,
@@ -937,6 +977,10 @@ pub struct JobForm {
     exclude: Entity<InputState>,
     bandwidth: Entity<InputState>,
     approved: bool,
+    opposite_conflict_ack: bool,
+    /// Monotonic counter invalidated whenever direction or destination edits
+    /// occur so stale async folder-picker or verification responses are dropped.
+    generation: u64,
     problem: Option<JobFormProblem>,
     saving: bool,
     save_error: Option<String>,
@@ -1034,9 +1078,11 @@ impl JobForm {
                 dest_input,
                 |form: &mut Self, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
+                        form.generation += 1;
                         form.problem = None;
                         form.save_error = None;
                         form.approved = false;
+                        form.opposite_conflict_ack = false;
                         cx.notify();
                     }
                 },
@@ -1066,8 +1112,10 @@ impl JobForm {
                     .and_then(|idx| form.profiles.get(idx))
                     .cloned();
                 if let Some(profile) = chosen {
+                    form.generation += 1;
                     form.selected_profile_id = profile.id.clone();
                     form.approved = false;
+                    form.opposite_conflict_ack = false;
                     form.problem = None;
                     form.save_error = None;
                     if let Some(default_bucket) = profile.compat.default_bucket {
@@ -1077,6 +1125,18 @@ impl JobForm {
                             }
                         });
                     }
+                    cx.notify();
+                } else if form.missing_profile_slot && row == Some(0) {
+                    form.generation += 1;
+                    form.selected_profile_id = form
+                        .original
+                        .as_ref()
+                        .map(|o| o.profile_id.clone())
+                        .unwrap_or_default();
+                    form.approved = false;
+                    form.opposite_conflict_ack = false;
+                    form.problem = None;
+                    form.save_error = None;
                     cx.notify();
                 }
             },
@@ -1095,11 +1155,29 @@ impl JobForm {
             },
         ));
 
+        let loading_existing_jobs = if let Some(requests) = AppBackend::requests(cx) {
+            cx.spawn(async move |form, cx| {
+                let jobs = requests.list_saved_jobs().await.unwrap_or_default();
+                let _ = form.update(cx, |form, cx| {
+                    form.existing_jobs = jobs;
+                    form.loading_existing_jobs = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+            true
+        } else {
+            false
+        };
+
         Self {
             editing_id: seed.editing_id,
             original: seed.original,
             was_enabled: seed.was_enabled,
+            direction: seed.direction,
             profiles,
+            existing_jobs: Vec::new(),
+            loading_existing_jobs,
             missing_profile_slot,
             selected_profile_id,
             profile_select,
@@ -1116,11 +1194,58 @@ impl JobForm {
             exclude,
             bandwidth,
             approved: false,
+            opposite_conflict_ack: false,
+            generation: 0,
             problem: None,
             saving: false,
             save_error: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Switches sync direction, immediately revoking replacement & destination
+    /// approval and incrementing `generation` so any in-flight async response
+    /// from before the switch is discarded.
+    pub fn set_direction(&mut self, direction: SyncDirection, cx: &mut Context<Self>) {
+        if self.saving || self.direction == direction {
+            return;
+        }
+        self.direction = direction;
+        self.generation += 1;
+        self.approved = false;
+        self.allow_replacement = false;
+        self.opposite_conflict_ack = false;
+        self.problem = None;
+        self.save_error = None;
+        cx.notify();
+    }
+
+    fn opposite_conflicts(&self, cx: &App) -> Vec<String> {
+        let local_path = self.local_path.read(cx).value().trim().to_string();
+        let bucket = self.bucket.read(cx).value().trim().to_string();
+        let prefix = normalize_prefix(&self.prefix.read(cx).value());
+        if local_path.is_empty() || bucket.is_empty() || self.selected_profile_id.is_empty() {
+            return Vec::new();
+        }
+        let candidate = JobConfig {
+            name: String::new(),
+            local_path,
+            profile_id: self.selected_profile_id.clone(),
+            bucket,
+            region: None,
+            prefix,
+            options: SyncOptions::default(),
+            bandwidth: 0,
+            interval_minutes: None,
+            allow_replacement: false,
+            direction: self.direction,
+        };
+        opposite_direction_conflicts(
+            &self.existing_jobs,
+            self.editing_id.as_deref(),
+            &candidate,
+            None,
+        )
     }
 
     pub fn is_busy(&self) -> bool {
@@ -1146,6 +1271,7 @@ impl JobForm {
             &bucket,
             &prefix,
             &local_path,
+            self.direction,
             effective_replacement,
         )
     }
@@ -1191,9 +1317,15 @@ impl JobForm {
             &bucket,
             &prefix,
             &local_path,
+            self.direction,
             allow_replacement,
         );
         if needs_approval && !self.approved {
+            return Err(JobFormProblem::ApprovalRequired);
+        }
+        if self.loading_existing_jobs
+            || (!self.opposite_conflicts(cx).is_empty() && !self.opposite_conflict_ack)
+        {
             return Err(JobFormProblem::ApprovalRequired);
         }
         let config = JobConfig {
@@ -1207,6 +1339,7 @@ impl JobForm {
             bandwidth,
             interval_minutes,
             allow_replacement,
+            direction: self.direction,
         };
         Ok((config, needs_approval))
     }
@@ -1215,6 +1348,7 @@ impl JobForm {
         if self.saving {
             return;
         }
+        let captured_gen = self.generation;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1230,10 +1364,15 @@ impl JobForm {
             };
             let path_str = folder.display().to_string();
             let _ = form.update_in(cx, |form, window, cx| {
+                if form.generation != captured_gen || form.saving {
+                    return;
+                }
                 form.local_path.update(cx, |input, cx| {
                     input.set_value(path_str, window, cx);
                 });
+                form.generation += 1;
                 form.approved = false;
+                form.opposite_conflict_ack = false;
                 form.problem = None;
                 form.save_error = None;
                 cx.notify();
@@ -1321,16 +1460,39 @@ impl Render for JobForm {
             && !self.was_enabled
             && self.schedule != ScheduleChoice::Manual;
 
+        let is_download = self.direction.is_download();
+        let conflicts = self.opposite_conflicts(cx);
+        let conflict_blocks_save =
+            self.loading_existing_jobs || (!conflicts.is_empty() && !self.opposite_conflict_ack);
         let local_display = self.local_path.read(cx).value().trim().to_string();
         let bucket_display = self.bucket.read(cx).value().trim().to_string();
         let prefix_display = normalize_prefix(&self.prefix.read(cx).value());
         let target_display = format!("s3://{bucket_display}/{prefix_display}");
+        let (approval_from, approval_to) = if is_download {
+            (target_display.clone(), local_display.clone())
+        } else {
+            (local_display.clone(), target_display.clone())
+        };
         let replacement_summary = if self.skip_existing {
             t!("jobs.policy_skip_existing").into_owned()
         } else if self.allow_replacement {
-            t!("jobs.policy_allow_replace").into_owned()
+            if is_download {
+                t!("jobs.policy_allow_replace_local").into_owned()
+            } else {
+                t!("jobs.policy_allow_replace").into_owned()
+            }
         } else {
             t!("jobs.policy_replace_unapproved").into_owned()
+        };
+        let allow_replace_label = if is_download {
+            t!("jobs.allow_replacement_local").into_owned()
+        } else {
+            t!("jobs.allow_replacement").into_owned()
+        };
+        let skip_existing_label = if is_download {
+            t!("sync.dl_skip_existing").into_owned()
+        } else {
+            t!("sync.skip_existing").into_owned()
         };
 
         let fields_height = (window.viewport_size().height
@@ -1350,6 +1512,44 @@ impl Render for JobForm {
         };
 
         let mut form = Form::new()
+            .child(
+                Field::new().label(t!("jobs.direction").into_owned()).child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("job-dir-upload")
+                                .small()
+                                .label(t!("jobs.direction_upload").into_owned())
+                                .map(|b| {
+                                    if !is_download {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    }
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|form, _, _, cx| {
+                                    form.set_direction(SyncDirection::Upload, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("job-dir-download")
+                                .small()
+                                .label(t!("jobs.direction_download").into_owned())
+                                .map(|b| {
+                                    if is_download {
+                                        b.primary()
+                                    } else {
+                                        b.outline()
+                                    }
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|form, _, _, cx| {
+                                    form.set_direction(SyncDirection::Download, cx);
+                                })),
+                        ),
+                ),
+            )
             .child({
                 let f = Field::new()
                     .label(t!("jobs.name").into_owned())
@@ -1469,7 +1669,7 @@ impl Render for JobForm {
                         .gap_2()
                         .child(
                             Checkbox::new("job-skip-existing")
-                                .label(t!("sync.skip_existing").into_owned())
+                                .label(skip_existing_label)
                                 .checked(self.skip_existing)
                                 .disabled(busy)
                                 .on_change(cx.listener(|form, checked: &bool, _, cx| {
@@ -1477,6 +1677,7 @@ impl Render for JobForm {
                                     if *checked {
                                         form.allow_replacement = false;
                                     }
+                                    form.approved = false;
                                     form.problem = None;
                                     cx.notify();
                                 })),
@@ -1484,14 +1685,12 @@ impl Render for JobForm {
                         .when(!self.skip_existing, |this| {
                             this.child(
                                 Checkbox::new("job-allow-replacement")
-                                    .label(t!("jobs.allow_replacement").into_owned())
+                                    .label(allow_replace_label)
                                     .checked(self.allow_replacement)
                                     .disabled(busy)
                                     .on_change(cx.listener(|form, checked: &bool, _, cx| {
                                         form.allow_replacement = *checked;
-                                        if *checked {
-                                            form.approved = false;
-                                        }
+                                        form.approved = false;
                                         form.problem = None;
                                         cx.notify();
                                     })),
@@ -1553,6 +1752,31 @@ impl Render for JobForm {
                     .pr_3()
                     .gap_3()
                     .child(form)
+                    .when(!conflicts.is_empty(), |this| {
+                        let names = conflicts.join(", ");
+                        this.child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    Alert::warning(
+                                        "job-opposite-conflict",
+                                        t!("jobs.opposite_conflict_warning", names = names)
+                                            .into_owned(),
+                                    )
+                                    .small(),
+                                )
+                                .child(
+                                    Checkbox::new("job-opposite-conflict-ack")
+                                        .label(t!("jobs.opposite_conflict_confirm").into_owned())
+                                        .checked(self.opposite_conflict_ack)
+                                        .disabled(busy)
+                                        .on_change(cx.listener(|form, checked: &bool, _, cx| {
+                                            form.opposite_conflict_ack = *checked;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .when(needs_approval, |this| {
                         let conn_line = selected_profile
                             .as_ref()
@@ -1594,7 +1818,7 @@ impl Render for JobForm {
                                         .font_family(mono.clone())
                                         .text_color(muted)
                                         .truncate()
-                                        .child(format!("{}: {}", t!("sync.from"), local_display)),
+                                        .child(format!("{}: {}", t!("sync.from"), approval_from)),
                                 )
                                 .child(
                                     div()
@@ -1602,7 +1826,7 @@ impl Render for JobForm {
                                         .font_family(mono.clone())
                                         .text_color(muted)
                                         .truncate()
-                                        .child(format!("{}: {}", t!("sync.to"), target_display)),
+                                        .child(format!("{}: {}", t!("sync.to"), approval_to)),
                                 )
                                 .child(
                                     div()
@@ -1660,7 +1884,9 @@ impl Render for JobForm {
                                 .into_owned(),
                             )
                             .loading(busy)
-                            .disabled(busy || (needs_approval && !self.approved))
+                            .disabled(
+                                busy || conflict_blocks_save || (needs_approval && !self.approved),
+                            )
                             .on_click(cx.listener(|form, _, _, cx| form.save(cx))),
                     ),
             )
@@ -1675,28 +1901,33 @@ mod tests {
     };
     use crate::object_actions::{SyncFilters, SyncPair};
     use std::path::PathBuf;
+    use supas3_core::transfer::controls::SyncDirection;
 
     #[test]
     fn sync_seed_never_inherits_replacement_consent() {
-        let pair = SyncPair {
-            local: PathBuf::from("/tmp/photos"),
-            profile_id: "p1".into(),
-            bucket: "media".into(),
-            prefix: "2026/".into(),
-        };
-        let filters = SyncFilters {
-            include: vec!["*.jpg".into()],
-            exclude: vec!["*.tmp".into()],
-            skip_existing: false,
-        };
-        let seed = JobFormSeed::from_sync(pair, filters);
-        assert!(!seed.skip_existing);
-        assert!(
-            !seed.allow_replacement,
-            "one-off SyncView replacement consent must never carry over to scheduled jobs"
-        );
-        assert_eq!(seed.include, "*.jpg");
-        assert_eq!(seed.exclude, "*.tmp");
+        for direction in [SyncDirection::Upload, SyncDirection::Download] {
+            let pair = SyncPair {
+                direction,
+                local: PathBuf::from("/tmp/photos"),
+                profile_id: "p1".into(),
+                bucket: "media".into(),
+                prefix: "2026/".into(),
+            };
+            let filters = SyncFilters {
+                include: vec!["*.jpg".into()],
+                exclude: vec!["*.tmp".into()],
+                skip_existing: false,
+            };
+            let seed = JobFormSeed::from_sync(pair, filters);
+            assert_eq!(seed.direction, direction);
+            assert!(!seed.skip_existing);
+            assert!(
+                !seed.allow_replacement,
+                "one-off SyncView replacement consent must never carry over to scheduled jobs"
+            );
+            assert_eq!(seed.include, "*.jpg");
+            assert_eq!(seed.exclude, "*.tmp");
+        }
     }
 
     #[test]
@@ -1710,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn reapproval_detects_destination_identity_and_replacement_escalation() {
+    fn reapproval_detects_destination_identity_direction_and_replacement_changes() {
         let orig = OriginalDestination {
             profile_id: "p1".into(),
             profile_identity: "id-1".into(),
@@ -1718,6 +1949,7 @@ mod tests {
             region: Some("us-east-1".into()),
             prefix: "a/".into(),
             local_path: "/tmp/a".into(),
+            direction: SyncDirection::Upload,
             allow_replacement: false,
         };
         assert!(!needs_destination_reapproval(
@@ -1727,6 +1959,7 @@ mod tests {
             "b1",
             "a/",
             "/tmp/a",
+            SyncDirection::Upload,
             false
         ));
         assert!(needs_destination_reapproval(
@@ -1736,6 +1969,7 @@ mod tests {
             "b1",
             "a/",
             "/tmp/a",
+            SyncDirection::Upload,
             false
         ));
         assert!(needs_destination_reapproval(
@@ -1745,6 +1979,7 @@ mod tests {
             "b1",
             "a/",
             "/tmp/a",
+            SyncDirection::Upload,
             false
         ));
         assert!(needs_destination_reapproval(
@@ -1754,6 +1989,7 @@ mod tests {
             "b2",
             "a/",
             "/tmp/a",
+            SyncDirection::Upload,
             false
         ));
         assert!(needs_destination_reapproval(
@@ -1763,6 +1999,7 @@ mod tests {
             "b1",
             "b/",
             "/tmp/a",
+            SyncDirection::Upload,
             false
         ));
         assert!(needs_destination_reapproval(
@@ -1772,6 +2009,7 @@ mod tests {
             "b1",
             "a/",
             "/tmp/b",
+            SyncDirection::Upload,
             false
         ));
         assert!(needs_destination_reapproval(
@@ -1781,20 +2019,33 @@ mod tests {
             "b1",
             "a/",
             "/tmp/a",
+            SyncDirection::Download,
+            false
+        ));
+        assert!(needs_destination_reapproval(
+            Some(&orig),
+            Some("id-1"),
+            "p1",
+            "b1",
+            "a/",
+            "/tmp/a",
+            SyncDirection::Upload,
             true
         ));
-        // Tightening replacement policy (true -> false) does not require reapproval.
+        // Any change in replacement policy (including true -> false) requires reapproval
+        // to stay aligned with core's destination_or_policy_changed().
         let orig_replacing = OriginalDestination {
             allow_replacement: true,
             ..orig
         };
-        assert!(!needs_destination_reapproval(
+        assert!(needs_destination_reapproval(
             Some(&orig_replacing),
             Some("id-1"),
             "p1",
             "b1",
             "a/",
             "/tmp/a",
+            SyncDirection::Upload,
             false
         ));
     }
@@ -1934,5 +2185,155 @@ mod tests {
                 Some(JobFormProblem::ApprovalRequired)
             );
         });
+    }
+
+    #[gpui_kit::test]
+    async fn job_form_direction_switch_revokes_consent_bumps_generation_and_detects_conflicts(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{JobForm, JobFormSeed};
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{
+            div, px, size, AppContext as _, Bounds, Context, Entity, IntoElement,
+            ParentElement as _, Point, Render, Styled as _, Window, WindowBounds, WindowOptions,
+        };
+        use supas3_core::commands::jobs::{JobConfig, SavedJob};
+        use supas3_core::credentials::{CredentialType, Profile};
+        use supas3_core::transfer::controls::SyncOptions;
+
+        struct Host {
+            form: Entity<JobForm>,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().p_4().child(self.form.clone())
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let profile = Profile::new(
+            "Storage".into(),
+            CredentialType::CustomEndpoint {
+                endpoint_url: "https://s3.example.test".into(),
+                access_key_id: "AKIAEXAMPLE".into(),
+                secret_access_key: String::new(),
+            },
+            Some("us-east-1".into()),
+        );
+        let local_dir = std::env::temp_dir()
+            .join("bidir-conflict-test")
+            .to_string_lossy()
+            .into_owned();
+        let existing_upload = SavedJob {
+            id: "job-up".into(),
+            config: JobConfig {
+                name: "Existing Upload".into(),
+                local_path: local_dir.clone(),
+                profile_id: profile.id.clone(),
+                bucket: "archive-bucket".into(),
+                region: Some("us-east-1".into()),
+                prefix: "logs/".into(),
+                options: SyncOptions::default(),
+                bandwidth: 0,
+                interval_minutes: Some(60),
+                allow_replacement: false,
+                direction: SyncDirection::Upload,
+            },
+            profile_identity: profile.cache_identity(),
+            folder_identity: None,
+            enabled: true,
+            last_run: None,
+            next_run: None,
+        };
+
+        let (window, host) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(640.), px(720.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    let form = cx.new(|cx| {
+                        JobForm::new(
+                            JobFormSeed::blank(
+                                Some(profile.id.clone()),
+                                Some("archive-bucket".into()),
+                            ),
+                            vec![profile.clone()],
+                            window,
+                            cx,
+                        )
+                    });
+                    Host { form }
+                })
+            })
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            let form = host.read(cx).form.clone();
+            let (name, local_path, prefix) = {
+                let f = form.read(cx);
+                (f.name.clone(), f.local_path.clone(), f.prefix.clone())
+            };
+            name.update(cx, |i, cx| i.set_value("Mirror Logs", window, cx));
+            local_path.update(cx, |i, cx| i.set_value(local_dir.clone(), window, cx));
+            prefix.update(cx, |i, cx| i.set_value("logs/", window, cx));
+            form.update(cx, |f, cx| {
+                f.existing_jobs = vec![existing_upload];
+                f.skip_existing = false;
+                f.allow_replacement = true;
+                f.approved = true;
+                f.opposite_conflict_ack = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            let form = host.read(cx).form.clone();
+            let gen_before = form.read(cx).generation;
+            assert!(
+                form.read(cx).opposite_conflicts(cx).is_empty(),
+                "same-direction Upload job must not trigger opposite-direction conflict"
+            );
+
+            form.update(cx, |f, cx| f.set_direction(SyncDirection::Download, cx));
+            let f = form.read(cx);
+            assert_eq!(f.direction, SyncDirection::Download);
+            assert_eq!(f.generation, gen_before + 1);
+            assert!(!f.approved, "switching direction must revoke destination approval");
+            assert!(
+                !f.allow_replacement,
+                "switching direction must revoke replacement authorization"
+            );
+            assert!(
+                !f.opposite_conflict_ack,
+                "switching direction must reset opposite-direction conflict acknowledgement"
+            );
+            assert_eq!(
+                f.opposite_conflicts(cx),
+                vec!["Existing Upload".to_string()],
+                "switching to Download on the same folder+prefix must detect the existing Upload job"
+            );
+
+            // Switching direction while saving must be ignored.
+            form.update(cx, |f, cx| {
+                f.saving = true;
+                f.set_direction(SyncDirection::Upload, cx);
+            });
+            assert_eq!(
+                form.read(cx).direction,
+                SyncDirection::Download,
+                "direction switch must be blocked while saving"
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
     }
 }

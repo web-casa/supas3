@@ -177,7 +177,7 @@ fn next_marker(
 
 /// Decodes a name from a URL-encoded listing. A literal `+` is always sent as
 /// `%2B`, so a bare `+` (which OSS uses) can only mean a space.
-fn decode_listing_name(name: &str) -> String {
+pub(crate) fn decode_listing_name(name: &str) -> String {
     let spaced = name.replace('+', " ");
     urlencoding::decode(&spaced)
         .map(|decoded| decoded.into_owned())

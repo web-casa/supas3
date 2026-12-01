@@ -46,6 +46,7 @@ impl Requests {
     ) -> Result<SyncPreview, String> {
         self.run(move |core| async move {
             let SyncPair {
+                direction,
                 local,
                 profile_id,
                 bucket,
@@ -64,6 +65,7 @@ impl Requests {
                     bucket,
                     Some(region),
                     prefix,
+                    direction,
                     profile_id,
                     Some(options),
                     core.profiles(),
@@ -78,14 +80,27 @@ impl Requests {
         .await
     }
 
-    /// Queues the uploads of a compared plan. `replace_existing` is the
-    /// user's agreement to replace objects that differ. Returns how many
-    /// uploads were queued.
+    /// Immediately releases a cached preview plan when the sync dialog closes
+    /// or its settings change.
+    pub async fn discard_sync_plan(&self, plan_id: String) {
+        let _ = self
+            .run(move |core| async move {
+                sync::discard_folder_sync_plan(plan_id, core.sync_plans()).await;
+                Ok::<(), String>(())
+            })
+            .await;
+    }
+
+    /// Queues the transfers of a compared plan. `replace_existing` is the
+    /// user's agreement to replace destination files that differ;
+    /// `ack_skip_archived` acknowledges skipping archived objects in Download
+    /// Sync. Returns how many transfers were queued.
     pub async fn start_sync(
         &self,
         profile_id: String,
         plan_id: String,
         replace_existing: bool,
+        ack_skip_archived: bool,
     ) -> Result<usize, String> {
         self.run(move |core| async move {
             with_profile(
@@ -93,6 +108,7 @@ impl Requests {
                 sync::start_folder_sync(
                     plan_id,
                     replace_existing,
+                    ack_skip_archived,
                     profile_id,
                     core.profiles(),
                     core.s3(),

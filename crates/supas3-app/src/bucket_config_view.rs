@@ -4,8 +4,10 @@
 //! read-only protection whenever unrecognized fields/XML/enums are detected.
 
 use crate::error_details::ErrorDetails;
+use crate::syntax;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
@@ -33,6 +35,8 @@ pub enum BucketConfigEvent {
         config_json: Option<String>,
         expected: ExpectedBucketConfig,
     },
+    /// Reload live server configuration after an optimistic-concurrency conflict.
+    Reload { kind: BucketConfigKind },
 }
 
 #[derive(Debug, Clone)]
@@ -50,8 +54,12 @@ enum Mode {
 pub struct BucketConfigDialog {
     kind: BucketConfigKind,
     mode: Mode,
-    text: Entity<TextareaState>,
+    baseline: String,
+    active_lang: &'static str,
+    text: Entity<EditorState>,
+    highlight_degraded: bool,
     busy: bool,
+    reloaded_notice: bool,
     problem: Option<String>,
     error: Option<String>,
     _changes: Subscription,
@@ -130,20 +138,62 @@ impl BucketConfigDialog {
             },
         };
 
-        let text = cx.new(|cx| TextareaState::new(window, cx).default_value(initial_text));
-        let changes = cx.subscribe(&text, |dialog: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                dialog.problem = None;
-                dialog.error = None;
-                cx.notify();
-            }
+        let desired_lang = if matches!(mode, Mode::ReadOnly { .. }) {
+            "xml"
+        } else {
+            "json"
+        };
+        let baseline = initial_text.clone();
+        let (lang, highlight_degraded) =
+            syntax::effective_highlight_language(desired_lang, &initial_text);
+        let text = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(lang)
+                .folding(!highlight_degraded)
+                .line_number(true)
+                .indent_guides(true)
+                .searchable(true)
+                .default_value(initial_text)
         });
+        let changes = cx.subscribe_in(
+            &text,
+            window,
+            |dialog: &mut Self, text, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    dialog.problem = None;
+                    dialog.error = None;
+                    let desired = if matches!(dialog.mode, Mode::ReadOnly { .. }) {
+                        "xml"
+                    } else {
+                        "json"
+                    };
+                    let (next_lang, next_degraded) = syntax::effective_highlight_language_for_rope(
+                        desired,
+                        text.read(cx).text(),
+                    );
+                    if dialog.active_lang != next_lang || dialog.highlight_degraded != next_degraded
+                    {
+                        dialog.active_lang = next_lang;
+                        dialog.highlight_degraded = next_degraded;
+                        text.update(cx, |ed, cx| {
+                            ed.set_highlighter(next_lang, cx);
+                            ed.set_folding(!next_degraded, window, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+            },
+        );
 
         Self {
             kind,
             mode,
+            baseline,
+            active_lang: lang,
             text,
+            highlight_degraded,
             busy: false,
+            reloaded_notice: false,
             problem: None,
             error: None,
             _changes: changes,
@@ -158,9 +208,122 @@ impl BucketConfigDialog {
         self.busy
     }
 
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        self.is_editable() && !syntax::rope_equals(self.text.read(cx).text(), &self.baseline)
+    }
+
     pub fn failed(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
+        self.reloaded_notice = false;
         self.error = Some(error);
+        cx.notify();
+    }
+
+    pub fn request_reload(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.problem = None;
+        self.error = None;
+        cx.emit(BucketConfigEvent::Reload { kind: self.kind });
+        cx.notify();
+    }
+
+    /// Applies freshly fetched server state after a conflict reload while
+    /// preserving the user's unsaved editor draft when still editable.
+    pub fn apply_reloaded(
+        &mut self,
+        reloaded: InitialBucketConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = false;
+        self.problem = None;
+        self.error = None;
+        let (next_mode, readonly_text) = match reloaded {
+            InitialBucketConfig::Cors(read) => match read {
+                BucketConfigRead::Empty => (
+                    Mode::Editable {
+                        expected: ExpectedBucketConfig::Absent,
+                    },
+                    None,
+                ),
+                BucketConfigRead::Editable { json, .. } => (
+                    Mode::Editable {
+                        expected: ExpectedBucketConfig::Present(json),
+                    },
+                    None,
+                ),
+                BucketConfigRead::ReadOnly {
+                    raw_summary,
+                    raw_content,
+                    reason,
+                } => (
+                    Mode::ReadOnly {
+                        raw_summary,
+                        reason,
+                    },
+                    Some(raw_content),
+                ),
+                BucketConfigRead::Unavailable(msg) => (Mode::Unavailable(msg), None),
+            },
+            InitialBucketConfig::Lifecycle(read) => match read {
+                BucketConfigRead::Empty => (
+                    Mode::Editable {
+                        expected: ExpectedBucketConfig::Absent,
+                    },
+                    None,
+                ),
+                BucketConfigRead::Editable { json, .. } => (
+                    Mode::Editable {
+                        expected: ExpectedBucketConfig::Present(json),
+                    },
+                    None,
+                ),
+                BucketConfigRead::ReadOnly {
+                    raw_summary,
+                    raw_content,
+                    reason,
+                } => (
+                    Mode::ReadOnly {
+                        raw_summary,
+                        reason,
+                    },
+                    Some(raw_content),
+                ),
+                BucketConfigRead::Unavailable(msg) => (Mode::Unavailable(msg), None),
+            },
+        };
+        self.mode = next_mode;
+        if let Some(raw) = readonly_text {
+            self.baseline = raw.clone();
+            let (next_lang, next_degraded) = syntax::effective_highlight_language("xml", &raw);
+            self.active_lang = next_lang;
+            self.highlight_degraded = next_degraded;
+            self.text.update(cx, |state, cx| {
+                state.set_value(raw, window, cx);
+                state.set_highlighter(next_lang, cx);
+                state.set_folding(!next_degraded, window, cx);
+            });
+        } else {
+            let desired = if matches!(self.mode, Mode::ReadOnly { .. }) {
+                "xml"
+            } else {
+                "json"
+            };
+            let (next_lang, next_degraded) =
+                syntax::effective_highlight_language_for_rope(desired, self.text.read(cx).text());
+            if self.active_lang != next_lang || self.highlight_degraded != next_degraded {
+                self.active_lang = next_lang;
+                self.highlight_degraded = next_degraded;
+                self.text.update(cx, |state, cx| {
+                    state.set_highlighter(next_lang, cx);
+                    state.set_folding(!next_degraded, window, cx);
+                });
+            }
+        }
+        self.reloaded_notice = true;
         cx.notify();
     }
 
@@ -540,6 +703,24 @@ impl Render for BucketConfigDialog {
         v_flex()
             .w_full()
             .gap_3()
+            .on_action(
+                cx.listener(|dialog, _: &gpui_kit::component::input::Escape, _, cx| {
+                    if dialog.text.read(cx).search_session().open {
+                        dialog.text.update(cx, |ed, cx| ed.close_search(cx));
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|dialog, _: &gpui_kit::base::actions::Cancel, _, cx| {
+                    if dialog.text.read(cx).search_session().open {
+                        dialog.text.update(cx, |ed, cx| ed.close_search(cx));
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .child(self.render_summary(cx))
             .when(editable, |this| {
                 this.child(
@@ -577,9 +758,17 @@ impl Render for BucketConfigDialog {
                         ),
                 )
             })
+            .when(self.highlight_degraded, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("editor.highlight_degraded").into_owned()),
+                )
+            })
             .when(!matches!(self.mode, Mode::Unavailable(_)), |this| {
                 this.child(
-                    Textarea::new(&self.text)
+                    Editor::new(&self.text)
                         .font_family(cx.theme().mono_font_family.clone())
                         .h(height)
                         .readonly(!editable)
@@ -593,6 +782,15 @@ impl Render for BucketConfigDialog {
                     .whitespace_normal()
                     .child(t!("bucket_config.concurrency_note").into_owned()),
             )
+            .when(self.reloaded_notice, |this| {
+                this.child(
+                    Alert::info(
+                        "bucket-config-reloaded",
+                        t!("bucket_security.reloaded_notice").into_owned(),
+                    )
+                    .small(),
+                )
+            })
             .when_some(self.problem.clone(), |this, problem| {
                 this.child(
                     div()
@@ -603,7 +801,22 @@ impl Render for BucketConfigDialog {
                 )
             })
             .when_some(self.error.clone(), |this, error| {
+                let conflict = crate::bucket_security_views::is_concurrency_conflict_error(&error);
                 this.child(ErrorDetails::new("bucket-config-error", error).danger())
+                    .when(conflict, |this| {
+                        this.child(
+                            h_flex().justify_end().child(
+                                Button::new("reload-bucket-config")
+                                    .small()
+                                    .outline()
+                                    .label(t!("bucket_security.reload_latest").into_owned())
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|dialog, _, _, cx| {
+                                        dialog.request_reload(cx);
+                                    })),
+                            ),
+                        )
+                    })
             })
             .child(
                 h_flex()
@@ -676,13 +889,15 @@ mod tests {
                 cx.new(|cx| {
                     let dialog = cx.new(|cx| BucketConfigDialog::new(initial, window, cx));
                     let events = cx.subscribe(&dialog, |host: &mut Host, _, event, _| {
-                        let BucketConfigEvent::Save {
+                        if let BucketConfigEvent::Save {
                             kind,
                             config_json,
                             expected,
-                        } = event;
-                        host.saved
-                            .push((*kind, config_json.clone(), expected.clone()));
+                        } = event
+                        {
+                            host.saved
+                                .push((*kind, config_json.clone(), expected.clone()));
+                        }
                     });
                     Host {
                         dialog,
@@ -759,5 +974,116 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         cx.update(|cx| assert!(host.read(cx).saved.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    async fn editor_modal_supports_readonly_search_escape_dismissal_and_focus_return(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::{Focusable as _, InteractiveElement as _, Keystroke};
+
+        struct ModalHost {
+            opener_focus: gpui_kit::FocusHandle,
+            dialog: Entity<BucketConfigDialog>,
+        }
+        impl Render for ModalHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().track_focus(&self.opener_focus)
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let (window, host) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(800.), px(640.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    let dialog = cx.new(|cx| {
+                        BucketConfigDialog::new(
+                            InitialBucketConfig::Cors(BucketConfigRead::<CorsConfigDto>::ReadOnly {
+                                raw_summary: "1 rule".into(),
+                                raw_content:
+                                    "<CORSConfiguration><AllowedOrigin>*</AllowedOrigin></CORSConfiguration>"
+                                        .into(),
+                                reason: "Unknown XML".into(),
+                            }),
+                            window,
+                            cx,
+                        )
+                    });
+                    ModalHost {
+                        opener_focus: cx.focus_handle(),
+                        dialog,
+                    }
+                })
+            })
+            .expect("open root test window")
+        });
+
+        // Focus opener, open modal, open in-editor search, verify Esc closes search BEFORE modal!
+        cx.update_window(window, |_, window, cx| {
+            let focus = host.read(cx).opener_focus.clone();
+            window.focus(&focus, cx);
+            let dialog = host.read(cx).dialog.clone();
+            window.open_dialog(cx, move |modal, _, _| {
+                modal
+                    .title("CORS")
+                    .on_ok(|_, _, _| false)
+                    .child(dialog.clone())
+            });
+            window.render_frame(cx);
+
+            let editor = host.read(cx).dialog.read(cx).text.clone();
+            let ed_focus = editor.focus_handle(cx);
+            window.focus(&ed_focus, cx);
+            editor.update(cx, |ed, cx| {
+                ed.open_search(false, cx);
+                ed.set_search_query("AllowedOrigin", false, cx);
+            });
+            window.render_frame(cx);
+            assert!(editor.read(cx).search_session().open);
+            assert_eq!(editor.read(cx).search_session().matcher.len(), 2);
+            assert!(window.has_active_dialog(cx));
+
+            // Move keyboard focus back into the editor body while search bar remains open:
+            // first Esc MUST still close the search bar rather than closing the modal!
+            window.focus(&ed_focus, cx);
+            window.render_frame(cx);
+            window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window, |_, window, cx| {
+            let editor = host.read(cx).dialog.read(cx).text.clone();
+            assert!(
+                !editor.read(cx).search_session().open,
+                "first Esc must dismiss the in-editor search bar"
+            );
+            assert!(
+                window.has_active_dialog(cx),
+                "first Esc must not dismiss the modal while search bar was open"
+            );
+
+            // Second Esc dismisses the modal and returns focus to opener!
+            window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window, |_, window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            assert!(
+                host.read(cx).opener_focus.is_focused(window),
+                "closing modal must return keyboard focus to the element that opened it"
+            );
+        })
+        .unwrap();
     }
 }

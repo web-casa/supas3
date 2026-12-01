@@ -156,10 +156,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let view = cx.new(|cx| SearchView::new(location, query, window, cx));
-        cx.subscribe_in(&view, window, move |workspace, _, event, window, cx| {
-            window.close_dialog(cx);
-            match event {
+        cx.subscribe_in(
+            &view,
+            window,
+            move |workspace, _, event, window, cx| match event {
                 SearchViewEvent::Reveal(folder) => {
+                    window.close_dialog(cx);
                     workspace.activate(side, cx);
                     workspace
                         .pane(side)
@@ -167,10 +169,39 @@ impl Workspace {
                         .update(cx, |pane, cx| pane.open(folder.clone(), cx));
                 }
                 SearchViewEvent::Open(folder, entry) => {
+                    window.close_dialog(cx);
                     workspace.show_file(RowAction::Open, folder, entry, window, cx);
                 }
-            }
-        })
+                SearchViewEvent::Download(folder, entry) => {
+                    window.close_dialog(cx);
+                    workspace.download(folder.clone(), entry.clone(), window, cx);
+                }
+                SearchViewEvent::CopyKey(key) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(key.clone()));
+                    Self::notify(
+                        NotificationType::Success,
+                        t!("search.key_copied").into_owned(),
+                        window,
+                        cx,
+                    );
+                }
+                SearchViewEvent::CopyPublicUrl(folder, entry) => {
+                    let rows = crate::entries_table::DraggedEntries {
+                        source: folder.clone(),
+                        entries: std::rc::Rc::new(vec![entry.clone()]),
+                    };
+                    workspace.copy_addresses(rows, true, window, cx);
+                }
+                SearchViewEvent::Share(folder, entry) => {
+                    window.close_dialog(cx);
+                    workspace.show_file(RowAction::Share, folder, entry, window, cx);
+                }
+                SearchViewEvent::Delete(folder, entry) => {
+                    window.close_dialog(cx);
+                    workspace.confirm_delete_rows(folder, std::slice::from_ref(entry), window, cx);
+                }
+            },
+        )
         .detach();
         let title: SharedString = t!("search.dialog_title").into_owned().into();
         let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());

@@ -54,10 +54,12 @@ pub(super) async fn multipart_copy_content_type(
         head,
         acl_headers,
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn multipart_copy_object(
     source: (&Client, &str, &str),
     destination: (&Client, &str, &str),
@@ -65,6 +67,10 @@ async fn multipart_copy_object(
     head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
     acl_headers: Option<&CopyAclHeaders>,
     destination_etag: Option<&str>,
+    tracking: Option<(
+        &std::sync::Arc<crate::s3::multipart::ActiveUploadRegistry>,
+        &str,
+    )>,
 ) -> Result<()> {
     let (source_client, source_bucket, source_key) = source;
     let (client, bucket_name, key) = destination;
@@ -144,6 +150,8 @@ async fn multipart_copy_object(
         request
     };
 
+    let _pending_create =
+        tracking.map(|(registry, profile_id)| registry.begin_create(profile_id, bucket_name, key));
     let created = match build_create_request(acl_headers).send().await {
         Ok(output) => output,
         Err(error) => {
@@ -168,12 +176,24 @@ async fn multipart_copy_object(
             "S3 did not return an upload ID while copying the object for s3://{bucket_name}/{key}"
         ))
     })?;
-    let mut guard = crate::s3::MultipartUploadGuard::new(
-        client.clone(),
-        bucket_name,
-        key,
-        upload_id.to_string(),
-    );
+    let mut guard = match tracking {
+        Some((registry, profile_id)) => crate::s3::MultipartUploadGuard::with_tracking(
+            client.clone(),
+            bucket_name,
+            key,
+            upload_id.to_string(),
+            registry,
+            profile_id,
+            None,
+        ),
+        None => crate::s3::MultipartUploadGuard::new(
+            client.clone(),
+            bucket_name,
+            key,
+            upload_id.to_string(),
+        ),
+    };
+    drop(_pending_create);
 
     let copy_result: Result<()> = async {
         let mut completed_parts = Vec::with_capacity(plan.parts.len());
@@ -501,6 +521,12 @@ async fn copy_single_object_over(
         .send()
         .await
         .map_err(|error| crate::error::AppError::S3Error(error.to_string()))?;
+    super::ensure_head_object_readable_for_read(
+        head.storage_class().map(|s| s.as_str()),
+        head.archive_status().map(|s| s.as_str()),
+        head.restore(),
+        "copy or move this object",
+    )?;
     let etag = head
         .e_tag()
         .ok_or_else(|| {
@@ -533,12 +559,14 @@ async fn copy_single_object_over(
             )))
         }
     };
-    copy_object_from_head(
+    let upload_registry = s3_state.read().await.upload_registry();
+    copy_object_from_head_with_tracking(
         (&source_client, source_bucket, source_key),
         (&client, destination_bucket, destination_key),
         &head,
         acl.as_ref(),
         destination_etag,
+        Some((&upload_registry, &active_profile.id)),
     )
     .await?;
 
@@ -550,12 +578,28 @@ async fn copy_single_object_over(
     Ok(etag)
 }
 
+#[cfg(test)]
 pub(super) async fn copy_object_from_head(
     source: (&Client, &str, &str),
     destination: (&Client, &str, &str),
     head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
     acl: Option<&CopyAclHeaders>,
     destination_etag: Option<&str>,
+) -> Result<()> {
+    copy_object_from_head_with_tracking(source, destination, head, acl, destination_etag, None)
+        .await
+}
+
+async fn copy_object_from_head_with_tracking(
+    source: (&Client, &str, &str),
+    destination: (&Client, &str, &str),
+    head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
+    acl: Option<&CopyAclHeaders>,
+    destination_etag: Option<&str>,
+    tracking: Option<(
+        &std::sync::Arc<crate::s3::multipart::ActiveUploadRegistry>,
+        &str,
+    )>,
 ) -> Result<()> {
     let size = head
         .content_length()
@@ -571,6 +615,7 @@ pub(super) async fn copy_object_from_head(
             head,
             acl,
             destination_etag,
+            tracking,
         )
         .await
     } else {
@@ -616,7 +661,10 @@ pub(super) async fn copy_object_from_head(
                 result = build(None).send().await;
             }
         }
-        result.map_err(|error| crate::error::AppError::S3Error(error.to_string()))?;
+        result.map_err(|error| {
+            super::classify_archive_read_error(&error)
+                .unwrap_or_else(|| crate::error::AppError::S3Error(error.to_string()))
+        })?;
         Ok(())
     }
 }

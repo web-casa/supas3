@@ -52,11 +52,17 @@ impl Requests {
             let result = match profile.compat.default_bucket.clone() {
                 Some(bucket) => {
                     let prefix = profile.compat.default_prefix.clone().unwrap_or_default();
-                    profiles::test_bucket_access_typed(profile, bucket, prefix, core.profiles())
-                        .await
-                        .map_err(BackendError::from_core)?
+                    profiles::test_bucket_access_typed(
+                        profile,
+                        bucket,
+                        prefix,
+                        core.profiles(),
+                        core.s3(),
+                    )
+                    .await
+                    .map_err(BackendError::from_core)?
                 }
-                None => profiles::test_connection_typed(profile, core.profiles())
+                None => profiles::test_connection_typed(profile, core.profiles(), core.s3())
                     .await
                     .map_err(BackendError::from_core)?,
             };

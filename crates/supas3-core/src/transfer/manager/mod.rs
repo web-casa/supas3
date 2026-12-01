@@ -90,7 +90,175 @@ pub struct TransferManager {
     journal_stopped: Arc<AtomicBool>,
     journal_worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     sync_state: Arc<crate::transfer::sync_state::SyncStateStore>,
+    /// Directional gate preventing concurrent Upload & Download syncs on the
+    /// same verified local folder while allowing same-direction parallelism.
+    folder_sync_gate: Arc<FolderSyncGate>,
     bandwidth_limit: AtomicU64,
+    upload_registry: Arc<crate::s3::multipart::ActiveUploadRegistry>,
+}
+
+/// Directional gate ensuring same-direction sync transfers for the same local
+/// [`crate::fsutil::FolderIdentity`] run concurrently, while opposite-direction
+/// Upload and Download syncs targeting the same folder wait for each other to
+/// drain before touching disk.
+#[derive(Clone, Copy)]
+struct FolderGateEntry {
+    /// `Some(dir)` when sync transfers are running; `None` during exclusive
+    /// orphan-temp-file maintenance.
+    active_dir: Option<crate::transfer::controls::SyncDirection>,
+    active_count: usize,
+    opposite_waiting: bool,
+}
+
+pub(super) struct FolderSyncGate {
+    state: std::sync::Mutex<HashMap<crate::fsutil::FolderIdentity, FolderGateEntry>>,
+    notify: Notify,
+}
+
+impl FolderSyncGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(HashMap::new()),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(super) fn wake(&self) {
+        self.notify.notify_waiters();
+    }
+
+    pub(super) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub(super) fn can_dispatch_or_mark_waiting(
+        &self,
+        folder: crate::fsutil::FolderIdentity,
+        direction: crate::transfer::controls::SyncDirection,
+    ) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.get_mut(&folder) {
+            None => true,
+            Some(entry) if entry.active_dir == Some(direction) && !entry.opposite_waiting => true,
+            Some(entry) => {
+                if entry.active_dir != Some(direction) {
+                    entry.opposite_waiting = true;
+                }
+                false
+            }
+        }
+    }
+
+    fn try_acquire_exclusive(
+        self: &Arc<Self>,
+        folder: crate::fsutil::FolderIdentity,
+    ) -> Option<FolderSyncGuard> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.contains_key(&folder) {
+            return None;
+        }
+        guard.insert(
+            folder,
+            FolderGateEntry {
+                active_dir: None,
+                active_count: 1,
+                opposite_waiting: false,
+            },
+        );
+        Some(FolderSyncGuard {
+            gate: Arc::clone(self),
+            folder,
+        })
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        folder: crate::fsutil::FolderIdentity,
+        direction: crate::transfer::controls::SyncDirection,
+    ) -> FolderSyncGuard {
+        let mut waited_opposite = false;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match guard.get_mut(&folder) {
+                    None => {
+                        guard.insert(
+                            folder,
+                            FolderGateEntry {
+                                active_dir: Some(direction),
+                                active_count: 1,
+                                opposite_waiting: false,
+                            },
+                        );
+                        return FolderSyncGuard {
+                            gate: Arc::clone(self),
+                            folder,
+                        };
+                    }
+                    Some(entry)
+                        if entry.active_dir == Some(direction)
+                            && (!entry.opposite_waiting || waited_opposite) =>
+                    {
+                        entry.active_count += 1;
+                        return FolderSyncGuard {
+                            gate: Arc::clone(self),
+                            folder,
+                        };
+                    }
+                    Some(entry) => {
+                        if entry.active_dir != Some(direction) {
+                            entry.opposite_waiting = true;
+                            waited_opposite = true;
+                        }
+                    }
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(super) struct FolderSyncGuard {
+    gate: Arc<FolderSyncGate>,
+    folder: crate::fsutil::FolderIdentity,
+}
+
+impl Drop for FolderSyncGuard {
+    fn drop(&mut self) {
+        let drained = {
+            let mut guard = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.get_mut(&self.folder) {
+                entry.active_count = entry.active_count.saturating_sub(1);
+                if entry.active_count == 0 {
+                    guard.remove(&self.folder);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if drained {
+            self.gate.notify.notify_waiters();
+        }
+    }
 }
 
 pub(super) enum ServerRestoreOutcome {
@@ -197,7 +365,61 @@ impl TransferManager {
             journal_stopped: Arc::new(AtomicBool::new(false)),
             journal_worker: std::sync::Mutex::new(None),
             sync_state: Arc::new(crate::transfer::sync_state::SyncStateStore::new()),
+            folder_sync_gate: Arc::new(FolderSyncGate::new()),
             bandwidth_limit: AtomicU64::new(0),
+            upload_registry: Arc::new(crate::s3::multipart::ActiveUploadRegistry::new()),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn upload_registry(&self) -> Arc<crate::s3::multipart::ActiveUploadRegistry> {
+        Arc::clone(&self.upload_registry)
+    }
+
+    pub(super) async fn acquire_folder_sync_guard(
+        &self,
+        folder: crate::fsutil::FolderIdentity,
+        direction: crate::transfer::controls::SyncDirection,
+    ) -> FolderSyncGuard {
+        self.folder_sync_gate.acquire(folder, direction).await
+    }
+
+    /// Snapshots all multipart uploads currently owned by this app instance
+    /// (running uploads, in-flight `CreateMultipartUpload` calls, and paused
+    /// resumable upload checkpoints) for `(profile_id, bucket)`.
+    ///
+    /// Lock order: acquires `jobs.read()` and releases it BEFORE reading
+    /// `upload_registry` (zero nested locks).
+    pub(crate) async fn owned_multipart_uploads(
+        &self,
+        profile_id: &str,
+        bucket: &str,
+    ) -> crate::s3::multipart::OwnedUploadsSnapshot {
+        let paused_resumable: HashMap<String, String> = {
+            let jobs = self.jobs.read().await;
+            jobs.values()
+                .filter(|job| {
+                    job.profile_id == profile_id
+                        && job.bucket == bucket
+                        && !matches!(
+                            job.status,
+                            TransferStatus::Completed | TransferStatus::Cancelled
+                        )
+                })
+                .filter_map(|job| match &job.resume {
+                    Some(crate::transfer::resume::ResumeState::Upload(kept)) => {
+                        Some((kept.upload_id.clone(), job.id.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let (active_ids, creating_keys) =
+            self.upload_registry.snapshot_for_bucket(profile_id, bucket);
+        crate::s3::multipart::OwnedUploadsSnapshot {
+            active_ids,
+            paused_resumable,
+            creating_keys,
         }
     }
 
@@ -341,6 +563,54 @@ impl TransferManager {
                         .is_some_and(|src| src.profile_id == profile_id))
             })
             .count()
+    }
+
+    /// Opportunistically removes stale `.supas3-*.part` files under `root` when:
+    /// 1. `FolderSyncGate` can be acquired exclusively (no active sync on `fid`),
+    /// 2. No `Download` transfer is currently `Pending` or `InProgress` anywhere
+    ///    (guaranteeing zero race with newly-created `.part` files), and
+    /// 3. Any `temporary_name` referenced by a `Paused` or `Failed` resumable
+    ///    download (`job.resume`) is explicitly preserved.
+    pub async fn try_cleanup_download_sync_orphans(
+        &self,
+        root: std::path::PathBuf,
+        fid: crate::fsutil::FolderIdentity,
+    ) {
+        let Some(_exclusive_gate) = self.folder_sync_gate.try_acquire_exclusive(fid) else {
+            return;
+        };
+        let protected_temp_names = {
+            let jobs = self.jobs.read().await;
+            let mut protected = std::collections::HashSet::new();
+            for job in jobs.values() {
+                if matches!(job.transfer_type, super::TransferType::Download)
+                    && matches!(
+                        job.status,
+                        TransferStatus::Pending | TransferStatus::InProgress
+                    )
+                {
+                    return;
+                }
+                match &job.resume {
+                    Some(crate::transfer::resume::ResumeState::Download(kept)) => {
+                        protected.insert(kept.temporary_name.clone());
+                    }
+                    Some(crate::transfer::resume::ResumeState::ChunkedDownload(kept)) => {
+                        protected.insert(kept.temporary_name.clone());
+                    }
+                    _ => {}
+                }
+            }
+            protected
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::transfer::sync_download::cleanup_orphan_temp_files_except(
+                &root,
+                fid,
+                &protected_temp_names,
+            )
+        })
+        .await;
     }
 
     pub(super) fn multi_range_threshold(&self) -> u64 {

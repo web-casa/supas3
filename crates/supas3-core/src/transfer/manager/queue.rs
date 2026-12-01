@@ -128,6 +128,7 @@ impl TransferManager {
             let mut queue = self.queue.lock().await;
             queue.extend(added.iter().map(|job| job.id.clone()));
         }
+        self.folder_sync_gate.wake();
         for job in added {
             if let Some(app) = self.app_handle.read().await.as_ref() {
                 let _ = app.emit("transfer-added", &job);
@@ -368,6 +369,11 @@ impl TransferManager {
                         .remote_source
                         .as_ref()
                         .is_some_and(|s| !s.current_session)
+                        || job.sync_source.as_ref().is_some_and(|s| !s.current_session)
+                        || job
+                            .download_sync
+                            .as_ref()
+                            .is_some_and(|d| !d.current_session)
                     {
                         return None;
                     }
@@ -387,6 +393,7 @@ impl TransferManager {
                     new_job.profile_identity = job.profile_identity.clone();
                     new_job.download_destination = job.download_destination.clone();
                     new_job.sync_source = job.sync_source.clone();
+                    new_job.download_sync = job.download_sync.clone();
                     new_job.remote_source = job.remote_source.clone();
                     new_job.url_import = job.url_import.clone();
                     new_job.restore_guard = job.restore_guard.clone();

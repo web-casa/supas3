@@ -59,6 +59,28 @@ impl WindowPlacement {
         }
     }
 
+    /// Deducts native titlebar and window-frame margins on platforms where
+    /// GPUI's `WindowBounds` specifies client-area dimensions (`Windows`),
+    /// keeping `calculate_window_rect` from pushing the titlebar above `y = 0`
+    /// or the bottom edge into the taskbar on compact or high-DPI displays.
+    pub fn usable_display_area(raw: (f32, f32), reserve_win32_frame: bool) -> (f32, f32) {
+        if !reserve_win32_frame {
+            return raw;
+        }
+        let (w, h) = raw;
+        let usable_w = if w.is_finite() && w > 0.0 {
+            (w - 24.0).max(320.0).min(w)
+        } else {
+            w
+        };
+        let usable_h = if h.is_finite() && h > 0.0 {
+            (h - 48.0).max(240.0).min(h)
+        } else {
+            h
+        };
+        (usable_w, usable_h)
+    }
+
     /// Computes the window size to restore against the active display's visible
     /// bounds. Display bounds take precedence over the `900×540` minimum on
     /// small or high-DPI screens so the window never opens off-screen.
@@ -538,6 +560,30 @@ mod tests {
         assert_eq!(
             large.resolved_size(Some((2560.0, 1440.0))),
             (1920.0, 1080.0)
+        );
+
+        // Windows client-area frame allowance keeps both initial size and
+        // minimum size inside compact (1280x800 -> 1280x752 work area) and
+        // high-DPI (1920x1080 @ 175% -> 1097x569 work area) screens.
+        let win_wxga = WindowPlacement::usable_display_area((1280.0, 752.0), true);
+        assert_eq!(win_wxga, (1256.0, 704.0));
+        assert_eq!(
+            WindowPlacement::default().resolved_size(Some(win_wxga)),
+            (1200.0, 704.0)
+        );
+        let win_hidpi = WindowPlacement::usable_display_area((1097.0, 569.0), true);
+        assert_eq!(win_hidpi, (1073.0, 521.0));
+        assert_eq!(
+            WindowPlacement::default().resolved_size(Some(win_hidpi)),
+            (1073.0, 521.0)
+        );
+        assert_eq!(
+            WindowPlacement::resolved_min_size(Some(win_hidpi)),
+            (900.0, 521.0)
+        );
+        assert_eq!(
+            WindowPlacement::usable_display_area((1280.0, 752.0), false),
+            (1280.0, 752.0)
         );
 
         // Ordered writer skips stale sequence numbers so an old debounced write

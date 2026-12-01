@@ -2,8 +2,8 @@
 //! What the connection form collects, and how it becomes a backend profile.
 
 use supas3_core::credentials::{
-    credentials_match_for_secret_reuse, validate_endpoint_url_safe, Addressing, Compatibility,
-    CredentialType, Profile, Provider, SecretState,
+    credentials_match_for_secret_reuse, normalize_default_prefix, validate_endpoint_url_safe,
+    Addressing, Compatibility, CredentialType, ListVersion, Profile, Provider, SecretState,
 };
 
 /// The storage services the form offers.
@@ -13,17 +13,19 @@ pub enum Service {
     Oss,
     Cos,
     Obs,
+    R2,
     IdriveE2,
     Minio,
     Generic,
 }
 
 impl Service {
-    pub const ALL: [Service; 7] = [
+    pub const ALL: [Service; 8] = [
         Service::Aws,
         Service::Oss,
         Service::Cos,
         Service::Obs,
+        Service::R2,
         Service::IdriveE2,
         Service::Minio,
         Service::Generic,
@@ -36,18 +38,20 @@ impl Service {
             Self::Oss => "service.oss",
             Self::Cos => "service.cos",
             Self::Obs => "service.obs",
+            Self::R2 => "service.r2",
             Self::IdriveE2 => "service.idrive_e2",
             Self::Minio => "service.minio",
             Self::Generic => "service.generic",
         }
     }
 
-    fn provider(self) -> Option<Provider> {
+    pub fn provider(self) -> Option<Provider> {
         match self {
             Self::Aws => None,
             Self::Oss => Some(Provider::Oss),
             Self::Cos => Some(Provider::Cos),
             Self::Obs => Some(Provider::Obs),
+            Self::R2 => Some(Provider::R2),
             Self::IdriveE2 => Some(Provider::IdriveE2),
             Self::Minio => Some(Provider::Minio),
             Self::Generic => Some(Provider::Generic),
@@ -70,7 +74,7 @@ impl Service {
             Self::Cos => Some(format!("cos.{region}.myqcloud.com")),
             Self::Obs => Some(format!("obs.{region}.myhuaweicloud.com")),
             Self::IdriveE2 => Some(format!("s3.{region}.idrivee2.com")),
-            Self::Aws | Self::Minio | Self::Generic => None,
+            Self::Aws | Self::R2 | Self::Minio | Self::Generic => None,
         }
     }
 
@@ -81,6 +85,7 @@ impl Service {
             Self::Oss => "cn-hangzhou",
             Self::Cos => "ap-guangzhou",
             Self::Obs => "cn-north-4",
+            Self::R2 => "auto",
             Self::IdriveE2 => "us-west-1",
             Self::Minio => "us-east-1",
             Self::Generic => "us-east-1",
@@ -89,14 +94,19 @@ impl Service {
 
     /// The service a saved profile was created for.
     pub fn of(profile: &Profile) -> Self {
-        match (&profile.credential_type, profile.compat.provider) {
-            (CredentialType::CustomEndpoint { .. }, Provider::Oss) => Self::Oss,
-            (CredentialType::CustomEndpoint { .. }, Provider::Cos) => Self::Cos,
-            (CredentialType::CustomEndpoint { .. }, Provider::Obs) => Self::Obs,
-            (CredentialType::CustomEndpoint { .. }, Provider::IdriveE2) => Self::IdriveE2,
-            (CredentialType::CustomEndpoint { .. }, Provider::Minio) => Self::Minio,
-            (CredentialType::CustomEndpoint { .. }, Provider::Generic) => Self::Generic,
-            _ => Self::Aws,
+        match &profile.credential_type {
+            CredentialType::CustomEndpoint { .. } => match profile.compat.provider {
+                Provider::Oss => Self::Oss,
+                Provider::Cos => Self::Cos,
+                Provider::Obs => Self::Obs,
+                Provider::R2 => Self::R2,
+                Provider::IdriveE2 => Self::IdriveE2,
+                Provider::Minio => Self::Minio,
+                Provider::Generic => Self::Generic,
+            },
+            CredentialType::Manual { .. }
+            | CredentialType::SharedConfig { .. }
+            | CredentialType::Environment => Self::Aws,
         }
     }
 }
@@ -182,6 +192,8 @@ pub enum Problem {
     OssBucketHasUnderscore,
     /// The bucket would be part of an HTTPS host name; a dot breaks its certificate.
     BucketHasDot,
+    /// Optional default prefix is invalid (contains `..`, control chars, or exceeds 1024 bytes).
+    DefaultPrefixInvalid,
 }
 
 impl Problem {
@@ -199,6 +211,7 @@ impl Problem {
             Self::CosBucketNeedsAppId => "problem.cos_bucket_appid",
             Self::OssBucketHasUnderscore => "problem.oss_bucket_underscore",
             Self::BucketHasDot => "problem.bucket_dot",
+            Self::DefaultPrefixInvalid => "problem.default_prefix_invalid",
         }
     }
 }
@@ -247,8 +260,14 @@ pub struct Draft {
     /// Optional bucket to open directly, for credentials that cannot list buckets
     /// (required for OSS bucket-bound custom domains).
     pub bucket: String,
+    /// Optional starting folder prefix within `bucket`.
+    pub default_prefix: String,
     /// For Alibaba Cloud OSS: connect through a custom domain bound directly to `bucket`.
     pub bucket_domain: bool,
+    /// For Generic S3 endpoints: advanced addressing style override (`Path` or `Virtual`).
+    pub generic_addressing: Addressing,
+    /// For Generic S3 endpoints: advanced object listing version (`V2` or `V1`).
+    pub generic_list_version: ListVersion,
     /// For AWS: typed keys, a shared AWS config profile, or environment variables.
     pub aws_auth: AwsAuthMode,
 }
@@ -264,7 +283,10 @@ impl Draft {
             secret_key: String::new(),
             session_token: String::new(),
             bucket: String::new(),
+            default_prefix: String::new(),
             bucket_domain: false,
+            generic_addressing: Addressing::Path,
+            generic_list_version: ListVersion::V2,
             aws_auth: AwsAuthMode::AccessKeys,
         }
     }
@@ -297,7 +319,13 @@ impl Draft {
             secret_key: String::new(),
             session_token: String::new(),
             bucket: profile.compat.default_bucket.clone().unwrap_or_default(),
+            default_prefix: profile.compat.default_prefix.clone().unwrap_or_default(),
             bucket_domain: profile.compat.addressing == Addressing::BucketDomain,
+            generic_addressing: match profile.compat.addressing {
+                Addressing::Virtual => Addressing::Virtual,
+                _ => Addressing::Path,
+            },
+            generic_list_version: profile.compat.list_version,
             aws_auth,
         }
     }
@@ -367,7 +395,10 @@ impl Draft {
             problems.push(Problem::NameMissing);
         }
         if self.region.trim().is_empty()
-            && !matches!(self.service, Service::Generic | Service::Minio)
+            && !matches!(
+                self.service,
+                Service::Generic | Service::Minio | Service::R2
+            )
             && self.uses_access_keys()
         {
             problems.push(Problem::RegionMissing);
@@ -475,6 +506,11 @@ impl Draft {
                 }
                 _ => {}
             }
+            if !self.default_prefix.trim().is_empty()
+                && normalize_default_prefix(Some(&self.default_prefix)).is_err()
+            {
+                problems.push(Problem::DefaultPrefixInvalid);
+            }
         }
         problems
     }
@@ -526,10 +562,14 @@ impl Draft {
             // variables and ~/.aws/config.
             (!region.is_empty()).then(|| region.to_string())
         } else {
-            // A generic endpoint still needs a region to sign with.
+            // A generic/MinIO/R2 endpoint still needs a signing region.
             Some(
                 if region.is_empty() {
-                    "us-east-1"
+                    if self.service == Service::R2 {
+                        "auto"
+                    } else {
+                        "us-east-1"
+                    }
                 } else {
                     region
                 }
@@ -543,14 +583,11 @@ impl Draft {
         );
         let bucket = self.bucket.trim();
         let bucket = (!bucket.is_empty()).then(|| bucket.to_string());
+        let bucket_changed = existing.is_some_and(|ex| ex.compat.default_bucket != bucket);
         match existing {
             // The same service: keep what the user may have adjusted.
             Some(existing) if Service::of(existing) == self.service => {
                 profile.compat = existing.compat.clone();
-                // A saved prefix belongs to the bucket it was saved for.
-                if existing.compat.default_bucket != bucket {
-                    profile.compat.default_prefix = None;
-                }
             }
             // A new connection or a different service: that service's settings.
             _ => {
@@ -571,8 +608,29 @@ impl Draft {
             } else {
                 Addressing::Virtual
             };
+        } else if self.service == Service::Generic {
+            profile.compat.addressing = match self.generic_addressing {
+                Addressing::Virtual => Addressing::Virtual,
+                _ => Addressing::Path,
+            };
+            profile.compat.list_version = self.generic_list_version;
         }
-        profile.compat.default_bucket = bucket;
+        profile.compat.default_bucket = bucket.clone();
+        let normalized_prefix = if bucket.is_none() {
+            None
+        } else {
+            let typed = normalize_default_prefix(Some(&self.default_prefix))
+                .ok()
+                .flatten();
+            // A saved prefix belongs to the bucket it was saved for: if the bucket
+            // changed and the prefix was left untouched from the old bucket, drop it.
+            if bucket_changed && existing.is_some_and(|ex| ex.compat.default_prefix == typed) {
+                None
+            } else {
+                typed
+            }
+        };
+        profile.compat.default_prefix = normalized_prefix;
         let token = self.session_token.trim();
         profile.session_token = (!token.is_empty()).then(|| token.to_string());
         profile
@@ -933,6 +991,48 @@ mod tests {
     fn only_untested_services_are_marked_unverified() {
         assert!(Service::Oss.is_verified() && Service::Cos.is_verified());
         assert!(Service::Aws.is_verified() && Service::Generic.is_verified());
+        assert!(Service::R2.is_verified() && Service::Minio.is_verified());
         assert!(!Service::Obs.is_verified());
+    }
+
+    #[test]
+    fn r2_preset_default_prefix_and_generic_advanced_options_round_trip() {
+        let mut r2 = Draft {
+            region: String::new(),
+            endpoint: "https://account123.r2.cloudflarestorage.com".into(),
+            bucket: "assets".into(),
+            default_prefix: "/uploads/2026".into(),
+            ..filled(Service::R2)
+        };
+        assert!(r2.problems(false).is_empty());
+        let saved = r2.to_profile(None);
+        assert_eq!(Service::of(&saved), Service::R2);
+        assert_eq!(saved.region.as_deref(), Some("auto"));
+        assert_eq!(saved.compat.addressing, Addressing::Path);
+        assert_eq!(saved.compat.list_version, ListVersion::V2);
+        assert_eq!(saved.compat.write_guard, WriteGuard::Conditional);
+        assert_eq!(
+            saved.compat.default_prefix.as_deref(),
+            Some("uploads/2026/")
+        );
+
+        // Invalid traversal default_prefix is rejected.
+        r2.default_prefix = "a/../secret".into();
+        assert_eq!(r2.problems(false), [Problem::DefaultPrefixInvalid]);
+
+        // Generic advanced options round-trip.
+        let generic = Draft {
+            region: String::new(),
+            endpoint: "https://s3.custom.local".into(),
+            generic_addressing: Addressing::Virtual,
+            generic_list_version: ListVersion::V1,
+            ..filled(Service::Generic)
+        };
+        let gp = generic.to_profile(None);
+        assert_eq!(gp.compat.addressing, Addressing::Virtual);
+        assert_eq!(gp.compat.list_version, ListVersion::V1);
+        let back = Draft::from_profile(&gp);
+        assert_eq!(back.generic_addressing, Addressing::Virtual);
+        assert_eq!(back.generic_list_version, ListVersion::V1);
     }
 }

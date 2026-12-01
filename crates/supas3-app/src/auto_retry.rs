@@ -29,6 +29,10 @@ pub fn transient(message: &str) -> bool {
         "cancel",
         "invalid",
         "signaturedoesnotmatch",
+        "archive restore required",
+        "invalidobjectstate",
+        "archive storage class",
+        "unfreeze",
         // This computer's own trouble, which waiting does not mend.
         "no space left",
         "disk full",
@@ -172,6 +176,8 @@ mod tests {
             "IO error: No space left on device (os error 28)",
             "Cannot read upload file '/home/a/2500/x.bin': Permission denied",
             "The key photos/5003.jpg failed: unexplained",
+            "Archive restore required: object is archived in GLACIER. Unfreeze it first.",
+            "S3 error: InvalidObjectState (network timeout happened earlier)",
         ] {
             assert!(!transient(message), "{message}");
         }

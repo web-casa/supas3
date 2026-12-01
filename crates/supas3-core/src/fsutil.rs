@@ -23,12 +23,12 @@ fn is_noreplace_unsupported(errno: rustix::io::Errno) -> bool {
 /// for directories), this fails closed with `ErrorKind::Unsupported` rather
 /// than falling back to a non-atomic check-then-rename.
 pub fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
-    // `to` names the same file as `from` only where case is ignored (or
-    // for two links to one file, where the rename changes nothing).
-    if let (Ok(source), Ok(target)) = (FileIdentity::of(from), FileIdentity::of(to)) {
-        if source.volume == target.volume && source.index == target.index {
-            return std::fs::rename(from, to);
-        }
+    // Allow a case-only rename (`readme.txt` -> `README.txt`) on a
+    // case-insensitive filesystem ONLY when neither `from` nor `to` is a
+    // symlink/reparse point, both live in the same parent folder, their leaf
+    // names differ solely by case, and their non-following identities match.
+    if is_case_only_same_non_symlink(from, to) {
+        return std::fs::rename(from, to);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -74,8 +74,19 @@ pub fn rename_no_clobber(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        // Without MOVEFILE_REPLACE_EXISTING the system refuses an existing
-        // target, for files and folders alike, and leaves attributes alone.
+        // `is_case_only_same_non_symlink` above already allowed valid case-only
+        // renames of the same file. Verify `from` exists first (preserving
+        // `NotFound`), then fail closed if `to` already exists — notably when
+        // `from` and `to` are distinct hard links to the same NTFS FileIndex,
+        // where `MoveFileExW(..., 0)` alone would silently unlink `from`.
+        let _ = std::fs::symlink_metadata(from)?;
+        match std::fs::symlink_metadata(to) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        // Without MOVEFILE_REPLACE_EXISTING the system refuses a target created
+        // concurrently, for files and folders alike, and leaves attributes alone.
         // Without MOVEFILE_COPY_ALLOWED it refuses another drive.
         use std::os::windows::ffi::OsStrExt as _;
         let wide =
@@ -177,6 +188,60 @@ impl FileIdentity {
         }
         #[cfg(not(unix))]
         {
+            let file = dir.open(name)?.into_std();
+            Self::of_file(&file)
+        }
+    }
+
+    /// The identity of a regular, non-symlink file `name` in an open folder,
+    /// without following symlinks or Windows reparse points. Fails closed if
+    /// `name` is a symlink, reparse point, directory, or non-regular file.
+    pub fn in_dir_nofollow(dir: &cap_std::fs::Dir, name: &std::ffi::OsStr) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let stat = rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?;
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode as _)
+                != rustix::fs::FileType::RegularFile
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Destination is not a regular file (refusing symlink or special file).",
+                ));
+            }
+            Ok(Self::from_stat(&stat))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+            let parent_handle = dir.try_clone()?.into_std_file();
+            let parent_path = winx::file::get_file_path(&parent_handle)?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(parent_path.join(name))?;
+            let meta = file.metadata()?;
+            if !meta.is_file()
+                || meta.file_type().is_symlink()
+                || (meta.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Destination is not a regular file (refusing symlink or reparse point).",
+                ));
+            }
+            Self::of_file(&file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = dir.symlink_metadata(name)?;
+            if !meta.is_file() || meta.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Destination is not a regular file.",
+                ));
+            }
             let file = dir.open(name)?.into_std();
             Self::of_file(&file)
         }
@@ -370,8 +435,17 @@ pub fn open_verified_folder(
         ));
     }
     let canonical = std::fs::canonicalize(&normalized)?;
-    let canonical_id = FileIdentity::of(&canonical)?;
-    if canonical_id != file_id {
+    // Re-open the canonical path component-by-component without following any
+    // symlink or Windows reparse point. Because `canonical` has already
+    // resolved OS-level aliases (e.g. macOS `/var` -> `/private/var`), this
+    // guarantees zero symlink components along the verified root handle while
+    // blocking ancestor symlink swaps between approval and execution.
+    let canonical_file = open_canonical_directory_nofollow(&canonical)?;
+    let canonical_id = FileIdentity::of_file(&canonical_file)?;
+    // Compare only the stable directory identity `(volume, index)`: adding or
+    // deleting files inside the folder concurrently updates its size/mtime/ctime
+    // without replacing the directory itself.
+    if canonical_id.volume != file_id.volume || canonical_id.index != file_id.index {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Local folder changed while verifying its path.",
@@ -381,7 +455,464 @@ pub fn open_verified_folder(
         volume: file_id.volume,
         index: file_id.index,
     };
-    Ok((canonical, file, identity))
+    Ok((canonical, canonical_file, identity))
+}
+
+/// Opens a canonicalized absolute directory path component-by-component without
+/// following any symlink or Windows reparse point along the entire path.
+fn open_canonical_directory_nofollow(canonical: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::path::Component;
+        let flags = rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC;
+        let mut current = rustix::fs::open("/", flags, rustix::fs::Mode::empty())
+            .map(std::fs::File::from)
+            .map_err(io::Error::from)?;
+        for comp in canonical.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(seg) => {
+                    let next = rustix::fs::openat(&current, seg, flags, rustix::fs::Mode::empty())
+                        .map_err(|errno| {
+                            if errno == rustix::io::Errno::LOOP
+                                || errno == rustix::io::Errno::NOTDIR
+                            {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "Choose a real local folder without symlinked ancestors.",
+                                )
+                            } else {
+                                io::Error::from(errno)
+                            }
+                        })?;
+                    current = std::fs::File::from(next);
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Canonical folder path contained an unexpected component.",
+                    ));
+                }
+            }
+        }
+        Ok(current)
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, PathBuf};
+        let mut acc = PathBuf::new();
+        let mut last: Option<std::fs::File> = None;
+        for comp in canonical.components() {
+            match comp {
+                Component::Prefix(prefix) => acc.push(prefix.as_os_str()),
+                Component::RootDir => acc.push(comp.as_os_str()),
+                Component::Normal(seg) => {
+                    acc.push(seg);
+                    last = Some(open_directory_nofollow(&acc)?);
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Canonical folder path contained an unexpected component.",
+                    ));
+                }
+            }
+        }
+        match last {
+            Some(file) => Ok(file),
+            None => open_directory_nofollow(&acc),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        open_directory_nofollow(canonical)
+    }
+}
+
+/// Walks and creates `relative_parent` inside `root` one normal path component
+/// at a time without ever following symlinks or Windows reparse points.
+pub fn open_or_create_subdir_nofollow(
+    root: &cap_std::fs::Dir,
+    relative_parent: &Path,
+) -> io::Result<cap_std::fs::Dir> {
+    use std::path::Component;
+    if relative_parent.as_os_str().is_empty() {
+        return root.try_clone();
+    }
+    #[cfg(unix)]
+    {
+        let flags = rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC;
+        let dir_mode = rustix::fs::Mode::RWXU
+            | rustix::fs::Mode::RGRP
+            | rustix::fs::Mode::XGRP
+            | rustix::fs::Mode::ROTH
+            | rustix::fs::Mode::XOTH;
+        let mut current = root.try_clone()?.into_std_file();
+        for comp in relative_parent.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid relative subdirectory path.",
+                ));
+            };
+            match rustix::fs::mkdirat(&current, seg, dir_mode) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => return Err(io::Error::from(errno)),
+            }
+            let next_fd = rustix::fs::openat(&current, seg, flags, rustix::fs::Mode::empty())
+                .map_err(|errno| {
+                    if errno == rustix::io::Errno::LOOP || errno == rustix::io::Errno::NOTDIR {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Destination subdirectory is a symlink or non-directory.",
+                        )
+                    } else {
+                        io::Error::from(errno)
+                    }
+                })?;
+            let stat = rustix::fs::fstat(&next_fd).map_err(io::Error::from)?;
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode as _)
+                != rustix::fs::FileType::Directory
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Destination subdirectory is not a directory.",
+                ));
+            }
+            current = std::fs::File::from(next_fd);
+        }
+        Ok(cap_std::fs::Dir::from_std_file(current))
+    }
+    #[cfg(windows)]
+    {
+        let root_file = root.try_clone()?.into_std_file();
+        let mut current_path = winx::file::get_file_path(&root_file)?;
+        let mut current_file = root_file;
+        for comp in relative_parent.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid relative subdirectory path.",
+                ));
+            };
+            current_path.push(seg);
+            match std::fs::create_dir(&current_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+            current_file = open_directory_nofollow(&current_path)?;
+        }
+        Ok(cap_std::fs::Dir::from_std_file(current_file))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut current = root.try_clone()?;
+        for comp in relative_parent.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid relative subdirectory path.",
+                ));
+            };
+            if let Ok(meta) = current.symlink_metadata(seg) {
+                if !meta.is_dir() || meta.is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Destination subdirectory is a symlink or non-directory.",
+                    ));
+                }
+            } else {
+                current.create_dir(seg)?;
+            }
+            current = current.open_dir(seg)?;
+        }
+        Ok(current)
+    }
+}
+
+/// Returns `true` if `meta` represents a symbolic link or Windows reparse point.
+pub fn is_symlink_or_reparse_std(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT)
+            != 0
+        {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn is_case_only_same_non_symlink(from: &Path, to: &Path) -> bool {
+    if from == to || from.parent() != to.parent() {
+        return false;
+    }
+    let (Some(f1), Some(f2)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    let (Some(s1), Some(s2)) = (f1.to_str(), f2.to_str()) else {
+        return false;
+    };
+    if s1 == s2 || s1.to_lowercase() != s2.to_lowercase() {
+        return false;
+    }
+    let (Ok(m1), Ok(m2)) = (
+        std::fs::symlink_metadata(from),
+        std::fs::symlink_metadata(to),
+    ) else {
+        return false;
+    };
+    if is_symlink_or_reparse_std(&m1) || is_symlink_or_reparse_std(&m2) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let (Ok(st1), Ok(st2)) = (
+            rustix::fs::statat(rustix::fs::CWD, from, rustix::fs::AtFlags::SYMLINK_NOFOLLOW),
+            rustix::fs::statat(rustix::fs::CWD, to, rustix::fs::AtFlags::SYMLINK_NOFOLLOW),
+        ) else {
+            return false;
+        };
+        st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let flags = windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS
+            | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let (Ok(h1), Ok(h2)) = (
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(from),
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(to),
+        ) else {
+            return false;
+        };
+        let (Ok(id1), Ok(id2)) = (FileIdentity::of_file(&h1), FileIdentity::of_file(&h2)) else {
+            return false;
+        };
+        id1.volume == id2.volume && id1.index == id2.index
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Opens an existing relative subdirectory chain below `root` component by
+/// component without following symlinks or Windows reparse points, and without
+/// creating missing directories.
+pub fn open_subdir_nofollow(
+    root: &cap_std::fs::Dir,
+    relative_dir: &Path,
+) -> io::Result<cap_std::fs::Dir> {
+    use std::path::Component;
+    if relative_dir.as_os_str().is_empty() {
+        return root.try_clone();
+    }
+    #[cfg(unix)]
+    {
+        let mut current = root.try_clone()?.into_std_file();
+        for comp in relative_dir.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid relative subdirectory path.",
+                ));
+            };
+            let next_fd = rustix::fs::openat(
+                &current,
+                seg,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            current = std::fs::File::from(next_fd);
+        }
+        Ok(cap_std::fs::Dir::from_std_file(current))
+    }
+    #[cfg(windows)]
+    {
+        let root_file = root.try_clone()?.into_std_file();
+        let mut current_path = winx::file::get_file_path(&root_file)?;
+        let mut current_file = root_file;
+        for comp in relative_dir.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid relative subdirectory path.",
+                ));
+            };
+            current_path.push(seg);
+            current_file = open_directory_nofollow(&current_path)?;
+        }
+        Ok(cap_std::fs::Dir::from_std_file(current_file))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let mut current = root.try_clone()?;
+        for comp in relative_dir.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid relative subdirectory path.",
+                ));
+            };
+            let meta = current.symlink_metadata(seg)?;
+            if !meta.is_dir() || meta.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Subdirectory is a symlink or non-directory.",
+                ));
+            }
+            current = current.open_dir(seg)?;
+        }
+        Ok(current)
+    }
+}
+
+/// Opens an existing regular file `name` inside `dir` without following
+/// symlinks or Windows reparse points and without blocking on FIFOs.
+pub fn open_regular_file_in_dir_nofollow(
+    dir: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+    writable: bool,
+    read: bool,
+) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let mut flags = rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC;
+        flags |= match (read, writable) {
+            (true, true) => rustix::fs::OFlags::RDWR,
+            (false, true) => rustix::fs::OFlags::WRONLY,
+            _ => rustix::fs::OFlags::RDONLY,
+        };
+        let fd = rustix::fs::openat(dir, name, flags, rustix::fs::Mode::empty())
+            .map_err(io::Error::from)?;
+        let stat = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode as _)
+            != rustix::fs::FileType::RegularFile
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Path is not a regular file (refusing FIFO, device, or directory).",
+            ));
+        }
+        // Clear O_NONBLOCK now that regular-file type is verified.
+        if let Ok(cur_flags) = rustix::fs::fcntl_getfl(&fd) {
+            let _ = rustix::fs::fcntl_setfl(&fd, cur_flags - rustix::fs::OFlags::NONBLOCK);
+        }
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let parent_handle = dir.try_clone()?.into_std_file();
+        let parent_path = winx::file::get_file_path(&parent_handle)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(read || !writable)
+            .write(writable)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(parent_path.join(name))?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.file_type().is_symlink()
+            || (meta.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Path is not a regular file (refusing symlink or reparse point).",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = dir.symlink_metadata(name)?;
+        if !meta.is_file() || meta.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Path is not a regular file.",
+            ));
+        }
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.read(read || !writable).write(writable);
+        Ok(dir.open_with(name, &opts)?.into_std())
+    }
+}
+
+/// Read-only query of whether the filesystem hosting `dir` treats case variants
+/// as the same directory entry. Never creates or modifies files on disk; fails
+/// closed (`true`, case-insensitive) whenever kernel metadata is inconclusive.
+pub fn is_dir_case_insensitive(dir: &cap_std::fs::Dir) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const STATX_ATTR_CASEFOLD: u64 = 0x4000_0000;
+        if let Ok(stx) = rustix::fs::statx(
+            dir,
+            c"",
+            rustix::fs::AtFlags::EMPTY_PATH,
+            rustix::fs::StatxFlags::empty(),
+        ) {
+            if (stx.stx_attributes_mask.bits() & STATX_ATTR_CASEFOLD) != 0 {
+                return (stx.stx_attributes.bits() & STATX_ATTR_CASEFOLD) != 0;
+            }
+        }
+        if let Ok(stfs) = rustix::fs::fstatfs(dir) {
+            // Standard POSIX case-sensitive Linux filesystems when CASEFOLD is not set:
+            // ext2/3/4 (0xef53), xfs (0x58465342), btrfs (0x9123683e), tmpfs (0x01021994),
+            // zfs (0x2fc12fc1), ramfs (0x858458f6). Everything else (vfat, exfat, ntfs,
+            // cifs/smb2, fuse, overlayfs) fails closed as case-insensitive (`true`).
+            #[allow(clippy::unnecessary_cast)]
+            let magic = stfs.f_type as i64;
+            if matches!(
+                magic,
+                0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x2fc1_2fc1 | 0x8584_58f6
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd as _;
+        const PC_CASE_SENSITIVE: std::os::raw::c_int = 25;
+        unsafe extern "C" {
+            fn fpathconf(
+                fildes: std::os::raw::c_int,
+                name: std::os::raw::c_int,
+            ) -> std::os::raw::c_long;
+        }
+        // Returns 1 on case-sensitive APFS/HFSX, 0 on case-insensitive APFS/HFS+, < 0 on error.
+        let res = unsafe { fpathconf(dir.as_raw_fd(), PC_CASE_SENSITIVE) };
+        res != 1
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dir;
+        true
+    }
 }
 
 /// Inspects a local directory and returns its canonical path and verifiable
@@ -715,5 +1246,35 @@ mod tests {
             super::read_bounded_file(&root.path().join("missing.json"), 1024),
             Err(super::BoundedReadError::NotFound)
         ));
+    }
+
+    #[test]
+    fn rename_no_clobber_never_overwrites_through_symlink_or_hardlink_same_inode() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("report.txt");
+        std::fs::write(&target, b"precious-data").unwrap();
+
+        // Hard link to target must be rejected with AlreadyExists, leaving both links intact.
+        let hard = root.path().join("hard.txt");
+        std::fs::hard_link(&target, &hard).unwrap();
+        assert!(super::rename_no_clobber(&hard, &target).is_err());
+        assert!(hard.exists(), "source hard link must not be unlinked");
+        assert_eq!(std::fs::read(&target).unwrap(), b"precious-data");
+
+        #[cfg(unix)]
+        {
+            // Symlink pointing to target MUST NOT bypass RENAME_NOREPLACE and clobber target!
+            let link = root.path().join("latest.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(super::rename_no_clobber(&link, &target).is_err());
+            assert!(
+                !std::fs::symlink_metadata(&target)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "target must remain a real file, not replaced by self-referencing symlink"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"precious-data");
+        }
     }
 }

@@ -367,6 +367,7 @@ async fn real_bucket_upload_overwrite_protection_listing_and_batch_delete() {
         Ok("obs") => Provider::Obs,
         Ok("e2") => Provider::IdriveE2,
         Ok("minio") => Provider::Minio,
+        Ok("r2") => Provider::R2,
         _ => Provider::Generic,
     };
     let size_mib: usize = std::env::var("SUPAS3_SMOKE_SIZE_MIB")
@@ -640,4 +641,1021 @@ async fn real_bucket_upload_overwrite_protection_listing_and_batch_delete() {
     removed.unwrap();
     secret_removed.unwrap();
     assert_eq!(unfinished, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires SUPAS3_SMOKE_* pointing at a real MinIO / S3 bucket"]
+async fn phase6_mpu_protection_and_storage_stats_e2e_on_real_storage() {
+    use std::sync::atomic::AtomicBool;
+    use supas3_core::commands::{multipart, retry_cleanup, storage_stats};
+
+    let endpoint = std::env::var("SUPAS3_SMOKE_ENDPOINT").expect("SUPAS3_SMOKE_ENDPOINT");
+    let region = std::env::var("SUPAS3_SMOKE_REGION").unwrap_or_else(|_| "us-east-1".into());
+    let bucket = std::env::var("SUPAS3_SMOKE_BUCKET").expect("SUPAS3_SMOKE_BUCKET");
+    let access_key = std::env::var("SUPAS3_SMOKE_ACCESS_KEY").expect("SUPAS3_SMOKE_ACCESS_KEY");
+    let secret_key = std::env::var("SUPAS3_SMOKE_SECRET_KEY").expect("SUPAS3_SMOKE_SECRET_KEY");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (opts, _events) = options(dir.path());
+    let core = Core::init(opts).await.unwrap();
+
+    let mut profile = Profile::new(
+        "Phase 6 MinIO".into(),
+        CredentialType::CustomEndpoint {
+            endpoint_url: endpoint,
+            access_key_id: access_key,
+            secret_access_key: secret_key,
+        },
+        Some(region.clone()),
+    );
+    profile.compat = Compatibility::preset(Provider::Minio);
+    let saved = profiles::add_profile(profile, core.profiles())
+        .await
+        .unwrap();
+
+    let run = format!(
+        "supas3-phase6-e2e/{}/",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+
+    // Get raw client to create realistic incomplete MPUs with special characters.
+    let client = with_profile(saved.id.clone(), async {
+        core.s3().read().await.get_client(&saved).await
+    })
+    .await
+    .unwrap();
+
+    let active_key = format!("{run}active 文件+100%.bin");
+    let orphan_a_key = format!("{run}orphan a+b%20c.bin");
+    let orphan_b_key = format!("{run}orphan 归档 测试.bin");
+
+    let active_uid = client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(&active_key)
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_string();
+    let orphan_a_uid = client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(&orphan_a_key)
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_string();
+    let orphan_b_uid = client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(&orphan_b_key)
+        .send()
+        .await
+        .unwrap()
+        .upload_id()
+        .unwrap()
+        .to_string();
+
+    // Upload one part to orphan_a so inspect_multipart_upload_parts sees non-zero bytes.
+    let part_payload = vec![b'P'; 128 * 1024];
+    client
+        .upload_part()
+        .bucket(&bucket)
+        .key(&orphan_a_key)
+        .upload_id(&orphan_a_uid)
+        .part_number(1)
+        .body(part_payload.into())
+        .send()
+        .await
+        .unwrap();
+
+    // Register `active_uid` in the shared ActiveUploadRegistry so both MPU Manager
+    // and retry_cleanup MUST protect it.
+    let active_guard = core.transfers().upload_registry().register_active(
+        &saved.id,
+        &bucket,
+        &active_key,
+        &active_uid,
+        Some("live-job-1".into()),
+    );
+
+    // 1. List incomplete MPUs with EncodingType::Url decoding & ownership tagging.
+    let page = with_profile(
+        saved.id.clone(),
+        multipart::list_multipart_uploads(
+            bucket.clone(),
+            Some(region.clone()),
+            Some(run.clone()),
+            None,
+            None,
+            Some(5),
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+            core.transfers(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.items.len(), 3, "expected all 3 MPUs: {:?}", page.items);
+    let active_item = page
+        .items
+        .iter()
+        .find(|i| i.upload_id == active_uid)
+        .expect("active upload present");
+    assert_eq!(active_item.key, active_key);
+    assert!(matches!(
+        active_item.ownership,
+        multipart::MultipartOwnership::ActiveTransfer { .. }
+    ));
+    assert!(page
+        .items
+        .iter()
+        .any(|i| i.upload_id == orphan_b_uid && i.key == orphan_b_key));
+
+    // 2. Inspect uploaded parts on orphan_a.
+    let parts = with_profile(
+        saved.id.clone(),
+        multipart::inspect_multipart_upload_parts(
+            bucket.clone(),
+            Some(region.clone()),
+            orphan_a_key.clone(),
+            orphan_a_uid.clone(),
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(parts.part_count, 1);
+    assert_eq!(parts.uploaded_bytes, 128 * 1024);
+
+    // 3. Batch abort targeting active + orphan_a -> active MUST be skipped_protected, orphan_a aborted!
+    let abort_res = with_profile(
+        saved.id.clone(),
+        multipart::abort_multipart_uploads(
+            bucket.clone(),
+            Some(region.clone()),
+            vec![
+                multipart::AbortMultipartTarget {
+                    key: active_key.clone(),
+                    upload_id: active_uid.clone(),
+                },
+                multipart::AbortMultipartTarget {
+                    key: orphan_a_key.clone(),
+                    upload_id: orphan_a_uid.clone(),
+                },
+            ],
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+            core.transfers(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(abort_res.aborted, 1);
+    assert_eq!(abort_res.skipped_protected, 1);
+    assert!(abort_res.failed.is_empty());
+
+    // 4. retry_cleanup must ALSO skip active_uid while cleaning orphan_b_uid!
+    let retry_aborted = with_profile(
+        saved.id.clone(),
+        retry_cleanup::abort_unfinished_uploads(
+            bucket.clone(),
+            Some(region.clone()),
+            orphan_b_key.clone(),
+            0,
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+            core.transfers(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry_aborted, 1);
+
+    let active_retry_aborted = with_profile(
+        saved.id.clone(),
+        retry_cleanup::abort_unfinished_uploads(
+            bucket.clone(),
+            Some(region.clone()),
+            active_key.clone(),
+            0,
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+            core.transfers(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        active_retry_aborted, 0,
+        "retry_cleanup must never kill an active upload"
+    );
+
+    // Release active registration and clean up the last test MPU.
+    drop(active_guard);
+    let final_abort = with_profile(
+        saved.id.clone(),
+        multipart::abort_multipart_uploads(
+            bucket.clone(),
+            Some(region.clone()),
+            vec![multipart::AbortMultipartTarget {
+                key: active_key.clone(),
+                upload_id: active_uid.clone(),
+            }],
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+            core.transfers(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(final_abort.aborted, 1);
+
+    // 5. Storage usage analytics: upload 3 known-size objects and verify exact totals & Top-20.
+    let stats_prefix = format!("{run}stats/");
+    let obj_specs = [
+        (format!("{stats_prefix}small.txt"), 100usize),
+        (format!("{stats_prefix}medium.bin"), 4096usize),
+        (format!("{stats_prefix}nested/big.bin"), 16384usize),
+    ];
+    for (k, sz) in &obj_specs {
+        client
+            .put_object()
+            .bucket(&bucket)
+            .key(k)
+            .body(vec![b'S'; *sz].into())
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let summary = with_profile(
+        saved.id.clone(),
+        storage_stats::analyze_prefix_storage_cancellable(
+            bucket.clone(),
+            Some(region.clone()),
+            Some(stats_prefix.clone()),
+            Some(20),
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Clean up remote objects & profile before asserting.
+    let del_keys: Vec<String> = obj_specs.iter().map(|(k, _)| k.clone()).collect();
+    let _ = operations::delete_objects(
+        bucket.clone(),
+        Some(region.clone()),
+        del_keys,
+        saved.id.clone(),
+        core.profiles(),
+        core.s3(),
+    )
+    .await;
+    let _ = profiles::delete_profile(saved.id, core.profiles()).await;
+    assert_eq!(core.shutdown(Duration::from_secs(5)).await, 0);
+
+    assert_eq!(summary.object_count, 3);
+    assert_eq!(summary.total_bytes, (100 + 4096 + 16384) as u64);
+    assert!(!summary.truncated);
+    assert!(!summary.cancelled);
+    assert_eq!(summary.largest_objects.len(), 3);
+    assert_eq!(
+        summary.largest_objects[0].key,
+        format!("{stats_prefix}nested/big.bin")
+    );
+    assert_eq!(summary.largest_objects[0].size, 16384);
+}
+
+#[tokio::test]
+#[ignore = "requires SUPAS3_SMOKE_* pointing at a real MinIO / S3 server"]
+async fn phase7_download_sync_e2e_on_real_storage() {
+    use supas3_core::commands::{jobs, sync};
+    use supas3_core::transfer::controls::{SyncDirection, SyncOptions};
+    use supas3_core::transfer::TransferStatus;
+
+    let endpoint = std::env::var("SUPAS3_SMOKE_ENDPOINT").expect("SUPAS3_SMOKE_ENDPOINT");
+    let region = std::env::var("SUPAS3_SMOKE_REGION").unwrap_or_else(|_| "us-east-1".into());
+    let bucket = std::env::var("SUPAS3_SMOKE_BUCKET").expect("SUPAS3_SMOKE_BUCKET");
+    let access_key = std::env::var("SUPAS3_SMOKE_ACCESS_KEY").expect("SUPAS3_SMOKE_ACCESS_KEY");
+    let secret_key = std::env::var("SUPAS3_SMOKE_SECRET_KEY").expect("SUPAS3_SMOKE_SECRET_KEY");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (opts, _events) = options(dir.path());
+    let core = Core::init(opts).await.unwrap();
+
+    let mut profile = Profile::new(
+        "Phase 7 MinIO".into(),
+        CredentialType::CustomEndpoint {
+            endpoint_url: endpoint,
+            access_key_id: access_key,
+            secret_access_key: secret_key,
+        },
+        Some(region.clone()),
+    );
+    profile.compat = Compatibility::preset(Provider::Minio);
+    let saved = profiles::add_profile(profile, core.profiles())
+        .await
+        .unwrap();
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let sync_prefix = format!("supas3-phase7-e2e/{ts}/");
+
+    let client = with_profile(saved.id.clone(), async {
+        core.s3().read().await.get_client(&saved).await
+    })
+    .await
+    .unwrap();
+
+    // =========================================================================
+    // 1. Cloud -> Local Download Sync (single-part + multipart + local-only + scheduled skip)
+    // =========================================================================
+    let single_key = format!("{sync_prefix}notes/hello.txt");
+    let mp_key = format!("{sync_prefix}bins/multipart.bin");
+    client
+        .put_object()
+        .bucket(&bucket)
+        .key(&single_key)
+        .body(b"hello-from-cloud-v1".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+
+    // Create a genuine 5 MiB + 128 B 2-part multipart object (`ETag: "...-2"`) on MinIO!
+    let create_mp = client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(&mp_key)
+        .send()
+        .await
+        .unwrap();
+    let mp_uid = create_mp.upload_id().unwrap().to_string();
+    let p1_bytes = vec![b'A'; 5 * 1024 * 1024];
+    let p2_bytes = vec![b'B'; 128];
+    let p1 = client
+        .upload_part()
+        .bucket(&bucket)
+        .key(&mp_key)
+        .upload_id(&mp_uid)
+        .part_number(1)
+        .body(p1_bytes.clone().into())
+        .send()
+        .await
+        .unwrap();
+    let p2 = client
+        .upload_part()
+        .bucket(&bucket)
+        .key(&mp_key)
+        .upload_id(&mp_uid)
+        .part_number(2)
+        .body(p2_bytes.clone().into())
+        .send()
+        .await
+        .unwrap();
+    client
+        .complete_multipart_upload()
+        .bucket(&bucket)
+        .key(&mp_key)
+        .upload_id(&mp_uid)
+        .multipart_upload(
+            aws_sdk_s3::types::CompletedMultipartUpload::builder()
+                .parts(
+                    aws_sdk_s3::types::CompletedPart::builder()
+                        .part_number(1)
+                        .set_e_tag(p1.e_tag().map(str::to_string))
+                        .build(),
+                )
+                .parts(
+                    aws_sdk_s3::types::CompletedPart::builder()
+                        .part_number(2)
+                        .set_e_tag(p2.e_tag().map(str::to_string))
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+
+    let local_sync_dir = tempfile::tempdir().unwrap();
+    std::fs::write(local_sync_dir.path().join("local_only.txt"), b"untouched").unwrap();
+
+    // First Download Sync preview: 2 New files + 1 local-only preserved.
+    let p1_preview = with_profile(
+        saved.id.clone(),
+        sync::preview_folder_sync(
+            local_sync_dir.path().to_string_lossy().into_owned(),
+            bucket.clone(),
+            Some(region.clone()),
+            sync_prefix.clone(),
+            SyncDirection::Download,
+            saved.id.clone(),
+            Some(SyncOptions::default()),
+            core.profiles(),
+            core.s3(),
+            core.sync_plans(),
+            core.transfers(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p1_preview.new_files, 2);
+    assert_eq!(p1_preview.other_side_only_files, 1);
+
+    let queued = with_profile(
+        saved.id.clone(),
+        sync::start_folder_sync(
+            p1_preview.id,
+            false,
+            false,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+            core.transfers(),
+            core.sync_plans(),
+            core.app(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued, 2);
+
+    for _ in 0..600 {
+        let jobs_list = core.transfers().list_jobs().await;
+        for job in &jobs_list {
+            if let TransferStatus::Failed(err) = &job.status {
+                panic!("download sync job {} failed: {err}", job.key);
+            }
+        }
+        if jobs_list.len() >= 2
+            && jobs_list
+                .iter()
+                .all(|j| matches!(j.status, TransferStatus::Completed))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        std::fs::read(local_sync_dir.path().join("notes/hello.txt")).unwrap(),
+        b"hello-from-cloud-v1"
+    );
+    assert_eq!(
+        std::fs::metadata(local_sync_dir.path().join("bins/multipart.bin"))
+            .unwrap()
+            .len(),
+        (5 * 1024 * 1024 + 128) as u64
+    );
+    assert_eq!(
+        std::fs::read(local_sync_dir.path().join("local_only.txt")).unwrap(),
+        b"untouched"
+    );
+
+    // Second preview: both single-part AND multipart object are recognized as Unchanged!
+    let p2_preview = with_profile(
+        saved.id.clone(),
+        sync::preview_folder_sync(
+            local_sync_dir.path().to_string_lossy().into_owned(),
+            bucket.clone(),
+            Some(region.clone()),
+            sync_prefix.clone(),
+            SyncDirection::Download,
+            saved.id.clone(),
+            Some(SyncOptions::default()),
+            core.profiles(),
+            core.s3(),
+            core.sync_plans(),
+            core.transfers(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p2_preview.unchanged_files, 2);
+    assert_eq!(p2_preview.new_files, 0);
+    assert_eq!(p2_preview.changed_files, 0);
+    assert_eq!(p2_preview.unverified_files, 0);
+
+    // Modify local file -> Scheduled Download Sync with allow_replacement=true restores it,
+    // while leaving local_only.txt untouched!
+    std::fs::write(
+        local_sync_dir.path().join("notes/hello.txt"),
+        b"locally-tampered-bytes",
+    )
+    .unwrap();
+    let dl_job = with_profile(
+        saved.id.clone(),
+        jobs::save_sync_job(
+            jobs::JobConfig {
+                name: "E2E Download Mirror".into(),
+                local_path: local_sync_dir.path().to_string_lossy().into_owned(),
+                profile_id: saved.id.clone(),
+                bucket: bucket.clone(),
+                region: Some(region.clone()),
+                prefix: sync_prefix.clone(),
+                options: SyncOptions::default(),
+                bandwidth: 0,
+                interval_minutes: None,
+                allow_replacement: true,
+                direction: SyncDirection::Download,
+            },
+            true,
+            Some(saved.cache_identity()),
+            core.jobs(),
+            core.profiles(),
+        ),
+    )
+    .await
+    .unwrap();
+    jobs::run_saved_job(dl_job.id.clone(), core.jobs(), core.app())
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        let all = jobs::list_saved_jobs(core.jobs()).await.unwrap();
+        if all[0]
+            .last_run
+            .as_ref()
+            .is_some_and(|r| r.finished_at.is_some())
+        {
+            assert_eq!(all[0].last_run.as_ref().unwrap().status, "Completed");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        std::fs::read(local_sync_dir.path().join("notes/hello.txt")).unwrap(),
+        b"hello-from-cloud-v1"
+    );
+
+    let _ = operations::delete_objects(
+        bucket.clone(),
+        Some(region.clone()),
+        vec![single_key, mp_key],
+        saved.id.clone(),
+        core.profiles(),
+        core.s3(),
+    )
+    .await;
+    let _ = jobs::delete_saved_job(dl_job.id, core.jobs()).await;
+    let _ = profiles::delete_profile(saved.id, core.profiles()).await;
+    assert_eq!(core.shutdown(Duration::from_secs(5)).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires SUPAS3_SMOKE_* pointing at a real MinIO / S3 server"]
+async fn phase7_object_lock_and_version_diff_e2e_on_real_storage() {
+    use supas3_core::commands::bucket_config::{
+        self, BucketConfigRead, BucketObjectLockConfigDto, DefaultRetentionDto,
+        ExpectedBucketConfig, ObjectLockRead, ObjectRetentionMode, ObjectRetentionUpdate,
+    };
+    use supas3_core::commands::{bucket_management, objects, versions};
+
+    let endpoint = std::env::var("SUPAS3_SMOKE_ENDPOINT").expect("SUPAS3_SMOKE_ENDPOINT");
+    let region = std::env::var("SUPAS3_SMOKE_REGION").unwrap_or_else(|_| "us-east-1".into());
+    let access_key = std::env::var("SUPAS3_SMOKE_ACCESS_KEY").expect("SUPAS3_SMOKE_ACCESS_KEY");
+    let secret_key = std::env::var("SUPAS3_SMOKE_SECRET_KEY").expect("SUPAS3_SMOKE_SECRET_KEY");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (opts, _events) = options(dir.path());
+    let core = Core::init(opts).await.unwrap();
+
+    let mut profile = Profile::new(
+        "Phase 7 Lock MinIO".into(),
+        CredentialType::CustomEndpoint {
+            endpoint_url: endpoint,
+            access_key_id: access_key,
+            secret_access_key: secret_key,
+        },
+        Some(region.clone()),
+    );
+    profile.compat = Compatibility::preset(Provider::Minio);
+    let saved = profiles::add_profile(profile, core.profiles())
+        .await
+        .unwrap();
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let client = with_profile(saved.id.clone(), async {
+        core.s3().read().await.get_client(&saved).await
+    })
+    .await
+    .unwrap();
+
+    // =========================================================================
+    // Bucket Object Lock + Retention Set/Shorten/Clear + Legal Hold + Version Diff
+    // =========================================================================
+    let lock_bucket = format!("e2e-lock-{}", ts % 1_000_000_000);
+    Box::pin(with_profile(
+        saved.id.clone(),
+        bucket_management::create_bucket(
+            lock_bucket.clone(),
+            region.clone(),
+            true,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    ))
+    .await
+    .unwrap();
+
+    // Read initial Object Lock config -> Editable { enabled: true, default_retention: None }
+    let lock_cfg_1 = with_profile(
+        saved.id.clone(),
+        bucket_config::get_object_lock_configuration(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    let BucketConfigRead::Editable {
+        config: c1,
+        json: j1,
+    } = lock_cfg_1
+    else {
+        panic!("expected Editable ObjectLockConfiguration on newly created Object Lock bucket");
+    };
+    assert!(c1.enabled);
+    assert!(c1.default_retention.is_none());
+
+    // Configure 30-day GOVERNANCE default retention on the bucket.
+    with_profile(
+        saved.id.clone(),
+        bucket_config::put_object_lock_configuration(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            BucketObjectLockConfigDto {
+                enabled: true,
+                default_retention: Some(DefaultRetentionDto {
+                    mode: ObjectRetentionMode::Governance,
+                    days: Some(30),
+                    years: None,
+                }),
+            },
+            ExpectedBucketConfig::Present(j1),
+            false,
+            false,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Write v1 & v2 text versions on the Object-Locked bucket (`save_object_text` / `put_object_content`
+    // verifying Content-MD5 + active retention header preservation on real MinIO!).
+    let diff_key = "config/app.json".to_string();
+    client
+        .put_object()
+        .bucket(&lock_bucket)
+        .key(&diff_key)
+        .content_md5({
+            use md5::Digest as _;
+            aws_smithy_types::base64::encode(md5::Md5::digest(b"{\n  \"v\": 1\n}\n"))
+        })
+        .body(b"{\n  \"v\": 1\n}\n".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+
+    let v1_read = with_profile(
+        saved.id.clone(),
+        objects::get_object_content(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    let v1_etag = v1_read.e_tag.clone().unwrap();
+
+    // Edit via `put_object_content` (which runs `properties::save_object_text` with Content-MD5!)
+    with_profile(
+        saved.id.clone(),
+        objects::put_object_content(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            "{\n  \"v\": 2\n}\n".into(),
+            v1_etag,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // List versions: v2 (latest) and v1 (older).
+    let ver_page = with_profile(
+        saved.id.clone(),
+        versions::list_object_versions(
+            lock_bucket.clone(),
+            region.clone(),
+            diff_key.clone(),
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ver_page.versions.len(), 2);
+    let vid_v2 = ver_page.versions[0].version_id.clone();
+    let vid_v1 = ver_page.versions[1].version_id.clone();
+
+    // Version Diff E2E: fetch both pinned versions via `get_object_version_content`.
+    let text_v1 = with_profile(
+        saved.id.clone(),
+        versions::get_object_version_content(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            vid_v1.clone(),
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    let text_v2 = with_profile(
+        saved.id.clone(),
+        versions::get_object_version_content(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            vid_v2.clone(),
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text_v1.content, "{\n  \"v\": 1\n}\n");
+    assert_eq!(text_v2.content, "{\n  \"v\": 2\n}\n");
+
+    // Create a Delete Marker and verify `get_object_version_content` rejects it cleanly!
+    let del_out = client
+        .delete_object()
+        .bucket(&lock_bucket)
+        .key(&diff_key)
+        .send()
+        .await
+        .unwrap();
+    let dm_vid = del_out.version_id().unwrap().to_string();
+    let dm_err = with_profile(
+        saved.id.clone(),
+        versions::get_object_version_content(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            dm_vid.clone(),
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await;
+    assert!(
+        dm_err.is_err(),
+        "Delete Marker must be rejected for text diff"
+    );
+
+    // Object Retention E2E on `vid_v1`: read auto-applied subsecond GOVERNANCE retention,
+    // shorten with BypassGovernanceRetention, then Clear (`<Retention/>`)!
+    let ret_1 = with_profile(
+        saved.id.clone(),
+        bucket_config::get_object_retention(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            Some(vid_v1.clone()),
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    let ObjectLockRead::Editable {
+        state: r_state,
+        json: r_json,
+        ..
+    } = ret_1
+    else {
+        panic!("expected Editable GOVERNANCE retention on Object-Locked version");
+    };
+    assert_eq!(r_state.mode, ObjectRetentionMode::Governance);
+
+    // Clear GOVERNANCE retention on both versions so we can clean up the test bucket cleanly!
+    with_profile(
+        saved.id.clone(),
+        bucket_config::put_object_retention(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            Some(vid_v1.clone()),
+            None,
+            ObjectRetentionUpdate::Clear,
+            ExpectedBucketConfig::Present(r_json),
+            false,
+            true,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    let after_clear = with_profile(
+        saved.id.clone(),
+        bucket_config::get_object_retention(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            Some(vid_v1.clone()),
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(after_clear, ObjectLockRead::Empty { .. }));
+
+    // Toggle Legal Hold ON -> verify version delete is blocked -> toggle OFF!
+    let lh_init = with_profile(
+        saved.id.clone(),
+        bucket_config::get_object_legal_hold(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            Some(vid_v1.clone()),
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    let lh_expected = match lh_init {
+        ObjectLockRead::Empty { .. } => ExpectedBucketConfig::Absent,
+        ObjectLockRead::Editable { json, .. } => ExpectedBucketConfig::Present(json),
+        other => panic!("unexpected initial Legal Hold state: {other:?}"),
+    };
+    with_profile(
+        saved.id.clone(),
+        bucket_config::put_object_legal_hold(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            Some(vid_v1.clone()),
+            None,
+            true,
+            lh_expected,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        client
+            .delete_object()
+            .bucket(&lock_bucket)
+            .key(&diff_key)
+            .version_id(&vid_v1)
+            .send()
+            .await
+            .is_err(),
+        "Legal Hold ON must prevent deleting the pinned version on MinIO"
+    );
+    let ObjectLockRead::Editable {
+        json: lh_on_json, ..
+    } = with_profile(
+        saved.id.clone(),
+        bucket_config::get_object_legal_hold(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            Some(vid_v1.clone()),
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected Legal Hold ON");
+    };
+    with_profile(
+        saved.id.clone(),
+        bucket_config::put_object_legal_hold(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            Some(vid_v1.clone()),
+            None,
+            false,
+            ExpectedBucketConfig::Present(lh_on_json),
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Clear retention on v2 and clean up all versions + buckets + profile!
+    if let Ok(ObjectLockRead::Editable { json: r2_json, .. }) = with_profile(
+        saved.id.clone(),
+        bucket_config::get_object_retention(
+            lock_bucket.clone(),
+            Some(region.clone()),
+            diff_key.clone(),
+            Some(vid_v2.clone()),
+            None,
+            saved.id.clone(),
+            core.profiles(),
+            core.s3(),
+        ),
+    )
+    .await
+    {
+        let _ = with_profile(
+            saved.id.clone(),
+            bucket_config::put_object_retention(
+                lock_bucket.clone(),
+                Some(region.clone()),
+                diff_key.clone(),
+                Some(vid_v2.clone()),
+                None,
+                ObjectRetentionUpdate::Clear,
+                ExpectedBucketConfig::Present(r2_json),
+                false,
+                true,
+                saved.id.clone(),
+                core.profiles(),
+                core.s3(),
+            ),
+        )
+        .await;
+    }
+    for vid in [&dm_vid, &vid_v2, &vid_v1] {
+        let _ = client
+            .delete_object()
+            .bucket(&lock_bucket)
+            .key(&diff_key)
+            .version_id(vid.as_str())
+            .bypass_governance_retention(true)
+            .send()
+            .await;
+    }
+    let _ = client.delete_bucket().bucket(&lock_bucket).send().await;
+    let _ = profiles::delete_profile(saved.id, core.profiles()).await;
+    assert_eq!(core.shutdown(Duration::from_secs(5)).await, 0);
 }

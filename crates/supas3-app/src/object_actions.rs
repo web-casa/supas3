@@ -193,10 +193,15 @@ const TEXT_ENDINGS: &[&str] = &[
 const TEXT_NAMES: &[&str] = &["dockerfile", "makefile", "license", "readme", "notice"];
 
 pub fn content_kind(name: &str) -> ContentKind {
-    let lower = name.to_lowercase();
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let lower = base.to_lowercase();
     let ending = match lower.rsplit_once('.') {
         Some((_, ending)) => ending,
-        None if TEXT_NAMES.contains(&lower.as_str()) => return ContentKind::Text,
+        None if TEXT_NAMES.contains(&lower.as_str())
+            || crate::syntax::infer_language(base) != "text" =>
+        {
+            return ContentKind::Text
+        }
         None => return ContentKind::Other,
     };
     match ending {
@@ -212,7 +217,9 @@ pub fn content_kind(name: &str) -> ContentKind {
             ContentKind::Media(MediaKind::Audio)
         }
         "mp4" | "mov" | "m4v" | "mkv" | "webm" => ContentKind::Media(MediaKind::Video),
-        _ if TEXT_ENDINGS.contains(&ending) => ContentKind::Text,
+        _ if TEXT_ENDINGS.contains(&ending) || crate::syntax::infer_language(base) != "text" => {
+            ContentKind::Text
+        }
         _ => ContentKind::Other,
     }
 }
@@ -653,10 +660,11 @@ pub fn can_restore(is_latest: bool, is_delete_marker: bool, status: &str) -> boo
 /// A version id short enough for a row; the full id is long and opaque.
 pub fn short_version_id(id: &str) -> String {
     const SHOWN: usize = 12;
-    if id.chars().count() <= SHOWN {
-        id.to_string()
+    let clean = crate::syntax::sanitize_display_label(id);
+    if clean.chars().count() <= SHOWN {
+        clean
     } else {
-        let head: String = id.chars().take(SHOWN).collect();
+        let head: String = clean.chars().take(SHOWN).collect();
         format!("{head}…")
     }
 }
@@ -670,6 +678,8 @@ pub fn sync_action_key(action: &str) -> &'static str {
         "Unchanged" => "sync.action_unchanged",
         "Skipped" => "sync.action_skipped",
         "Filtered" => "sync.action_filtered",
+        "Archived" => "sync.action_archived",
+        "Blocked" => "sync.action_blocked",
         _ => "sync.action_other",
     }
 }
@@ -761,9 +771,10 @@ pub fn image_container_is_supported(kind: ImageKind, bytes: &[u8]) -> bool {
     }
 }
 
-/// A local folder and the prefix it is synced to.
+/// A local folder and the cloud prefix it is synced with, in one direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncPair {
+    pub direction: supas3_core::transfer::controls::SyncDirection,
     pub local: PathBuf,
     pub profile_id: String,
     pub bucket: String,
@@ -779,10 +790,12 @@ impl SyncPair {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncRefusal {
-    /// The folder to sync is not on this computer.
+    /// The folder to sync is neither local nor inside a bucket.
     SourceNotLocal,
-    /// The other side is not inside a bucket.
+    /// The other side is not inside a bucket (for Upload).
     TargetNotInBucket,
+    /// The other side is not a local folder (for Download).
+    TargetNotLocal,
 }
 
 impl SyncRefusal {
@@ -790,39 +803,68 @@ impl SyncRefusal {
         match self {
             Self::SourceNotLocal => "sync.source_not_local",
             Self::TargetNotInBucket => "sync.target_not_in_bucket",
+            Self::TargetNotLocal => "sync.target_not_local",
         }
     }
 }
 
-/// Pairs a local folder with what the other pane shows. With `folder`, that
-/// folder inside `source` is synced into a folder of the same name; without,
-/// `source` itself is synced into the target location.
+/// Pairs the active pane's folder (or selected folder entry) with the other
+/// pane's location for either Upload (`Local -> Objects`) or Download
+/// (`Objects -> Local`).
 pub fn sync_pair(
     source: &Location,
-    folder: Option<&str>,
+    entry: Option<&crate::listing::Entry>,
     target: &Location,
 ) -> Result<SyncPair, SyncRefusal> {
-    let Location::Local(local) = source else {
-        return Err(SyncRefusal::SourceNotLocal);
-    };
-    let Location::Objects {
-        profile_id,
-        bucket,
-        prefix,
-    } = target
-    else {
-        return Err(SyncRefusal::TargetNotInBucket);
-    };
-    let (local, prefix) = match folder {
-        Some(name) => (local.join(name), format!("{prefix}{name}/")),
-        None => (local.clone(), prefix.clone()),
-    };
-    Ok(SyncPair {
-        local,
-        profile_id: profile_id.clone(),
-        bucket: bucket.clone(),
-        prefix,
-    })
+    use supas3_core::transfer::controls::SyncDirection;
+    match (source, target) {
+        (
+            Location::Local(local),
+            Location::Objects {
+                profile_id,
+                bucket,
+                prefix,
+            },
+        ) => {
+            let (local, prefix) = match entry {
+                Some(e) => (local.join(&e.name), format!("{prefix}{}/", e.name)),
+                None => (local.clone(), prefix.clone()),
+            };
+            Ok(SyncPair {
+                direction: SyncDirection::Upload,
+                local,
+                profile_id: profile_id.clone(),
+                bucket: bucket.clone(),
+                prefix,
+            })
+        }
+        (Location::Local(_), _) => Err(SyncRefusal::TargetNotInBucket),
+        (
+            Location::Objects {
+                profile_id,
+                bucket,
+                prefix,
+            },
+            Location::Local(local),
+        ) => {
+            let prefix = match entry {
+                Some(e) => e
+                    .prefix
+                    .clone()
+                    .unwrap_or_else(|| format!("{prefix}{}/", e.name)),
+                None => prefix.clone(),
+            };
+            Ok(SyncPair {
+                direction: SyncDirection::Download,
+                local: local.clone(),
+                profile_id: profile_id.clone(),
+                bucket: bucket.clone(),
+                prefix,
+            })
+        }
+        (Location::Objects { .. }, _) => Err(SyncRefusal::TargetNotLocal),
+        _ => Err(SyncRefusal::SourceNotLocal),
+    }
 }
 
 /// Which files of the folder a sync considers.
@@ -853,21 +895,33 @@ pub struct SyncCounts {
     pub new_files: usize,
     pub changed_files: usize,
     pub unverified_files: usize,
+    pub archived_files: usize,
+    pub blocked_entries: usize,
 }
 
 impl SyncCounts {
-    /// Files that exist remotely and would be replaced. Starting the sync
-    /// needs the user's explicit agreement when this is not zero.
+    /// Files that exist on the destination side and would be replaced. Starting
+    /// the sync needs the user's explicit agreement when this is not zero.
     pub fn replaced(self) -> usize {
         self.changed_files + self.unverified_files
     }
 
-    pub fn uploads(self) -> usize {
+    /// Total files queued to transfer (new + replaced).
+    pub fn transfers(self) -> usize {
         self.new_files + self.replaced()
     }
 
-    pub fn may_start(self, replace_agreed: bool) -> bool {
-        self.uploads() > 0 && (self.replaced() == 0 || replace_agreed)
+    pub fn may_start(
+        self,
+        replace_agreed: bool,
+        ack_skip_archived: bool,
+        target_verified: bool,
+    ) -> bool {
+        target_verified
+            && self.blocked_entries == 0
+            && self.transfers() > 0
+            && (self.replaced() == 0 || replace_agreed)
+            && (self.archived_files == 0 || ack_skip_archived)
     }
 }
 
@@ -898,6 +952,7 @@ pub fn storage_class_presets(
             ("COLD", "COLD"),
             ("DEEP_ARCHIVE", "DEEP_ARCHIVE"),
         ],
+        Service::R2 => &[("STANDARD", "STANDARD"), ("STANDARD_IA", "STANDARD_IA")],
         Service::Aws | Service::Minio | Service::IdriveE2 | Service::Generic => &[
             ("STANDARD", "STANDARD"),
             ("STANDARD_IA", "STANDARD_IA"),
@@ -1217,18 +1272,53 @@ mod tests {
         let source = Location::Local(PathBuf::from("/data/site"));
         let target = Location::objects("p", "bucket", "www/");
         let pair = sync_pair(&source, None, &target).unwrap();
+        assert_eq!(
+            pair.direction,
+            supas3_core::transfer::controls::SyncDirection::Upload
+        );
         assert_eq!(pair.local, PathBuf::from("/data/site"));
         assert_eq!(pair.prefix, "www/");
         assert_eq!(pair.target_display(), "s3://bucket/www/");
+
+        // Reverse direction: Objects -> Local produces a Download pair.
+        let dl = sync_pair(&target, None, &source).unwrap();
+        assert_eq!(
+            dl.direction,
+            supas3_core::transfer::controls::SyncDirection::Download
+        );
+        assert_eq!(dl.local, PathBuf::from("/data/site"));
+        assert_eq!(dl.prefix, "www/");
     }
 
     #[test]
     fn syncing_a_folder_row_keeps_its_name_in_the_target() {
         let source = Location::Local(PathBuf::from("/data"));
         let target = Location::objects("p", "bucket", "");
-        let pair = sync_pair(&source, Some("site"), &target).unwrap();
+        let local_entry = crate::listing::Entry {
+            name: "site".into(),
+            kind: crate::listing::EntryKind::Folder,
+            size: None,
+            modified: None,
+            prefix: None,
+        };
+        let pair = sync_pair(&source, Some(&local_entry), &target).unwrap();
         assert_eq!(pair.local, PathBuf::from("/data").join("site"));
         assert_eq!(pair.prefix, "site/");
+
+        let remote_entry = crate::listing::Entry {
+            name: "logs".into(),
+            kind: crate::listing::EntryKind::Folder,
+            size: None,
+            modified: None,
+            prefix: Some("raw/logs/".into()),
+        };
+        let dl = sync_pair(&target, Some(&remote_entry), &source).unwrap();
+        assert_eq!(
+            dl.direction,
+            supas3_core::transfer::controls::SyncDirection::Download
+        );
+        assert_eq!(dl.prefix, "raw/logs/");
+        assert_eq!(dl.local, PathBuf::from("/data"));
     }
 
     #[test]
@@ -1240,6 +1330,10 @@ mod tests {
         };
         assert_eq!(
             sync_pair(&remote, None, &remote),
+            Err(SyncRefusal::TargetNotLocal)
+        );
+        assert_eq!(
+            sync_pair(&buckets, None, &local),
             Err(SyncRefusal::SourceNotLocal)
         );
         assert_eq!(
@@ -1267,16 +1361,32 @@ mod tests {
             new_files: 2,
             ..Default::default()
         };
-        assert!(only_new.may_start(false));
+        assert!(only_new.may_start(false, false, true));
+        assert!(!only_new.may_start(false, false, false));
         let replaces = SyncCounts {
             new_files: 1,
             changed_files: 1,
             unverified_files: 1,
+            archived_files: 0,
+            blocked_entries: 0,
         };
         assert_eq!(replaces.replaced(), 2);
-        assert!(!replaces.may_start(false));
-        assert!(replaces.may_start(true));
-        assert!(!SyncCounts::default().may_start(true));
+        assert!(!replaces.may_start(false, false, true));
+        assert!(replaces.may_start(true, false, true));
+        let blocked = SyncCounts {
+            new_files: 1,
+            blocked_entries: 1,
+            ..Default::default()
+        };
+        assert!(!blocked.may_start(true, true, true));
+        let archived = SyncCounts {
+            new_files: 1,
+            archived_files: 2,
+            ..Default::default()
+        };
+        assert!(!archived.may_start(true, false, true));
+        assert!(archived.may_start(true, true, true));
+        assert!(!SyncCounts::default().may_start(true, true, true));
     }
 
     #[test]

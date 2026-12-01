@@ -74,6 +74,7 @@ async fn create_with_client(
     name: &str,
     region: &str,
     custom_endpoint: bool,
+    object_lock_enabled: bool,
 ) -> Result<()> {
     validate_bucket_name(name)?;
     if !custom_endpoint && region == "us-east-1" {
@@ -103,6 +104,9 @@ async fn create_with_client(
         }
     }
     let mut create = client.create_bucket().bucket(name);
+    if object_lock_enabled {
+        create = create.object_lock_enabled_for_bucket(true);
+    }
     if !custom_endpoint && region != "us-east-1" {
         create = create.create_bucket_configuration(
             CreateBucketConfiguration::builder()
@@ -117,6 +121,7 @@ async fn create_with_client(
 pub async fn create_bucket(
     bucket_name: String,
     region: String,
+    object_lock_enabled: bool,
     expected_profile_id: String,
     profile_state: State<'_, ProfileState>,
     s3_state: State<'_, S3State>,
@@ -138,7 +143,7 @@ pub async fn create_bucket(
             "Creating buckets is not supported on a bucket-bound custom domain connection.".into(),
         ));
     }
-    create_with_client(&client, &bucket_name, &region, custom).await?;
+    create_with_client(&client, &bucket_name, &region, custom, object_lock_enabled).await?;
     s3_state
         .read()
         .await
@@ -324,12 +329,18 @@ mod tests {
                 responses.insert(0, response(404, "", ""));
             }
             let (client, server) = scripted_client(responses).await;
-            create_with_client(&client, "new-bucket", region, custom)
+            create_with_client(&client, "new-bucket", region, custom, false)
                 .await
                 .unwrap();
             let requests = server.await.unwrap();
             let created = requests.last().unwrap();
             assert!(created.starts_with("PUT /new-bucket"));
+            assert!(
+                !created
+                    .to_ascii_lowercase()
+                    .contains("x-amz-bucket-object-lock-enabled"),
+                "object-lock header must not be sent unless explicitly enabled"
+            );
             match expected {
                 Some(region) => assert!(requests[0].contains(&format!(
                     "<LocationConstraint>{region}</LocationConstraint>"
@@ -337,13 +348,25 @@ mod tests {
                 None => assert!(!created.contains("LocationConstraint")),
             }
         }
+
+        let (client, server) = scripted_client(vec![response(200, "", "")]).await;
+        create_with_client(&client, "worm-bucket", "auto", true, true)
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("x-amz-bucket-object-lock-enabled: true"),
+            "object-lock header must be sent when object_lock_enabled is true"
+        );
     }
 
     #[tokio::test]
     async fn creating_an_existing_us_east_bucket_cannot_reset_its_acl() {
         let (client, server) = scripted_client(vec![response(200, "", "")]).await;
         assert!(
-            create_with_client(&client, "existing-bucket", "us-east-1", false)
+            create_with_client(&client, "existing-bucket", "us-east-1", false, false)
                 .await
                 .unwrap_err()
                 .to_string()

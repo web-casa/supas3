@@ -103,6 +103,9 @@ impl Core {
         config_dir: PathBuf,
     ) -> error::Result<(PathBuf, ProfileState, S3State, JobState, JoinHandle<()>)> {
         let s3: S3State = Arc::new(RwLock::new(S3ClientManager::new()));
+        s3.read()
+            .await
+            .set_upload_registry(transfers.upload_registry());
         app.manage(s3.clone());
         app.manage(transfers.clone());
         transfers.set_app_handle(app.clone()).await;
@@ -110,6 +113,16 @@ impl Core {
         // Credentials must be ready before any profile command can run.
         let data_dir = credentials::init(app, config_dir)?;
         let profiles = app.state::<ProfileState>().inner().clone();
+
+        // Load persisted S3 proxy / custom CA configuration before any request runs.
+        {
+            let pm = profiles.read().await;
+            let startup_net = Arc::new(s3::network::load_startup_network_runtime(
+                pm.config_dir(),
+                pm.keychain(),
+            ));
+            s3.read().await.set_network_runtime(startup_net);
+        }
 
         if let Err(error) = transfers
             .configure_journal(data_dir.join("transfers.json"))

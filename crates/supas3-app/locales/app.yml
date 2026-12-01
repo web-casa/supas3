@@ -1120,29 +1120,140 @@ versions.failed:
   en: "Couldn’t complete the request: %{detail}"
   zh-CN: "请求未能完成：%{detail}"
 versions.restore_ellipsis:
-  en: Restore…
-  zh-CN: 恢复…
+  en: Revert to this version…
+  zh-CN: 回滚为当前版本…
 versions.restore:
-  en: Restore
-  zh-CN: 恢复
+  en: Revert
+  zh-CN: 回滚
 versions.restore_question:
-  en: Make this version the current one? The current content stays in the history.
-  zh-CN: 把此版本恢复为当前内容？现有内容会保留在历史中。
+  en: Revert to this version as the current object? The current content stays in version history.
+  zh-CN: 将此版本回滚为当前版本？现有内容仍会保留在版本历史中。
 versions.restore_queued:
-  en: Restore added to transfers
-  zh-CN: 已将恢复加入传输
+  en: Version revert added to transfers
+  zh-CN: 已将版本回滚加入传输队列
+versions.unfreeze_ellipsis:
+  en: Unfreeze archive…
+  zh-CN: 解冻归档…
 sync.title:
   en: Sync folder to storage
   zh-CN: 将文件夹同步到存储
+sync.dl_title:
+  en: Sync storage to local folder
+  zh-CN: 将存储同步到本机文件夹
 sync.button_hint:
   en: Upload what is new or changed in this folder to the location on the other side
   zh-CN: 把此文件夹中新增或有变化的文件上传到另一侧的位置
+sync.dl_button_hint:
+  en: Download what is new or changed from this storage folder to the local folder on the other side
+  zh-CN: 把此存储目录中新增或有变化的文件下载到另一侧的本机文件夹
 sync.source_not_local:
-  en: Only a folder on this computer can be synced.
-  zh-CN: 只能同步本机上的文件夹。
+  en: Open a local folder or a bucket folder to start syncing.
+  zh-CN: 请打开本机文件夹或存储桶目录后再开始同步。
 sync.target_not_in_bucket:
   en: Open a bucket or a folder in a bucket on the other side first.
   zh-CN: 请先在另一侧打开一个存储桶或其中的文件夹。
+sync.target_not_local:
+  en: Open a local folder on the other side first.
+  zh-CN: 请先在另一侧打开一个本机文件夹。
+sync.direction_upload:
+  en: "Local → Cloud"
+  zh-CN: "本机 → 云端"
+sync.direction_download:
+  en: "Cloud → Local"
+  zh-CN: "云端 → 本机"
+sync.change_folder_ellipsis:
+  en: Change folder…
+  zh-CN: 更改目录…
+sync.dl_one_way_note:
+  en: Files are only downloaded. Nothing in this local folder is deleted, and nothing is uploaded.
+  zh-CN: 只下载文件。不会删除此本机目录中的任何多余文件，也不会上传。
+sync.dl_skip_existing:
+  en: Leave files that already exist locally alone, without comparing them
+  zh-CN: 本机已存在的文件一律不动，也不比较内容
+sync.dl_target_empty:
+  en: Target local folder is empty and verified.
+  zh-CN: 目标本机目录为空且已校验。
+sync.dl_target_non_empty:
+  en: "Target local folder currently holds %{existing} file(s); %{replaced} will be replaced."
+  zh-CN: "目标本机目录当前有 %{existing} 个文件，其中 %{replaced} 个将被替换。"
+sync.dl_target_foreign_warning:
+  en: This local folder already has files and has no prior download sync record for this bucket. Verify the path carefully before overwriting.
+  zh-CN: 此本机目录已有文件且无本存储桶的历史下载同步记录，覆盖前请仔细核对路径。
+sync.dl_count_new:
+  en: new, will be downloaded
+  zh-CN: 个新文件，将下载
+sync.dl_count_changed:
+  en: changed, will replace the local file
+  zh-CN: 个有变化，将替换本机文件
+sync.dl_count_unverified:
+  en: can’t be compared, will replace the local file
+  zh-CN: 个无法比较，将替换本机文件
+sync.dl_count_skipped:
+  en: already on this computer, left alone
+  zh-CN: 个已存在于本机，不处理
+sync.dl_count_local_only:
+  en: only on this computer, left alone
+  zh-CN: 个仅存在于本机，不处理
+sync.dl_count_archived:
+  en: archived in storage, must be restored before downloading
+  zh-CN: 个已归档冻结，需先解冻才能下载
+sync.dl_count_blocked:
+  en: blocked due to unsafe name or path collision
+  zh-CN: 个因路径不安全或名称冲突被阻断
+sync.dl_total:
+  en: "To download: %{size}"
+  zh-CN: "待下载：%{size}"
+sync.dl_nothing:
+  en: This local folder already matches the storage folder.
+  zh-CN: 此本机目录已包含存储目录中的全部内容。
+sync.dl_nothing_with_options:
+  en: Nothing to download with this option. Local files that already exist were not compared and may differ.
+  zh-CN: 按当前选项没有需要下载的文件。本机已存在的文件未做比较，内容可能不同。
+sync.blocked_alert:
+  en: "%{count} remote path(s) cannot be mapped safely or collide on this filesystem. Exclude them with filters before starting."
+  zh-CN: "有 %{count} 个远端路径存在非法字符或本地冲突，必须先通过过滤规则排除或处理后再开始同步。"
+sync.archived_alert:
+  en: "%{count} archived object(s) cannot be downloaded until restored."
+  zh-CN: "有 %{count} 个对象处于归档冻结状态，解冻前无法下载。"
+sync.ack_skip_archived:
+  en: "Skip %{count} archived object(s) and download the rest"
+  zh-CN: "跳过 %{count} 个归档对象，仅下载其余可读文件"
+sync.agree_replace_local:
+  en: "Overwrite %{count} existing local file(s) inside “%{folder}”"
+  zh-CN: "覆盖本机目录“%{folder}”中已存在的 %{count} 个文件"
+sync.dl_started:
+  en: "%{count} downloads added to transfers"
+  zh-CN: "已将 %{count} 个下载加入传输"
+sync.action_archived:
+  en: Archived
+  zh-CN: 已归档
+sync.action_blocked:
+  en: Blocked
+  zh-CN: 已阻断
+jobs.direction:
+  en: Direction
+  zh-CN: 同步方向
+jobs.direction_upload:
+  en: "Upload (Local → Cloud)"
+  zh-CN: "上传（本机 → 云端）"
+jobs.direction_download:
+  en: "Download (Cloud → Local)"
+  zh-CN: "下载（云端 → 本机）"
+jobs.allow_replacement_local:
+  en: Allow future runs to overwrite changed local files (unverified files are still skipped safely)
+  zh-CN: 允许后续定时运行覆盖已变化的本机文件（无法比对的文件仍将安全跳过）
+jobs.policy_allow_replace_local:
+  en: Overwrites changed local files (unverified skipped)
+  zh-CN: 覆盖已变化的本机文件（无法比对项安全跳过）
+jobs.opposite_conflict_warning:
+  en: "Opposite-direction job(s) already target this folder and prefix: %{names}. Disable the conflicting job or use a separate folder to avoid oscillation."
+  zh-CN: "检测到相反方向的已有任务指向同一目录与前缀：%{names}。建议先停用冲突任务或改用独立目录，避免反复覆盖。"
+jobs.opposite_conflict_confirm:
+  en: I understand an opposite-direction job targets this folder
+  zh-CN: 我已知晓存在相反方向任务指向此目录
+config.import_job_replaces_local_badge:
+  en: Overwrites local files
+  zh-CN: 覆盖本机文件
 sync.from:
   en: From
   zh-CN: 从
@@ -2757,3 +2868,831 @@ config.kind_manual:
 config.kind_custom_endpoint:
   en: Custom S3 Endpoint
   zh-CN: 自定义 S3 端点
+
+# --- Phase 6 (v0.9.0) ---
+
+service.r2:
+  en: Cloudflare R2
+  zh-CN: Cloudflare R2
+
+problem.default_prefix_invalid:
+  en: "Default prefix cannot contain “..”, control characters, or exceed 1,024 bytes."
+  zh-CN: "默认前缀不能包含“..”、控制字符，且长度不能超过 1024 字节。"
+
+form.endpoint_r2_example:
+  en: "Example: https://<account_id>.r2.cloudflarestorage.com"
+  zh-CN: "示例：https://<account_id>.r2.cloudflarestorage.com"
+form.r2_note:
+  en: "Verified preset. Cloudflare R2 does not support object ACLs, tags, or bucket versioning."
+  zh-CN: "已实测预设。Cloudflare R2 不支持对象 ACL、对象标签与桶版本控制。"
+form.default_prefix:
+  en: Default prefix (optional)
+  zh-CN: 默认前缀（可选）
+form.default_prefix_help:
+  en: "Folder path to open automatically inside the default bucket (e.g. backups/2026/)."
+  zh-CN: "打开默认桶时自动进入的子路径（例如 backups/2026/）。"
+form.advanced_compat:
+  en: Advanced compatibility
+  zh-CN: 高级兼容选项
+form.advanced_show:
+  en: Show addressing & listing options
+  zh-CN: 显示寻址与列举选项
+form.advanced_hide:
+  en: Hide addressing & listing options
+  zh-CN: 隐藏寻址与列举选项
+form.addressing:
+  en: Addressing style
+  zh-CN: 请求寻址方式
+form.addressing_path:
+  en: Path-style (endpoint/bucket)
+  zh-CN: 路径风格（endpoint/bucket）
+form.addressing_virtual:
+  en: Virtual-hosted style (bucket.endpoint)
+  zh-CN: 虚拟主机风格（bucket.endpoint）
+form.list_version:
+  en: Object listing API
+  zh-CN: 对象列举接口版本
+form.list_version_v2:
+  en: ListObjectsV2 (standard)
+  zh-CN: ListObjectsV2（标准推荐）
+form.list_version_v1:
+  en: ListObjectsV1 (legacy / OBS compatibility)
+  zh-CN: ListObjectsV1（传统 / OBS 兼容）
+
+properties.encryption:
+  en: Encryption
+  zh-CN: 服务端加密
+properties.version_id:
+  en: Version ID
+  zh-CN: 版本 ID
+
+action.unfreeze_archive_ellipsis:
+  en: Unfreeze archive…
+  zh-CN: 解冻归档…
+action.mpu_ellipsis:
+  en: Incomplete uploads…
+  zh-CN: 未完成分片上传…
+action.storage_stats_ellipsis:
+  en: Storage usage…
+  zh-CN: 存储用量统计…
+action.folder_storage_stats_ellipsis:
+  en: Folder storage usage…
+  zh-CN: 当前路径存储用量…
+
+restore.title:
+  en: "Unfreeze archive “%{name}”"
+  zh-CN: "解冻归档对象“%{name}”"
+restore.extend_title:
+  en: "Extend restore “%{name}”"
+  zh-CN: "延长解冻有效期“%{name}”"
+restore.unfreeze_ellipsis:
+  en: Unfreeze archive…
+  zh-CN: 解冻归档…
+restore.extend_ellipsis:
+  en: Extend restore…
+  zh-CN: 延长解冻期…
+restore.in_progress_badge:
+  en: Restoring…
+  zh-CN: 解冻进行中…
+restore.refresh_status:
+  en: Refresh status
+  zh-CN: 刷新状态
+restore.start_button:
+  en: Unfreeze
+  zh-CN: 提交解冻
+restore.extend_button:
+  en: Extend
+  zh-CN: 延长有效期
+restore.days_label:
+  en: Retention days
+  zh-CN: 临时副本保留天数
+restore.days_help:
+  en: "Number of days the restored copy remains readable (%{min}–%{max})."
+  zh-CN: "解冻后的临时副本保持可读的天数（%{min}–%{max}）。"
+restore.days_invalid:
+  en: "Enter a whole number from %{min} to %{max}."
+  zh-CN: "请输入 %{min} 到 %{max} 之间的整数。"
+restore.tier_label:
+  en: Retrieval speed
+  zh-CN: 解冻速度档位
+restore.tier_help:
+  en: Faster retrieval tiers generally cost more depending on your storage provider.
+  zh-CN: 速度越快的解冻档位通常费用越高，具体以存储厂商计费为准。
+restore.tier_expedited:
+  en: Expedited (fastest)
+  zh-CN: Expedited（加急）
+restore.tier_standard:
+  en: Standard
+  zh-CN: Standard（标准）
+restore.tier_bulk:
+  en: Bulk (lowest cost)
+  zh-CN: Bulk（批量 / 最低成本）
+restore.version_line:
+  en: "Version: %{version}"
+  zh-CN: "版本：%{version}"
+restore.class_line:
+  en: "Storage class: %{class}"
+  zh-CN: "存储类别：%{class}"
+restore.it_note:
+  en: "S3 Intelligent-Tiering moves restored objects back to Frequent Access without a fixed expiration date; retention days do not apply."
+  zh-CN: "S3 Intelligent-Tiering 归档层解冻后将迁回高频访问层，无固定到期时间，因此不需要设置保留天数。"
+restore.provider_docs_note:
+  en: "This provider’s RestoreObject XML format is implemented from official documentation and has not been live-tested on a real archive bucket."
+  zh-CN: "当前云厂商的归档解冻 XML 协议按官方文档实现，尚未在真实归档桶上完成在线实测。"
+
+mpu.title:
+  en: "Incomplete uploads — %{name}"
+  zh-CN: "未完成分片上传 — %{name}"
+mpu.prefix_placeholder:
+  en: Filter by key prefix…
+  zh-CN: 按对象键前缀筛选…
+mpu.count_status:
+  en: "%{count} upload(s) loaded · %{selected} selected"
+  zh-CN: "已加载 %{count} 条记录 · 已选 %{selected} 条"
+mpu.select_older_7d:
+  en: Select orphans > 7 days
+  zh-CN: 勾选 7 天前孤儿分片
+mpu.empty:
+  en: No incomplete multipart uploads found.
+  zh-CN: 未发现未完成的分片上传任务。
+mpu.badge_active:
+  en: Active transfer
+  zh-CN: 传输中
+mpu.badge_paused:
+  en: Paused resumable
+  zh-CN: 暂停可续传
+mpu.protected_hint:
+  en: Cancel in Task Center to remove
+  zh-CN: 请在传输中心取消以清理
+mpu.inspect_parts:
+  en: Inspect parts
+  zh-CN: 查看已传分片
+mpu.parts_summary:
+  en: "%{count} part(s) · %{size}"
+  zh-CN: "%{count} 个分片 · %{size}"
+mpu.abort_selected_ellipsis:
+  en: "Abort selected (%{count})…"
+  zh-CN: "中止所选分片（%{count}）…"
+mpu.abort_confirm:
+  en: "Abort %{count} incomplete upload(s)? Uploaded parts will be permanently deleted by the server."
+  zh-CN: "确定中止 %{count} 个未完成分片上传？已上传的分片数据将被服务端永久删除。"
+mpu.abort_confirm_button:
+  en: "Abort %{count}"
+  zh-CN: "中止 %{count} 项"
+mpu.abort_summary:
+  en: "Aborted %{aborted}, already gone %{gone}, protected skipped %{protected}, failed %{failed}."
+  zh-CN: "已中止 %{aborted}，已不存在 %{gone}，跳过受保护 %{protected}，失败 %{failed}。"
+
+stats.title:
+  en: "Storage usage — %{scope}"
+  zh-CN: "存储用量统计 — %{scope}"
+stats.prefix_placeholder:
+  en: Optional key prefix (e.g. logs/2026/)
+  zh-CN: 可选对象前缀（如 logs/2026/）
+stats.prefix_scope_hint:
+  en: "Counts all objects whose key starts with this prefix (end with “/” to scope to a folder)."
+  zh-CN: "统计所有以该前缀开头的对象（以“/”结尾可精确限定到单个目录）。"
+stats.rescan:
+  en: Re-scan
+  zh-CN: 重新扫描
+stats.scanning:
+  en: Scanning objects…
+  zh-CN: 正在扫描对象…
+stats.total_size:
+  en: Total size
+  zh-CN: 总占用空间
+stats.objects:
+  en: Objects
+  zh-CN: 对象总数
+stats.pages:
+  en: Pages scanned
+  zh-CN: 已扫描页数
+stats.by_storage_class:
+  en: By storage class
+  zh-CN: 按存储类别分布
+stats.largest_objects:
+  en: Largest objects (Top 20)
+  zh-CN: 最大对象（前 20）
+stats.object_count_short:
+  en: "%{count} obj"
+  zh-CN: "%{count} 个对象"
+stats.locate:
+  en: Locate
+  zh-CN: 定位目录
+stats.empty:
+  en: No objects matched this prefix.
+  zh-CN: 当前前缀下没有对象。
+stats.cancelled_partial:
+  en: "Scan cancelled. Totals below reflect objects scanned before cancellation."
+  zh-CN: "扫描已取消。以下结果仅为取消前已扫描的部分统计。"
+stats.truncated_notice:
+  en: "Scan reached the safety page/object limit. Totals below are partial."
+  zh-CN: "扫描已达到安全页数/对象上限，以下统计结果为部分汇总。"
+stats.cancelling:
+  en: "Cancelling…"
+  zh-CN: "正在取消…"
+
+mpu.truncated_no_marker:
+  en: "More uploads may exist, but the storage service did not provide a next-page marker."
+  zh-CN: "可能还有更多未完成上传，但服务端未返回下一页游标。"
+mpu.none_eligible:
+  en: "All selected uploads are protected by active or paused transfers and cannot be aborted."
+  zh-CN: "所选上传均受活跃或已暂停的传输保护，无法中止。"
+
+network.unsaved_changes:
+  en: Unsaved changes
+  zh-CN: 有未保存的更改
+network.password_requires_username:
+  en: Enter a proxy username before setting a proxy password.
+  zh-CN: 设置代理密码前请先填写代理用户名。
+
+sidebar.command_palette:
+  en: Command palette…
+  zh-CN: 命令面板…
+
+palette.title:
+  en: Command palette
+  zh-CN: 命令面板
+palette.placeholder:
+  en: Type a command, connection, or bookmark…
+  zh-CN: 输入命令、连接名或书签…
+palette.empty:
+  en: No matching commands.
+  zh-CN: 没有匹配的命令。
+palette.group_navigation:
+  en: Connections & Navigation
+  zh-CN: 连接与导航
+palette.group_location:
+  en: Current Bucket & Location
+  zh-CN: 当前桶与路径
+palette.group_app:
+  en: Application & Tools
+  zh-CN: 应用与工具
+palette.open_connection:
+  en: "Connect: %{name}"
+  zh-CN: "打开连接：%{name}"
+palette.open_favorite:
+  en: "Favorite: %{name}"
+  zh-CN: "打开收藏：%{name}"
+palette.open_recent:
+  en: "Recent: %{name}"
+  zh-CN: "最近访问：%{name}"
+palette.new_tab:
+  en: New tab
+  zh-CN: 新建标签页
+palette.focus_location:
+  en: Focus location bar
+  zh-CN: 聚焦路径栏
+palette.upload_files:
+  en: Upload files…
+  zh-CN: 上传文件…
+palette.upload_folder:
+  en: Upload folder…
+  zh-CN: 上传文件夹…
+palette.global_search:
+  en: Global prefix search…
+  zh-CN: 全局前缀搜索…
+palette.focus_tasks:
+  en: Focus Task Center
+  zh-CN: 聚焦传输任务中心
+palette.toggle_theme:
+  en: Toggle light / dark theme
+  zh-CN: 切换亮色 / 暗色主题
+
+settings.title:
+  en: Settings
+  zh-CN: 设置中心
+settings.open_ellipsis:
+  en: Settings…
+  zh-CN: 设置…
+settings.network_ellipsis:
+  en: Network & TLS…
+  zh-CN: 网络与证书…
+settings.diagnostics_ellipsis:
+  en: Diagnostics & Logs…
+  zh-CN: 诊断与日志…
+settings.page_general:
+  en: General
+  zh-CN: 通用
+settings.page_transfers:
+  en: Transfers
+  zh-CN: 传输
+settings.page_network:
+  en: Network & TLS
+  zh-CN: 网络与证书
+settings.page_diagnostics:
+  en: Diagnostics
+  zh-CN: 诊断与日志
+settings.group_interface:
+  en: Interface & Appearance
+  zh-CN: 界面与外观
+settings.group_cache:
+  en: Local Cache
+  zh-CN: 本地缓存
+settings.show_sidebar:
+  en: Show sidebar expanded
+  zh-CN: 默认展开侧边栏
+settings.show_details:
+  en: Show details panel
+  zh-CN: 默认显示详情面板
+settings.clear_cache_button:
+  en: Clear cache
+  zh-CN: 清理缓存
+settings.clear_cache_help:
+  en: Removes temporary copies created when opening remote files in external applications.
+  zh-CN: 清理使用外部应用打开远端文件时生成的本地临时副本。
+settings.apply_transfers:
+  en: Apply transfer settings
+  zh-CN: 应用传输设置
+settings.saved:
+  en: Saved and applied.
+  zh-CN: 已保存并生效。
+
+network.group_title:
+  en: S3 Proxy & Custom Root CA
+  zh-CN: S3 代理与自定义根证书
+network.proxy_mode:
+  en: Proxy mode
+  zh-CN: 代理模式
+network.mode_direct:
+  en: Direct (no proxy)
+  zh-CN: 直连（不使用代理）
+network.mode_system_env:
+  en: System environment variables
+  zh-CN: 跟随系统环境变量
+network.mode_manual:
+  en: Manual HTTP/HTTPS proxy
+  zh-CN: 手动 HTTP/HTTPS 代理
+network.direct_help:
+  en: Connects directly to S3 endpoints without reading HTTP_PROXY / HTTPS_PROXY environment variables.
+  zh-CN: 直接连接 S3 端点，忽略环境变量中的 HTTP_PROXY / HTTPS_PROXY。
+network.system_env_help:
+  en: "Reads HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY from process environment variables. Manual NO_PROXY rules below are disabled in this mode."
+  zh-CN: "自动读取进程环境变量中的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 与 NO_PROXY（该模式下不使用下方手动 NO_PROXY 列表）。"
+network.proxy_url:
+  en: Proxy URL
+  zh-CN: 代理地址
+network.proxy_url_help:
+  en: "Only http:// or https:// host[:port] is supported (no embedded credentials, no SOCKS5)."
+  zh-CN: "仅支持 http:// 或 https:// 主机与端口（不允许内嵌账号密码，不支持 SOCKS5）。"
+network.no_proxy:
+  en: Bypass proxy (NO_PROXY)
+  zh-CN: 绕过代理列表（NO_PROXY）
+network.no_proxy_help:
+  en: "Comma-separated hostnames, IP/CIDR, or domain suffixes (e.g. localhost,127.0.0.1,.internal)."
+  zh-CN: "以逗号分隔的主机名、IP/CIDR 或域名后缀（如 localhost,127.0.0.1,.internal）。"
+network.proxy_username:
+  en: Proxy username (optional)
+  zh-CN: 代理用户名（可选）
+network.username_placeholder:
+  en: Leave empty if proxy needs no authentication
+  zh-CN: 无需认证请留空
+network.proxy_password:
+  en: Proxy password
+  zh-CN: 代理密码
+network.password_placeholder:
+  en: Leave empty to keep stored password
+  zh-CN: 留空以保留已保存的密码
+network.clear_password:
+  en: Clear password
+  zh-CN: 清除密码
+network.pw_saved:
+  en: Saved in keychain
+  zh-CN: 已存系统钥匙串
+network.pw_session_only:
+  en: Session only
+  zh-CN: 仅本次会话有效
+network.pw_missing:
+  en: Not set
+  zh-CN: 未设置
+network.pw_will_clear:
+  en: Will clear on save
+  zh-CN: 保存时将清除
+network.custom_ca_title:
+  en: Custom CA certificates (PEM)
+  zh-CN: 自定义根证书（PEM）
+network.ca_loaded_count:
+  en: "%{count} cert(s) loaded"
+  zh-CN: "已加载 %{count} 张证书"
+network.custom_ca_help:
+  en: "Appended to the system trust store for S3/STS endpoints and HTTPS proxies only. URL import stays strictly direct and never uses custom CAs or proxies."
+  zh-CN: "叠加到系统信任库，仅用于 S3/STS 与 HTTPS 代理连接；网址导入严格直连且不使用代理或自定义 CA。"
+network.ca_none:
+  en: No custom CA files configured.
+  zh-CN: 尚未配置自定义 CA 证书文件。
+network.add_ca_ellipsis:
+  en: Add CA PEM…
+  zh-CN: 添加 CA 证书…
+network.reload_ca:
+  en: Validate & reload CAs
+  zh-CN: 重新校验并加载证书
+network.ca_pick_prompt:
+  en: Select PEM certificate file(s)
+  zh-CN: 选择 PEM 格式 CA 证书文件
+network.save_apply:
+  en: Save & apply
+  zh-CN: 保存并立即生效
+network.saved_notice:
+  en: "Network settings saved and active (%{certs} custom CA cert(s) loaded)."
+  zh-CN: "网络配置已保存并生效（已加载 %{certs} 张自定义 CA 证书）。"
+network.ca_reloaded:
+  en: "Custom CA bundle re-validated and reloaded (%{certs} cert(s))."
+  zh-CN: "自定义 CA 证书已重新校验并加载（%{certs} 张证书）。"
+
+diagnostics.group_title:
+  en: Logs & Diagnostics
+  zh-CN: 日志与排障诊断
+diagnostics.log_file:
+  en: Rolling application log (5 MiB × 3, redacted)
+  zh-CN: 脱敏滚动日志文件（5 MiB × 3）
+diagnostics.config_dir:
+  en: Configuration directory
+  zh-CN: 配置目录
+diagnostics.privacy_note:
+  en: "All log files, panic reports, and copied diagnostics are automatically redacted for SigV4 headers, presigned URLs, proxy credentials, cookies, and STS tokens. On Unix files are created 0600; on Windows logs live in LocalAppData under your user ACL."
+  zh-CN: "所有日志、崩溃报告与诊断摘要均自动脱敏 SigV4 头、预签名链接、代理凭据、Cookie 与 STS 令牌。Unix 默认 0600 权限；Windows 存放于 LocalAppData 并继承当前用户 ACL。"
+diagnostics.dropped_lines:
+  en: "%{count} log line(s) were dropped while the async writer buffer was full."
+  zh-CN: "异步日志队列满时已非阻塞丢弃 %{count} 条日志。"
+diagnostics.open_logs:
+  en: Open logs folder
+  zh-CN: 打开日志目录
+diagnostics.open_config:
+  en: Open config folder
+  zh-CN: 打开配置目录
+diagnostics.copy_summary:
+  en: Copy sanitized diagnostics
+  zh-CN: 复制脱敏诊断摘要
+diagnostics.copied:
+  en: Diagnostics copied
+  zh-CN: 已复制诊断摘要
+diagnostics.no_config_dir:
+  en: Could not resolve the application configuration directory.
+  zh-CN: 无法定位应用配置目录。
+
+search.idle_hint:
+  en: Enter a name or substring above to search recursively under this prefix.
+  zh-CN: 在上方输入文件名关键字，递归搜索当前前缀下的对象。
+search.objects_only:
+  en: Open a bucket or remote folder first to run a global prefix search.
+  zh-CN: 请先打开某个存储桶或远端目录，再使用全局前缀搜索。
+search.ext_placeholder:
+  en: "Ext (e.g. pdf)"
+  zh-CN: "后缀（如 pdf）"
+search.type_all:
+  en: All types
+  zh-CN: 全部类型
+search.type_images:
+  en: Images
+  zh-CN: 图片
+search.type_documents:
+  en: Documents
+  zh-CN: 文档
+search.type_archives:
+  en: Archives
+  zh-CN: 压缩包
+search.size_all:
+  en: Any size
+  zh-CN: 任意体积
+search.size_10m:
+  en: "> 10 MiB"
+  zh-CN: "> 10 MiB"
+search.size_100m:
+  en: "> 100 MiB"
+  zh-CN: "> 100 MiB"
+search.class_all:
+  en: All classes
+  zh-CN: 全部存储类
+search.class_standard:
+  en: Standard / Online
+  zh-CN: 标准 / 在线类
+search.class_archived:
+  en: Archived
+  zh-CN: 归档类
+search.sort_name:
+  en: "Sort: Name"
+  zh-CN: 排序：名称
+search.sort_size:
+  en: "Sort: Size ↓"
+  zh-CN: 排序：体积从大到小
+search.sort_modified:
+  en: "Sort: Modified ↓"
+  zh-CN: 排序：修改时间最新
+search.filtered_out:
+  en: "· %{count} hidden by filters"
+  zh-CN: "· 筛选隐藏 %{count} 项"
+search.skipped_unmappable:
+  en: "· %{count} skipped (unmappable key)"
+  zh-CN: "· 跳过 %{count} 个不可映射键"
+search.all_filtered:
+  en: No results match the active client-side filters.
+  zh-CN: 当前筛选条件下没有匹配的结果。
+search.copy_key:
+  en: Copy object key
+  zh-CN: 复制对象键
+search.key_copied:
+  en: Object key copied to clipboard.
+  zh-CN: 已复制对象键到剪贴板。
+bucket_security.group_config:
+  en: Configuration
+  zh-CN: 存储桶配置
+bucket_security.group_security:
+  en: Security & Compliance
+  zh-CN: 安全与合规锁定
+bucket_security.encryption_ellipsis:
+  en: Encryption…
+  zh-CN: 默认加密…
+bucket_security.pab_ellipsis:
+  en: Public Access…
+  zh-CN: 公共访问阻止…
+bucket_security.object_lock_ellipsis:
+  en: Object Lock…
+  zh-CN: 对象锁定…
+bucket_security.versioning_locked_by_worm:
+  en: S3 Object Lock is enabled on this bucket; versioning cannot be suspended.
+  zh-CN: 此存储桶已启用 Object Lock，S3 不允许暂停版本控制。
+bucket_security.create_enable_object_lock:
+  en: Enable S3 Object Lock (WORM) — irreversible, permanently enables Versioning
+  zh-CN: 启用 S3 对象锁定（WORM）——不可逆，且将永久开启版本控制
+bucket_security.create_object_lock_warn:
+  en: Object Lock cannot be turned off after bucket creation, and versioning can never be suspended on this bucket.
+  zh-CN: 存储桶创建后无法关闭对象锁定，且该桶永远无法暂停版本控制。
+bucket_security.conflict_alert:
+  en: This configuration changed on the server since you opened it. Reload the latest server state before saving.
+  zh-CN: 自打开以来，服务器上的此配置已发生变化。请先从服务器重载最新状态后再保存。
+bucket_security.reload_latest:
+  en: Reload latest from server
+  zh-CN: 从服务器重载最新配置
+bucket_security.reloaded_notice:
+  en: Latest server state loaded. Review the settings carefully before saving.
+  zh-CN: 已加载服务器最新状态，请仔细核对后再提交保存。
+bucket_security.readonly_alert:
+  en: "Read-only mode: %{reason}"
+  zh-CN: "只读保护模式：%{reason}"
+bucket_security.encryption_title:
+  en: "Default Encryption — %{name}"
+  zh-CN: "默认加密 — %{name}"
+bucket_security.encryption_unreadable:
+  en: "Couldn’t read bucket default encryption: %{detail}"
+  zh-CN: "无法读取存储桶默认加密配置：%{detail}"
+bucket_security.encryption_saved:
+  en: Bucket default encryption saved.
+  zh-CN: 已保存存储桶默认加密配置。
+bucket_security.encryption_removed:
+  en: Bucket default encryption rule removed.
+  zh-CN: 已移除存储桶默认加密规则。
+bucket_security.enc_none:
+  en: None / Provider default (remove explicit rule)
+  zh-CN: 未显式配置 / 服务端默认（移除规则）
+bucket_security.enc_aes256:
+  en: SSE-S3 (AES256)
+  zh-CN: SSE-S3（AES256）
+bucket_security.enc_kms:
+  en: SSE-KMS (aws:kms)
+  zh-CN: SSE-KMS（aws:kms）
+bucket_security.enc_dsse:
+  en: DSSE-KMS (aws:kms:dsse)
+  zh-CN: DSSE-KMS（aws:kms:dsse）
+bucket_security.kms_key_label:
+  en: KMS Key ID or ARN (optional; blank uses aws/s3 default key)
+  zh-CN: KMS 密钥 ID 或 ARN（可选；留空使用 aws/s3 默认密钥）
+bucket_security.kms_key_placeholder:
+  en: arn:aws:kms:region:account:key/... or alias/...
+  zh-CN: arn:aws:kms:region:account:key/... 或 alias/...
+bucket_security.bucket_key_enabled:
+  en: Enable S3 Bucket Key (reduces KMS request cost)
+  zh-CN: 启用 S3 Bucket Key（降低 KMS 调用成本）
+bucket_security.pab_title:
+  en: "Public Access Block — %{name}"
+  zh-CN: "阻止公共访问 — %{name}"
+bucket_security.pab_unreadable:
+  en: "Couldn’t read Public Access Block: %{detail}"
+  zh-CN: "无法读取公共访问阻止配置：%{detail}"
+bucket_security.pab_saved:
+  en: Public Access Block saved.
+  zh-CN: 已保存公共访问阻止配置。
+bucket_security.pab_removed:
+  en: Public Access Block configuration removed.
+  zh-CN: 已移除公共访问阻止配置。
+bucket_security.pab_empty_note:
+  en: No explicit Public Access Block is set on this bucket.
+  zh-CN: 此存储桶尚未设置显式的公共访问阻止策略。
+bucket_security.pab_block_all:
+  en: Block all public access
+  zh-CN: 阻止全部公共访问
+bucket_security.pab_remove_config:
+  en: Remove Public Access Block configuration
+  zh-CN: 移除公共访问阻止配置
+bucket_security.pab_block_public_acls:
+  en: BlockPublicAcls — Reject new public ACLs on objects/bucket
+  zh-CN: BlockPublicAcls — 拒绝新增公共 ACL
+bucket_security.pab_ignore_public_acls:
+  en: IgnorePublicAcls — Ignore all existing public ACLs
+  zh-CN: IgnorePublicAcls — 忽略所有现有公共 ACL
+bucket_security.pab_block_public_policy:
+  en: BlockPublicPolicy — Reject new public bucket policies
+  zh-CN: BlockPublicPolicy — 拒绝新增公共桶策略
+bucket_security.pab_restrict_public_buckets:
+  en: RestrictPublicBuckets — Restrict cross-account/public policy access
+  zh-CN: RestrictPublicBuckets — 限制公共桶策略访问
+bucket_security.pab_relax_warn:
+  en: You are weakening or removing Public Access Block guardrails. Objects or policies that allow public access may immediately become publicly reachable.
+  zh-CN: 您正在放宽或移除公共访问阻止护栏，含有公共权限的对象或桶策略可能立即对外公开访问。
+bucket_security.pab_confirm_relax:
+  en: I understand this relaxes public access protection for this bucket
+  zh-CN: 我已知晓此操作将放宽该存储桶的公共访问保护
+bucket_security.lock_title:
+  en: "Bucket Object Lock — %{name}"
+  zh-CN: "存储桶对象锁定 — %{name}"
+bucket_security.lock_unreadable:
+  en: "Couldn’t read bucket Object Lock configuration: %{detail}"
+  zh-CN: "无法读取存储桶对象锁定配置：%{detail}"
+bucket_security.lock_saved:
+  en: Bucket Object Lock configuration saved.
+  zh-CN: 已保存存储桶对象锁定配置。
+bucket_security.lock_status_enabled:
+  en: Object Lock Enabled (Irreversible)
+  zh-CN: 已启用对象锁定（不可逆）
+bucket_security.lock_status_empty:
+  en: Object Lock is not enabled on this bucket. Enabling it requires bucket Versioning and cannot be undone.
+  zh-CN: 此存储桶尚未启用对象锁定。启用要求已开启版本控制，且启用后无法撤销。
+bucket_security.lock_enable_checkbox:
+  en: Enable Object Lock on this bucket (irreversible)
+  zh-CN: 在此存储桶上启用对象锁定（不可逆）
+bucket_security.lock_default_none:
+  en: No default retention
+  zh-CN: 无默认保留期
+bucket_security.lock_mode_governance:
+  en: GOVERNANCE
+  zh-CN: 治理模式（GOVERNANCE）
+bucket_security.lock_mode_compliance:
+  en: COMPLIANCE (Irreversible WORM)
+  zh-CN: 合规模式（COMPLIANCE，不可逆）
+bucket_security.lock_unit_days:
+  en: Days
+  zh-CN: 天
+bucket_security.lock_unit_years:
+  en: Years
+  zh-CN: 年
+bucket_security.lock_duration_label:
+  en: Default retention period
+  zh-CN: 默认保留时长
+bucket_security.lock_relax_warn:
+  en: You are removing, downgrading, or shortening the bucket’s default retention rule for future objects.
+  zh-CN: 您正在移除、降级或缩短该桶对后续新对象的默认保留规则。
+bucket_security.lock_confirm_relax:
+  en: I confirm weakening the default retention rule for future objects
+  zh-CN: 我确认放宽后续新对象的默认保留规则
+bucket_security.lock_irreversible_warn:
+  en: Enabling Object Lock or setting COMPLIANCE mode is permanent and irreversible. Protected object versions cannot be overwritten or deleted even by the root account until retention expires.
+  zh-CN: 启用对象锁定或设为 COMPLIANCE 合规模式永久不可逆。在保留期届满前，任何账户（含根账户）均无法删除或覆盖受保护版本。
+bucket_security.lock_confirm_irreversible:
+  en: I understand this WORM lock operation is permanent and irreversible
+  zh-CN: 我已知晓此 WORM 锁定操作永久生效且不可撤销
+bucket_security.type_compliance_prompt:
+  en: "Type uppercase ASCII COMPLIANCE to unlock confirmation:"
+  zh-CN: "请手动输入大写英文 COMPLIANCE 以解锁确认按钮："
+bucket_security.obj_lock_title:
+  en: "Object Lock & Legal Hold — %{name}"
+  zh-CN: "对象保留与诉讼保留 — %{name}"
+bucket_security.obj_lock_unreadable:
+  en: "Couldn’t read object lock state: %{detail}"
+  zh-CN: "无法读取对象锁定状态：%{detail}"
+bucket_security.obj_not_enabled:
+  en: S3 Object Lock is not enabled on this bucket, or this object has no version ID.
+  zh-CN: 此存储桶未启用 S3 Object Lock，或该对象没有版本 ID。
+bucket_security.obj_pinned_version:
+  en: "Pinned Version ID: %{version}"
+  zh-CN: "已钉扎版本 ID：%{version}"
+bucket_security.obj_retention_heading:
+  en: WORM Retention
+  zh-CN: WORM 保留期（Retention）
+bucket_security.obj_retention_none:
+  en: No retention set on this object version.
+  zh-CN: 此对象版本当前未设置保留期。
+bucket_security.obj_retain_until_label:
+  en: Retain until (RFC 3339 UTC)
+  zh-CN: 保留截止时间（RFC 3339 UTC）
+bucket_security.obj_dual_time:
+  en: "UTC: %{utc}  ·  Local: %{local}"
+  zh-CN: "UTC：%{utc}  ·  本机时区：%{local}"
+bucket_security.obj_action_set:
+  en: Set / Update Retention
+  zh-CN: 设置 / 更新保留期
+bucket_security.obj_action_clear:
+  en: Clear Governance Retention
+  zh-CN: 清除治理模式保留期
+bucket_security.obj_compliance_locked_note:
+  en: Active COMPLIANCE retention cannot be cleared, shortened, or downgraded to GOVERNANCE. Only extending the retain-until date is permitted.
+  zh-CN: 未过期的 COMPLIANCE 合规保留期无法清除、缩短或降级为 GOVERNANCE，仅允许延长保留截止时间。
+bucket_security.obj_bypass_governance:
+  en: Bypass Governance Retention (requires s3:BypassGovernanceRetention permission)
+  zh-CN: 绕过治理模式保留限制（需具备 s3:BypassGovernanceRetention 权限）
+bucket_security.obj_retention_saved:
+  en: Object retention updated.
+  zh-CN: 已更新对象保留期配置。
+bucket_security.obj_retention_cleared:
+  en: Object Governance retention cleared.
+  zh-CN: 已清除对象治理模式保留期。
+bucket_security.obj_save_retention:
+  en: Save Retention
+  zh-CN: 保存保留期
+bucket_security.obj_clear_retention_btn:
+  en: Clear Retention
+  zh-CN: 清除保留期
+bucket_security.obj_legal_hold_heading:
+  en: Legal Hold
+  zh-CN: 诉讼保留（Legal Hold）
+bucket_security.obj_legal_hold_checkbox:
+  en: Enable Legal Hold (ON) — prevents deletion regardless of retention date
+  zh-CN: 启用诉讼保留（ON）——无论保留期是否届满均禁止删除此版本
+bucket_security.obj_save_legal_hold:
+  en: Save Legal Hold
+  zh-CN: 保存诉讼保留
+bucket_security.obj_legal_hold_saved:
+  en: Object Legal Hold updated.
+  zh-CN: 已更新对象诉讼保留状态。
+properties.lock_mode:
+  en: Lock Mode
+  zh-CN: 锁定模式
+properties.retain_until:
+  en: Retain Until
+  zh-CN: 保留至
+properties.legal_hold:
+  en: Legal Hold
+  zh-CN: 诉讼保留
+versions.lock:
+  en: Lock…
+  zh-CN: 锁定…
+palette.edit_encryption:
+  en: "Bucket Default Encryption: %{bucket}"
+  zh-CN: "存储桶默认加密：%{bucket}"
+palette.edit_pab:
+  en: "Bucket Public Access Block: %{bucket}"
+  zh-CN: "存储桶阻止公共访问：%{bucket}"
+palette.edit_object_lock:
+  en: "Bucket Object Lock: %{bucket}"
+  zh-CN: "存储桶对象锁定：%{bucket}"
+editor.highlight_degraded:
+  en: Syntax highlighting disabled for responsiveness (file exceeds 512 KiB or has lines over 4 KiB).
+  zh-CN: 文件超过 512 KiB 或存在超过 4 KiB 的超长单行，已自动关闭语法高亮以保证流畅。
+versions.compare_with_current:
+  en: Compare with current
+  zh-CN: 与当前版本对比
+versions.compare_selected:
+  en: "Compare Selected (%{count}/2)"
+  zh-CN: "对比所选版本（%{count}/2）"
+versions.clear_selection:
+  en: Clear selection
+  zh-CN: 清除勾选
+diff.title:
+  en: "Version Diff — %{name}"
+  zh-CN: "历史版本文本对比 — %{name}"
+diff.loading:
+  en: Loading pinned object versions…
+  zh-CN: 正在拉取已钉扎的对象版本内容…
+diff.mode_split:
+  en: Split
+  zh-CN: 并排视图
+diff.mode_unified:
+  en: Unified
+  zh-CN: 合并视图
+diff.swap_sides:
+  en: "Swap A ↔ B"
+  zh-CN: "交换 A ↔ B"
+diff.prev_change:
+  en: Previous change
+  zh-CN: 上一处变更
+diff.next_change:
+  en: Next change
+  zh-CN: 下一处变更
+diff.identical:
+  en: Both object versions have identical UTF-8 text content.
+  zh-CN: 两个对象版本的 UTF-8 文本内容完全相同。
+diff.eol_bom_only:
+  en: Text content matches after normalizing line endings (CRLF/LF) and UTF-8 BOM.
+  zh-CN: 去除 UTF-8 BOM 并统一换行符（CRLF/LF）后两版本正文完全一致。
+diff.ignore_eol:
+  en: Ignore CRLF / BOM
+  zh-CN: 忽略 CRLF 与 BOM
+diff.too_many_lines:
+  en: "Line-by-line diff skipped for responsiveness (exceeds %{limit} lines: %{old_lines} vs %{new_lines} lines)."
+  zh-CN: "单版超过 %{limit} 行上限（%{old_lines} 行 vs %{new_lines} 行），已跳过逐行比对以保持流畅。"
+diff.patch_too_large:
+  en: Diff output is too large or complex to render inline; download both versions to compare locally.
+  zh-CN: 差异结果过大或过于复杂，无法内联渲染；请下载两个版本在本地工具中比对。
+diff.stats:
+  en: "+%{added}  −%{removed}"
+  zh-CN: "+%{added}  −%{removed}"
+diff.side_a:
+  en: "A (Base): %{vid}"
+  zh-CN: "A（基准）：%{vid}"
+diff.side_b:
+  en: "B (Target): %{vid}"
+  zh-CN: "B（目标）：%{vid}"
+config.import_job_allow_replacement_download:
+  en: Allow replacing changed local files (unverified local files are still skipped)
+  zh-CN: 允许覆盖已变更的本机文件（无法验证来源的本机文件仍会自动跳过）
+config.import_job_switched_skip_existing_download:
+  en: Replacement turned off — this download job will skip existing local files.
+  zh-CN: 已关闭覆盖权限——此定时下载任务将跳过已有本机文件。

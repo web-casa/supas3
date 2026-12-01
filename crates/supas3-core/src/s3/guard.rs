@@ -417,10 +417,24 @@ fn has_query_param(uri: &str, name: &str) -> bool {
     })
 }
 
+/// All `PUT` subresources whose XML request bodies require `Content-MD5` on
+/// S3-compatible custom endpoints (OSS, COS, OBS, MinIO Object Lock, etc.).
+const XML_WRITE_PUT_SUBRESOURCES: &[&str] = &[
+    "tagging",
+    "cors",
+    "lifecycle",
+    "encryption",
+    "publicAccessBlock",
+    "object-lock",
+    "retention",
+    "legal-hold",
+];
+
 /// OSS, COS, OBS, and other S3-compatible services still require `Content-MD5`
-/// on XML write subresources (`?delete`, `?tagging`, `?cors`, `?lifecycle`),
-/// which modern AWS SDK versions no longer attach automatically. Every measured
-/// service accepts it, so it is injected deterministically on custom endpoints.
+/// on XML write subresources (`POST ?delete`, `POST ?restore`, and every `PUT`
+/// subresource in [`XML_WRITE_PUT_SUBRESOURCES`]), which modern AWS SDK
+/// versions no longer attach automatically. Every measured service accepts it,
+/// so it is injected deterministically before SigV4 signing.
 ///
 /// Fails closed if the request body is not buffered in memory so a required
 /// `Content-MD5` is never silently omitted.
@@ -430,11 +444,12 @@ fn ensure_content_md5_for_custom_xml_write(
     use md5::Digest;
     let method = request.method();
     let uri = request.uri();
-    let needs_md5 = (method == "POST" && has_query_param(uri, "delete"))
+    let needs_md5 = (method == "POST"
+        && (has_query_param(uri, "delete") || has_query_param(uri, "restore")))
         || (method == "PUT"
-            && (has_query_param(uri, "tagging")
-                || has_query_param(uri, "cors")
-                || has_query_param(uri, "lifecycle")));
+            && XML_WRITE_PUT_SUBRESOURCES
+                .iter()
+                .any(|sub| has_query_param(uri, sub)));
     if !needs_md5 || request.headers().contains_key("content-md5") {
         return Ok(());
     }
@@ -1379,6 +1394,33 @@ mod tests {
             err.to_string().contains("Content-MD5"),
             "unexpected error: {err}"
         );
+
+        // Every PUT subresource in XML_WRITE_PUT_SUBRESOURCES receives Content-MD5
+        // (including with `=` or `&versionId=...`), while lookalike prefixes do not.
+        for sub in XML_WRITE_PUT_SUBRESOURCES {
+            for suffix in ["", "=", "&versionId=v1"] {
+                let mut r = HttpRequest::new(SdkBody::from("<Config/>"));
+                r.set_method("PUT").unwrap();
+                r.set_uri(format!("https://s3.example.com/b/k?{sub}{suffix}"))
+                    .unwrap();
+                ensure_content_md5_for_custom_xml_write(&mut r).unwrap();
+                assert!(
+                    r.headers().get("content-md5").is_some(),
+                    "missing Content-MD5 for ?{sub}{suffix}"
+                );
+            }
+            let mut lookalike = HttpRequest::new(SdkBody::from("<Config/>"));
+            lookalike.set_method("PUT").unwrap();
+            lookalike
+                .set_uri(format!("https://s3.example.com/b/k?{sub}Extra=1"))
+                .unwrap();
+            ensure_content_md5_for_custom_xml_write(&mut lookalike).unwrap();
+            assert_eq!(
+                lookalike.headers().get("content-md5"),
+                None,
+                "lookalike ?{sub}Extra=1 must not match"
+            );
+        }
     }
 
     #[tokio::test]

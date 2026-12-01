@@ -3,7 +3,9 @@ pub mod keychain;
 pub mod manager;
 pub mod scope;
 
-pub use compat::{Addressing, Compatibility, ListVersion, Provider, WriteGuard};
+pub use compat::{
+    normalize_default_prefix, Addressing, Compatibility, ListVersion, Provider, WriteGuard,
+};
 pub use keychain::{KeychainStorage, SecretState};
 pub use manager::{
     canonical_endpoint_for_comparison, credentials_match_for_secret_reuse,

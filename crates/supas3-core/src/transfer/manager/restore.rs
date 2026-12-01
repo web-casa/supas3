@@ -213,6 +213,9 @@ impl TransferManager {
 
         // > 5 GiB: server-side multipart copy (`UploadPartCopy`).
         let plan = plan_multipart_upload(source.size)?;
+        let _pending_create =
+            self.upload_registry
+                .begin_create(&job.profile_id, &job.bucket, &job.key);
         let create_build = |include_acl: bool| {
             let req = crate::transfer::sync::apply_multipart(
                 client
@@ -257,8 +260,16 @@ impl TransferManager {
             .upload_id()
             .ok_or_else(|| crate::error::AppError::S3Error("Missing multipart upload ID.".into()))?
             .to_string();
-        let mut mp_guard =
-            MultipartUploadGuard::new(client.clone(), &job.bucket, &job.key, upload_id);
+        let mut mp_guard = MultipartUploadGuard::with_tracking(
+            client.clone(),
+            &job.bucket,
+            &job.key,
+            upload_id,
+            &self.upload_registry,
+            &job.profile_id,
+            Some(job.id.clone()),
+        );
+        drop(_pending_create);
 
         let mut completed_parts = Vec::with_capacity(plan.parts.len());
         let mut copied_bytes = 0u64;

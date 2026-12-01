@@ -37,6 +37,9 @@ pub enum AppError {
 
     #[error("Invalid content: {0}")]
     InvalidContent(String),
+
+    #[error("Archive restore required: {0}")]
+    ArchiveBlocked(String),
 }
 
 // Tauri forwards command errors to JavaScript through Serde. The default enum

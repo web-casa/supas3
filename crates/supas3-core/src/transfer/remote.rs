@@ -46,6 +46,12 @@ pub fn validate_head(head: &HeadObjectOutput) -> Result<(String, u64)> {
             "SSE-C objects cannot be copied or restored by this workflow.".into(),
         ));
     }
+    crate::commands::operations::ensure_head_object_readable_for_read(
+        head.storage_class().map(|s| s.as_str()),
+        head.archive_status().map(|s| s.as_str()),
+        head.restore(),
+        "copy or revert this object",
+    )?;
     let etag = head
         .e_tag()
         .filter(|s| !s.is_empty())
@@ -115,10 +121,12 @@ pub async fn stage(
         .await
         .map_err(|_| AppError::S3Error("Reading the source timed out.".into()))?
         .map_err(|e| {
-            AppError::S3Error(format!(
-                "Cannot read source object: {}",
-                aws_sdk_s3::error::DisplayErrorContext(&e)
-            ))
+            crate::commands::operations::classify_archive_read_error(&e).unwrap_or_else(|| {
+                AppError::S3Error(format!(
+                    "Cannot read source object: {}",
+                    aws_sdk_s3::error::DisplayErrorContext(&e)
+                ))
+            })
         })
     })
     .await?;

@@ -35,9 +35,15 @@ try {
     Copy-Item $Licenses (Join-Path $tree 'THIRD_PARTY_LICENSES.txt')
 
     # --- portable archive: unpack anywhere and run supas3.exe
+    # Always invoke the inbox bsdtar (`System32\tar.exe`) with `--format=zip`
+    # rather than `Compress-Archive` (which writes `\` entry separators under
+    # Windows PowerShell 5.1) or an arbitrary `tar.exe` on PATH (such as Git's
+    # GNU tar, which rejects `-a` for `.zip` and drive-letter paths).
     $zip = Join-Path $Out "$name.zip"
     if (Test-Path $zip) { Remove-Item $zip }
-    Compress-Archive -Path $tree -DestinationPath $zip
+    $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    & $tar --format=zip -cf $zip -C $work $name
+    if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
 
     # Keep the installer icon outside $tree so the portable .zip does not carry
     # a loose supas3.ico next to supas3.exe (which already embeds the icon).

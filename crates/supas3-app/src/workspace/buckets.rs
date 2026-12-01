@@ -5,10 +5,17 @@ use crate::app_state::AppBackend;
 use crate::bucket_config_view::{
     BucketConfigDialog, BucketConfigEvent, BucketConfigKind, InitialBucketConfig,
 };
+use crate::bucket_security_views::{
+    BucketEncryptionDialog, BucketEncryptionEvent, BucketObjectLockDialog, BucketObjectLockEvent,
+    InitialObjectLockState, ObjectLockDialog, ObjectLockDialogEvent, PublicAccessBlockDialog,
+    PublicAccessBlockEvent,
+};
 use crate::bucket_views::{BucketEvent, CreateBucketDialog, DeleteBucketDialog, PolicyDialog};
 use crate::connection::Service;
 use crate::location::Location;
-use crate::object_actions::{brief_error, FileRef};
+use crate::mpu_view::MultipartUploadsView;
+use crate::object_actions::{brief_error, FileRef, ObjectRef};
+use crate::storage_stats_view::{StorageStatsEvent, StorageStatsView};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::{h_flex, WindowExt as _};
@@ -37,22 +44,28 @@ impl Workspace {
             &dialog,
             window,
             move |workspace, dialog, event, window, cx| {
-                let BucketEvent::Create(name, region) = event else {
+                let BucketEvent::Create(name, region, object_lock_enabled) = event else {
                     return;
                 };
                 let Some(requests) = AppBackend::requests(cx) else {
                     return;
                 };
-                let (dialog, name, region, profile_id) = (
+                let (dialog, name, region, object_lock_enabled, profile_id) = (
                     dialog.clone(),
                     name.clone(),
                     region.clone(),
+                    *object_lock_enabled,
                     profile_id.clone(),
                 );
                 let _ = workspace;
                 cx.spawn_in(window, async move |workspace, cx| {
                     let result = requests
-                        .create_bucket(profile_id.clone(), name.clone(), region)
+                        .create_bucket_with_options(
+                            profile_id.clone(),
+                            name.clone(),
+                            region,
+                            object_lock_enabled,
+                        )
                         .await;
                     let _ = workspace.update_in(cx, |workspace, window, cx| match result {
                         Ok(()) => {
@@ -309,6 +322,7 @@ impl Workspace {
         let Some(requests) = AppBackend::requests(cx) else {
             return;
         };
+        let details = self.details.clone();
         cx.spawn_in(window, async move |_, cx| {
             let read = requests
                 .bucket_policy(profile_id.clone(), bucket.clone())
@@ -326,7 +340,8 @@ impl Workspace {
                 let dialog = cx.new(|cx| PolicyDialog::new(original, window, cx));
                 let requests = requests.clone();
                 let subscription_dialog = dialog.clone();
-                let (profile_id, bucket2) = (profile_id.clone(), bucket.clone());
+                let (profile_id, bucket2, details) =
+                    (profile_id.clone(), bucket.clone(), details.clone());
                 window
                     .subscribe(
                         &subscription_dialog,
@@ -336,11 +351,12 @@ impl Workspace {
                                 return;
                             };
                             let expected = dialog.read(cx).original();
-                            let (requests, policy, profile_id, bucket) = (
+                            let (requests, policy, profile_id, bucket, details) = (
                                 requests.clone(),
                                 policy.clone(),
                                 profile_id.clone(),
                                 bucket2.clone(),
+                                details.clone(),
                             );
                             let dialog = dialog.clone();
                             window
@@ -351,6 +367,7 @@ impl Workspace {
                                     let _ = cx.update(|window, cx| match result {
                                         Ok(()) => {
                                             window.close_dialog(cx);
+                                            details.update(cx, |d, cx| d.reload(cx));
                                             let message = t!("policy.saved").into_owned();
                                             Self::notify(
                                                 NotificationType::Success,
@@ -373,12 +390,14 @@ impl Workspace {
                     .into();
                 let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
                 window.open_dialog(cx, move |modal, _, cx| {
-                    let busy = dialog.read(cx).is_busy();
+                    let d = dialog.read(cx);
+                    let busy = d.is_busy();
+                    let dirty = d.is_dirty(cx);
                     modal
                         .title(title.clone())
                         .width(width)
-                        .keyboard(!busy)
-                        .overlay_closable(!busy)
+                        .keyboard(!busy && !dirty)
+                        .overlay_closable(!busy && !dirty)
                         .close_button(!busy)
                         .on_ok(|_, _, _| false)
                         .child(dialog.clone())
@@ -403,6 +422,7 @@ impl Workspace {
             Self::notify(NotificationType::Error, message, window, cx);
             return;
         };
+        let details = self.details.clone();
         cx.spawn_in(window, async move |_, cx| {
             let initial = match kind {
                 BucketConfigKind::Cors => requests
@@ -433,81 +453,123 @@ impl Workspace {
                 let dialog = cx.new(|cx| BucketConfigDialog::new(initial, window, cx));
                 let requests = requests.clone();
                 let subscription_dialog = dialog.clone();
-                let (profile_id, bucket2) = (profile_id.clone(), bucket.clone());
+                let (profile_id, bucket2, details) =
+                    (profile_id.clone(), bucket.clone(), details.clone());
                 window
                     .subscribe(
                         &subscription_dialog,
                         cx,
-                        move |dialog, event: &BucketConfigEvent, window, cx| {
-                            let BucketConfigEvent::Save {
+                        move |dialog, event: &BucketConfigEvent, window, cx| match event {
+                            BucketConfigEvent::Reload { kind } => {
+                                let (requests, kind, profile_id, bucket, dialog) = (
+                                    requests.clone(),
+                                    *kind,
+                                    profile_id.clone(),
+                                    bucket2.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res = match kind {
+                                            BucketConfigKind::Cors => requests
+                                                .bucket_cors(profile_id, bucket)
+                                                .await
+                                                .map(InitialBucketConfig::Cors),
+                                            BucketConfigKind::Lifecycle => requests
+                                                .bucket_lifecycle(profile_id, bucket)
+                                                .await
+                                                .map(InitialBucketConfig::Lifecycle),
+                                        };
+                                        let _ = cx.update(|window, cx| match res {
+                                            Ok(reloaded) => dialog.update(cx, |d, cx| {
+                                                d.apply_reloaded(reloaded, window, cx);
+                                            }),
+                                            Err(err) => {
+                                                dialog.update(cx, |d, cx| d.failed(err, cx))
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                            }
+                            BucketConfigEvent::Save {
                                 kind,
                                 config_json,
                                 expected,
-                            } = event;
-                            let removing = config_json.is_none();
-                            let (requests, kind, config_json, expected, profile_id, bucket) = (
-                                requests.clone(),
-                                *kind,
-                                config_json.clone(),
-                                expected.clone(),
-                                profile_id.clone(),
-                                bucket2.clone(),
-                            );
-                            let dialog = dialog.clone();
-                            window
-                                .spawn(cx, async move |cx| {
-                                    let result = match kind {
-                                        BucketConfigKind::Cors => {
-                                            requests
-                                                .put_bucket_cors(
-                                                    profile_id,
-                                                    bucket,
-                                                    config_json,
-                                                    expected,
-                                                )
-                                                .await
-                                        }
-                                        BucketConfigKind::Lifecycle => {
-                                            requests
-                                                .put_bucket_lifecycle(
-                                                    profile_id,
-                                                    bucket,
-                                                    config_json,
-                                                    expected,
-                                                )
-                                                .await
-                                        }
-                                    };
-                                    let _ = cx.update(|window, cx| match result {
-                                        Ok(()) => {
-                                            window.close_dialog(cx);
-                                            let key = match (kind, removing) {
-                                                (BucketConfigKind::Cors, false) => {
-                                                    "bucket_config.cors_saved"
-                                                }
-                                                (BucketConfigKind::Cors, true) => {
-                                                    "bucket_config.cors_removed"
-                                                }
-                                                (BucketConfigKind::Lifecycle, false) => {
-                                                    "bucket_config.lifecycle_saved"
-                                                }
-                                                (BucketConfigKind::Lifecycle, true) => {
-                                                    "bucket_config.lifecycle_removed"
-                                                }
-                                            };
-                                            Self::notify(
-                                                NotificationType::Success,
-                                                t!(key).into_owned(),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                        Err(error) => {
-                                            dialog.update(cx, |dialog, cx| dialog.failed(error, cx))
-                                        }
-                                    });
-                                })
-                                .detach();
+                            } => {
+                                let removing = config_json.is_none();
+                                let (
+                                    requests,
+                                    kind,
+                                    config_json,
+                                    expected,
+                                    profile_id,
+                                    bucket,
+                                    details,
+                                ) = (
+                                    requests.clone(),
+                                    *kind,
+                                    config_json.clone(),
+                                    expected.clone(),
+                                    profile_id.clone(),
+                                    bucket2.clone(),
+                                    details.clone(),
+                                );
+                                let dialog = dialog.clone();
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let result = match kind {
+                                            BucketConfigKind::Cors => {
+                                                requests
+                                                    .put_bucket_cors(
+                                                        profile_id,
+                                                        bucket,
+                                                        config_json,
+                                                        expected,
+                                                    )
+                                                    .await
+                                            }
+                                            BucketConfigKind::Lifecycle => {
+                                                requests
+                                                    .put_bucket_lifecycle(
+                                                        profile_id,
+                                                        bucket,
+                                                        config_json,
+                                                        expected,
+                                                    )
+                                                    .await
+                                            }
+                                        };
+                                        let _ = cx.update(|window, cx| match result {
+                                            Ok(()) => {
+                                                window.close_dialog(cx);
+                                                details.update(cx, |d, cx| d.reload(cx));
+                                                let key = match (kind, removing) {
+                                                    (BucketConfigKind::Cors, false) => {
+                                                        "bucket_config.cors_saved"
+                                                    }
+                                                    (BucketConfigKind::Cors, true) => {
+                                                        "bucket_config.cors_removed"
+                                                    }
+                                                    (BucketConfigKind::Lifecycle, false) => {
+                                                        "bucket_config.lifecycle_saved"
+                                                    }
+                                                    (BucketConfigKind::Lifecycle, true) => {
+                                                        "bucket_config.lifecycle_removed"
+                                                    }
+                                                };
+                                                Self::notify(
+                                                    NotificationType::Success,
+                                                    t!(key).into_owned(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            Err(error) => dialog
+                                                .update(cx, |dialog, cx| dialog.failed(error, cx)),
+                                        });
+                                    })
+                                    .detach();
+                            }
                         },
                     )
                     .detach();
@@ -516,6 +578,833 @@ impl Workspace {
                     BucketConfigKind::Lifecycle => "bucket_config.lifecycle_title",
                 };
                 let title: SharedString = t!(title_key, name = bucket.as_str()).into_owned().into();
+                let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |modal, _, cx| {
+                    let d = dialog.read(cx);
+                    let busy = d.is_busy();
+                    let dirty = d.is_dirty(cx);
+                    modal
+                        .title(title.clone())
+                        .width(width)
+                        .keyboard(!busy && !dirty)
+                        .overlay_closable(!busy && !dirty)
+                        .close_button(!busy)
+                        .on_ok(|_, _, _| false)
+                        .child(dialog.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the incomplete multipart uploads manager dialog for `bucket`.
+    pub(super) fn show_multipart_uploads(
+        &mut self,
+        profile_id: String,
+        bucket: String,
+        initial_prefix: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let view = cx.new(|cx| {
+            MultipartUploadsView::new(profile_id, bucket.clone(), initial_prefix, window, cx)
+        });
+        let title: SharedString = t!("mpu.title", name = bucket.as_str()).into_owned().into();
+        let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+        window.open_dialog(cx, move |modal, _, _| {
+            modal
+                .title(title.clone())
+                .width(width)
+                .on_ok(|_, _, _| false)
+                .child(view.clone())
+        });
+    }
+
+    /// Opens the cancellable storage usage analytics dialog for `bucket` / `prefix`.
+    pub(super) fn show_storage_stats(
+        &mut self,
+        profile_id: String,
+        bucket: String,
+        prefix: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let view = cx.new(|cx| {
+            StorageStatsView::new(profile_id, bucket.clone(), prefix.clone(), window, cx)
+        });
+        cx.subscribe_in(
+            &view,
+            window,
+            |workspace, _, event: &StorageStatsEvent, window, cx| match event {
+                StorageStatsEvent::RevealObject {
+                    profile_id,
+                    bucket,
+                    key,
+                } => {
+                    window.close_dialog(cx);
+                    let parent = key.rfind('/').map_or("", |end| &key[..=end]);
+                    let loc = Location::objects(profile_id, bucket, parent);
+                    let side = workspace.active;
+                    workspace
+                        .pane(side)
+                        .clone()
+                        .update(cx, |pane, cx| pane.open(loc, cx));
+                }
+            },
+        )
+        .detach();
+        let scope = if prefix.is_empty() {
+            bucket.clone()
+        } else {
+            format!("{bucket}/{prefix}")
+        };
+        let title: SharedString = t!("stats.title", scope = scope.as_str())
+            .into_owned()
+            .into();
+        let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+        window.open_dialog(cx, move |modal, _, _| {
+            modal
+                .title(title.clone())
+                .width(width)
+                .on_ok(|_, _, _| false)
+                .child(view.clone())
+        });
+    }
+
+    /// Reads and opens the bucket default server-side encryption dialog.
+    pub(super) fn show_bucket_encryption(
+        &mut self,
+        profile_id: String,
+        bucket: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let details = self.details.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let initial = requests
+                .bucket_encryption(profile_id.clone(), bucket.clone())
+                .await;
+            let _ = cx.update(|window, cx| {
+                let initial = match initial {
+                    Ok(read) => read,
+                    Err(error) => {
+                        let msg = t!(
+                            "bucket_security.encryption_unreadable",
+                            detail = brief_error(&error)
+                        )
+                        .into_owned();
+                        Self::notify(NotificationType::Error, msg, window, cx);
+                        return;
+                    }
+                };
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let dialog = cx.new(|cx| BucketEncryptionDialog::new(initial, window, cx));
+                let sub_dialog = dialog.clone();
+                let (requests, profile_id, bucket2, details) = (
+                    requests.clone(),
+                    profile_id.clone(),
+                    bucket.clone(),
+                    details.clone(),
+                );
+                window
+                    .subscribe(
+                        &sub_dialog,
+                        cx,
+                        move |dialog, event: &BucketEncryptionEvent, window, cx| match event {
+                            BucketEncryptionEvent::Reload => {
+                                let (requests, profile_id, bucket, dialog) = (
+                                    requests.clone(),
+                                    profile_id.clone(),
+                                    bucket2.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res =
+                                            requests.bucket_encryption(profile_id, bucket).await;
+                                        let _ = cx.update(|window, cx| match res {
+                                            Ok(read) => dialog.update(cx, |d, cx| {
+                                                d.apply_reloaded(read, window, cx);
+                                            }),
+                                            Err(e) => dialog.update(cx, |d, cx| d.failed(e, cx)),
+                                        });
+                                    })
+                                    .detach();
+                            }
+                            BucketEncryptionEvent::Save { config, expected } => {
+                                let removing = config.is_none();
+                                let (
+                                    requests,
+                                    config,
+                                    expected,
+                                    profile_id,
+                                    bucket,
+                                    details,
+                                    dialog,
+                                ) = (
+                                    requests.clone(),
+                                    config.clone(),
+                                    expected.clone(),
+                                    profile_id.clone(),
+                                    bucket2.clone(),
+                                    details.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res = requests
+                                            .put_bucket_encryption(
+                                                profile_id, bucket, config, expected,
+                                            )
+                                            .await;
+                                        let _ = cx.update(|window, cx| match res {
+                                            Ok(()) => {
+                                                window.close_dialog(cx);
+                                                details.update(cx, |d, cx| d.reload(cx));
+                                                let key = if removing {
+                                                    "bucket_security.encryption_removed"
+                                                } else {
+                                                    "bucket_security.encryption_saved"
+                                                };
+                                                Self::notify(
+                                                    NotificationType::Success,
+                                                    t!(key).into_owned(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => dialog.update(cx, |d, cx| d.failed(e, cx)),
+                                        });
+                                    })
+                                    .detach();
+                            }
+                        },
+                    )
+                    .detach();
+                let title: SharedString =
+                    t!("bucket_security.encryption_title", name = bucket.as_str())
+                        .into_owned()
+                        .into();
+                let width = rems(FORM_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |modal, _, cx| {
+                    let busy = dialog.read(cx).is_busy();
+                    modal
+                        .title(title.clone())
+                        .width(width)
+                        .keyboard(!busy)
+                        .overlay_closable(!busy)
+                        .close_button(!busy)
+                        .on_ok(|_, _, _| false)
+                        .child(dialog.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Reads and opens the bucket Public Access Block dialog.
+    pub(super) fn show_public_access_block(
+        &mut self,
+        profile_id: String,
+        bucket: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let details = self.details.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let initial = requests
+                .public_access_block(profile_id.clone(), bucket.clone())
+                .await;
+            let _ = cx.update(|window, cx| {
+                let initial = match initial {
+                    Ok(read) => read,
+                    Err(error) => {
+                        let msg = t!(
+                            "bucket_security.pab_unreadable",
+                            detail = brief_error(&error)
+                        )
+                        .into_owned();
+                        Self::notify(NotificationType::Error, msg, window, cx);
+                        return;
+                    }
+                };
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let dialog = cx.new(|cx| PublicAccessBlockDialog::new(initial, window, cx));
+                let sub_dialog = dialog.clone();
+                let (requests, profile_id, bucket2, details) = (
+                    requests.clone(),
+                    profile_id.clone(),
+                    bucket.clone(),
+                    details.clone(),
+                );
+                window
+                    .subscribe(
+                        &sub_dialog,
+                        cx,
+                        move |dialog, event: &PublicAccessBlockEvent, window, cx| match event {
+                            PublicAccessBlockEvent::Reload => {
+                                let (requests, profile_id, bucket, dialog) = (
+                                    requests.clone(),
+                                    profile_id.clone(),
+                                    bucket2.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res =
+                                            requests.public_access_block(profile_id, bucket).await;
+                                        let _ = cx.update(|window, cx| match res {
+                                            Ok(read) => dialog.update(cx, |d, cx| {
+                                                d.apply_reloaded(read, window, cx);
+                                            }),
+                                            Err(e) => dialog.update(cx, |d, cx| d.failed(e, cx)),
+                                        });
+                                    })
+                                    .detach();
+                            }
+                            PublicAccessBlockEvent::Save {
+                                config,
+                                expected,
+                                confirm_relaxation,
+                            } => {
+                                let removing = config.is_none();
+                                let (
+                                    requests,
+                                    config,
+                                    expected,
+                                    confirm_relaxation,
+                                    profile_id,
+                                    bucket,
+                                    details,
+                                    dialog,
+                                ) = (
+                                    requests.clone(),
+                                    *config,
+                                    expected.clone(),
+                                    *confirm_relaxation,
+                                    profile_id.clone(),
+                                    bucket2.clone(),
+                                    details.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res = requests
+                                            .put_public_access_block(
+                                                profile_id,
+                                                bucket,
+                                                config,
+                                                expected,
+                                                confirm_relaxation,
+                                            )
+                                            .await;
+                                        let _ = cx.update(|window, cx| match res {
+                                            Ok(()) => {
+                                                window.close_dialog(cx);
+                                                details.update(cx, |d, cx| d.reload(cx));
+                                                let key = if removing {
+                                                    "bucket_security.pab_removed"
+                                                } else {
+                                                    "bucket_security.pab_saved"
+                                                };
+                                                Self::notify(
+                                                    NotificationType::Success,
+                                                    t!(key).into_owned(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => dialog.update(cx, |d, cx| d.failed(e, cx)),
+                                        });
+                                    })
+                                    .detach();
+                            }
+                        },
+                    )
+                    .detach();
+                let title: SharedString = t!("bucket_security.pab_title", name = bucket.as_str())
+                    .into_owned()
+                    .into();
+                let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |modal, _, cx| {
+                    let busy = dialog.read(cx).is_busy();
+                    modal
+                        .title(title.clone())
+                        .width(width)
+                        .keyboard(!busy)
+                        .overlay_closable(!busy)
+                        .close_button(!busy)
+                        .on_ok(|_, _, _| false)
+                        .child(dialog.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Reads and opens the bucket Object Lock configuration dialog.
+    pub(super) fn show_bucket_object_lock(
+        &mut self,
+        profile_id: String,
+        bucket: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let details = self.details.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let initial = requests
+                .bucket_object_lock(profile_id.clone(), bucket.clone())
+                .await;
+            let _ = cx.update(|window, cx| {
+                let initial = match initial {
+                    Ok(read) => read,
+                    Err(error) => {
+                        let msg = t!(
+                            "bucket_security.lock_unreadable",
+                            detail = brief_error(&error)
+                        )
+                        .into_owned();
+                        Self::notify(NotificationType::Error, msg, window, cx);
+                        return;
+                    }
+                };
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let dialog = cx.new(|cx| BucketObjectLockDialog::new(initial, window, cx));
+                let sub_dialog = dialog.clone();
+                let (requests, profile_id, bucket2, details) = (
+                    requests.clone(),
+                    profile_id.clone(),
+                    bucket.clone(),
+                    details.clone(),
+                );
+                window
+                    .subscribe(
+                        &sub_dialog,
+                        cx,
+                        move |dialog, event: &BucketObjectLockEvent, window, cx| match event {
+                            BucketObjectLockEvent::Reload => {
+                                let (requests, profile_id, bucket, dialog) = (
+                                    requests.clone(),
+                                    profile_id.clone(),
+                                    bucket2.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res =
+                                            requests.bucket_object_lock(profile_id, bucket).await;
+                                        let _ = cx.update(|window, cx| match res {
+                                            Ok(read) => dialog.update(cx, |d, cx| {
+                                                d.apply_reloaded(read, window, cx);
+                                            }),
+                                            Err(e) => dialog.update(cx, |d, cx| d.failed(e, cx)),
+                                        });
+                                    })
+                                    .detach();
+                            }
+                            BucketObjectLockEvent::Save {
+                                config,
+                                expected,
+                                confirm_irreversible,
+                                confirm_relaxation,
+                            } => {
+                                let (
+                                    requests,
+                                    config,
+                                    expected,
+                                    irrev,
+                                    relax,
+                                    profile_id,
+                                    bucket,
+                                    details,
+                                    dialog,
+                                ) = (
+                                    requests.clone(),
+                                    config.clone(),
+                                    expected.clone(),
+                                    *confirm_irreversible,
+                                    *confirm_relaxation,
+                                    profile_id.clone(),
+                                    bucket2.clone(),
+                                    details.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res = requests
+                                            .put_bucket_object_lock(
+                                                profile_id, bucket, config, expected, irrev, relax,
+                                            )
+                                            .await;
+                                        let _ = cx.update(|window, cx| match res {
+                                            Ok(()) => {
+                                                window.close_dialog(cx);
+                                                details.update(cx, |d, cx| d.reload(cx));
+                                                Self::notify(
+                                                    NotificationType::Success,
+                                                    t!("bucket_security.lock_saved").into_owned(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => dialog.update(cx, |d, cx| d.failed(e, cx)),
+                                        });
+                                    })
+                                    .detach();
+                            }
+                        },
+                    )
+                    .detach();
+                let title: SharedString = t!("bucket_security.lock_title", name = bucket.as_str())
+                    .into_owned()
+                    .into();
+                let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
+                window.open_dialog(cx, move |modal, _, cx| {
+                    let busy = dialog.read(cx).is_busy();
+                    modal
+                        .title(title.clone())
+                        .width(width)
+                        .keyboard(!busy)
+                        .overlay_closable(!busy)
+                        .close_button(!busy)
+                        .on_ok(|_, _, _| false)
+                        .child(dialog.clone())
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Reads an object version's Retention & Legal Hold and opens [`ObjectLockDialog`].
+    pub(super) fn show_object_lock(
+        &mut self,
+        object: ObjectRef,
+        version_id: String,
+        expected_etag: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(requests) = AppBackend::requests(cx) else {
+            Self::notify(
+                NotificationType::Error,
+                t!("error.backend_stopped").into_owned(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let details = self.details.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let ret_res = requests
+                .object_retention(
+                    object.clone(),
+                    Some(version_id.clone()),
+                    expected_etag.clone(),
+                )
+                .await;
+            let lh_res = requests
+                .object_legal_hold(
+                    object.clone(),
+                    Some(version_id.clone()),
+                    expected_etag.clone(),
+                )
+                .await;
+            let _ = cx.update(|window, cx| {
+                let initial = match (ret_res, lh_res) {
+                    (Ok(retention), Ok(legal_hold)) => InitialObjectLockState {
+                        retention,
+                        legal_hold,
+                    },
+                    (Err(e), _) | (_, Err(e)) => {
+                        let msg = t!(
+                            "bucket_security.obj_lock_unreadable",
+                            detail = brief_error(&e)
+                        )
+                        .into_owned();
+                        Self::notify(NotificationType::Error, msg, window, cx);
+                        return;
+                    }
+                };
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let dialog = cx.new(|cx| ObjectLockDialog::new(initial, window, cx));
+                let sub_dialog = dialog.clone();
+                let display_name = object
+                    .key
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&object.key)
+                    .to_string();
+                let (requests, obj_sub, vid_sub, details) = (
+                    requests.clone(),
+                    object.clone(),
+                    version_id.clone(),
+                    details.clone(),
+                );
+                window
+                    .subscribe(
+                        &sub_dialog,
+                        cx,
+                        move |dialog, event: &ObjectLockDialogEvent, window, cx| match event {
+                            ObjectLockDialogEvent::Reload => {
+                                let (requests, obj, vid, dialog) = (
+                                    requests.clone(),
+                                    obj_sub.clone(),
+                                    vid_sub.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let r1 = requests
+                                            .object_retention(
+                                                obj.clone(),
+                                                Some(vid.clone()),
+                                                None,
+                                            )
+                                            .await;
+                                        let r2 = requests
+                                            .object_legal_hold(obj, Some(vid), None)
+                                            .await;
+                                        let _ = cx.update(|window, cx| match (r1, r2) {
+                                            (Ok(retention), Ok(legal_hold)) => {
+                                                dialog.update(cx, |d, cx| {
+                                                    d.apply_reloaded(
+                                                        InitialObjectLockState {
+                                                            retention,
+                                                            legal_hold,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                            }
+                                            (Err(e), _) | (_, Err(e)) => {
+                                                dialog.update(cx, |d, cx| d.reload_failed(e, cx))
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                            }
+                            ObjectLockDialogEvent::SaveRetention {
+                                version_id,
+                                update,
+                                expected,
+                                confirm_compliance_irreversible,
+                                bypass_governance_retention,
+                            } => {
+                                let clearing = matches!(
+                                    update,
+                                    supas3_core::commands::bucket_config::ObjectRetentionUpdate::Clear
+                                );
+                                let (requests, obj, vid, update, expected, comp, bypass, details, dialog) = (
+                                    requests.clone(),
+                                    obj_sub.clone(),
+                                    version_id.clone(),
+                                    update.clone(),
+                                    expected.clone(),
+                                    *confirm_compliance_irreversible,
+                                    *bypass_governance_retention,
+                                    details.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res = requests
+                                            .put_object_retention(
+                                                obj.clone(),
+                                                Some(vid.clone()),
+                                                None,
+                                                update,
+                                                expected,
+                                                comp,
+                                                bypass,
+                                            )
+                                            .await;
+                                        match res {
+                                            Ok(()) => {
+                                                let r1 = requests
+                                                    .object_retention(
+                                                        obj.clone(),
+                                                        Some(vid.clone()),
+                                                        None,
+                                                    )
+                                                    .await;
+                                                let r2 = requests
+                                                    .object_legal_hold(
+                                                        obj,
+                                                        Some(vid),
+                                                        None,
+                                                    )
+                                                    .await;
+                                                let _ = cx.update(|window, cx| {
+                                                    details.update(cx, |d, cx| d.reload(cx));
+                                                    if let (Ok(retention), Ok(legal_hold)) =
+                                                        (r1, r2)
+                                                    {
+                                                        dialog.update(cx, |d, cx| {
+                                                            d.retention_saved(
+                                                                InitialObjectLockState {
+                                                                    retention,
+                                                                    legal_hold,
+                                                                },
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    } else {
+                                                        window.close_dialog(cx);
+                                                    }
+                                                    let key = if clearing {
+                                                        "bucket_security.obj_retention_cleared"
+                                                    } else {
+                                                        "bucket_security.obj_retention_saved"
+                                                    };
+                                                    Self::notify(
+                                                        NotificationType::Success,
+                                                        t!(key).into_owned(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = cx.update(|_, cx| {
+                                                    dialog.update(cx, |d, cx| {
+                                                        d.retention_failed(e, cx)
+                                                    });
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .detach();
+                            }
+                            ObjectLockDialogEvent::SaveLegalHold {
+                                version_id,
+                                enabled,
+                                expected,
+                            } => {
+                                let (requests, obj, vid, enabled, expected, details, dialog) = (
+                                    requests.clone(),
+                                    obj_sub.clone(),
+                                    version_id.clone(),
+                                    *enabled,
+                                    expected.clone(),
+                                    details.clone(),
+                                    dialog.clone(),
+                                );
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res = requests
+                                            .put_object_legal_hold(
+                                                obj.clone(),
+                                                Some(vid.clone()),
+                                                None,
+                                                enabled,
+                                                expected,
+                                            )
+                                            .await;
+                                        match res {
+                                            Ok(()) => {
+                                                let r1 = requests
+                                                    .object_retention(
+                                                        obj.clone(),
+                                                        Some(vid.clone()),
+                                                        None,
+                                                    )
+                                                    .await;
+                                                let r2 = requests
+                                                    .object_legal_hold(
+                                                        obj,
+                                                        Some(vid),
+                                                        None,
+                                                    )
+                                                    .await;
+                                                let _ = cx.update(|window, cx| {
+                                                    details.update(cx, |d, cx| d.reload(cx));
+                                                    if let (Ok(retention), Ok(legal_hold)) =
+                                                        (r1, r2)
+                                                    {
+                                                        dialog.update(cx, |d, cx| {
+                                                            d.legal_hold_saved(
+                                                                InitialObjectLockState {
+                                                                    retention,
+                                                                    legal_hold,
+                                                                },
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    } else {
+                                                        window.close_dialog(cx);
+                                                    }
+                                                    Self::notify(
+                                                        NotificationType::Success,
+                                                        t!("bucket_security.obj_legal_hold_saved")
+                                                            .into_owned(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = cx.update(|_, cx| {
+                                                    dialog.update(cx, |d, cx| {
+                                                        d.legal_hold_failed(e, cx)
+                                                    });
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .detach();
+                            }
+                        },
+                    )
+                    .detach();
+                let title: SharedString =
+                    t!("bucket_security.obj_lock_title", name = display_name.as_str())
+                        .into_owned()
+                        .into();
                 let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
                 window.open_dialog(cx, move |modal, _, cx| {
                     let busy = dialog.read(cx).is_busy();

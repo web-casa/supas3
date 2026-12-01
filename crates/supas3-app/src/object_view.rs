@@ -10,9 +10,10 @@ use crate::object_actions::{
     SVG_PREVIEW_LIMIT, TEXT_LIMIT,
 };
 use crate::preview_meta::{self, format_duration, MediaMetadata};
+use crate::syntax;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::description_list::DescriptionList;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
@@ -78,11 +79,13 @@ struct SvgPreviewState {
 enum Body {
     Loading,
     Text {
-        input: Entity<TextareaState>,
+        input: Entity<EditorState>,
         /// The content as last read or saved; edits are compared with it.
         saved: SharedString,
         /// Cached comparison against `saved`, updated on edits and saves.
         dirty: bool,
+        /// True when syntax highlighting was turned off by dual-dimension guardrails.
+        highlight_degraded: bool,
         /// What the object must still have for a save to go through.
         etag: Option<String>,
         /// Dual-mode preview/source state for `.svg` files; `None` for plain text.
@@ -238,8 +241,16 @@ impl ObjectView {
                 view.body = match result {
                     Ok(text) => {
                         let saved: SharedString = text.content.into();
+                        let desired_lang = syntax::infer_language(&view.name);
+                        let (lang, highlight_degraded) =
+                            syntax::effective_highlight_language(desired_lang, saved.as_ref());
                         let input = cx.new(|cx| {
-                            TextareaState::new(window, cx)
+                            EditorState::new(window, cx)
+                                .language(lang)
+                                .folding(!highlight_degraded && lang != "text")
+                                .line_number(true)
+                                .indent_guides(true)
+                                .searchable(true)
                                 .soft_wrap(saved.len() as u64 <= WRAP_LIMIT)
                                 .default_value(saved.clone())
                         });
@@ -285,22 +296,57 @@ impl ObjectView {
                         } else if view.in_tab {
                             window.focus(&view.focus, cx);
                         }
-                        let changes =
-                            cx.subscribe(&input, |view, input, event: &InputEvent, cx| {
+                        let changes = cx.subscribe_in(
+                            &input,
+                            window,
+                            move |view, input, event: &InputEvent, window, cx| {
                                 if matches!(event, InputEvent::Change) {
                                     view.save_error = None;
                                     // Typing on means the question is moot.
                                     view.confirming_discard = false;
-                                    if let Body::Text { saved, dirty, .. } = &mut view.body {
-                                        *dirty = !rope_equals(input.read(cx).text(), saved);
+                                    if let Body::Text {
+                                        saved,
+                                        dirty,
+                                        highlight_degraded: prev_degraded,
+                                        ..
+                                    } = &mut view.body
+                                    {
+                                        let rope_len = {
+                                            let state = input.read(cx);
+                                            let rope = state.text();
+                                            *dirty = !syntax::rope_equals(rope, saved);
+                                            let (next_lang, next_degraded) =
+                                                syntax::effective_highlight_language_for_rope(
+                                                    desired_lang,
+                                                    rope,
+                                                );
+                                            let len = rope.len() as u64;
+                                            (len, next_lang, next_degraded)
+                                        };
+                                        let (len, next_lang, next_degraded) = rope_len;
+                                        let prev = *prev_degraded;
+                                        *prev_degraded = next_degraded;
+                                        input.update(cx, |ed, cx| {
+                                            if prev != next_degraded {
+                                                ed.set_highlighter(next_lang, cx);
+                                                ed.set_folding(
+                                                    !next_degraded && next_lang != "text",
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            ed.set_soft_wrap(len <= WRAP_LIMIT, window, cx);
+                                        });
                                     }
                                     cx.notify();
                                 }
-                            });
+                            },
+                        );
                         Body::Text {
                             input,
                             saved,
                             dirty: false,
+                            highlight_degraded,
                             etag: text.etag,
                             svg,
                             _changes: changes,
@@ -405,7 +451,7 @@ impl ObjectView {
 
     fn set_svg_mode(&mut self, mode: SvgMode, window: &mut Window, cx: &mut Context<Self>) {
         let mut trigger_render: Option<(String, u64)> = None;
-        let mut focus_input: Option<Entity<TextareaState>> = None;
+        let mut focus_input: Option<Entity<EditorState>> = None;
         if let Body::Text {
             input,
             svg: Some(svg),
@@ -748,6 +794,15 @@ impl ObjectView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            if let Body::Text { input, .. } = &self.body {
+                if input.read(cx).search_session().open {
+                    input.update(cx, |ed, cx| ed.close_search(cx));
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
         if keystroke.key == "s" && keystroke.modifiers.secondary(cx) && self.is_editable() {
             self.save(cx);
             cx.stop_propagation();
@@ -1071,15 +1126,33 @@ impl Render for ObjectView {
                 .into_any_element(),
             Body::Media(meta) => self.render_media(meta, window, cx),
             Body::Text {
-                input, svg: None, ..
-            } => Textarea::new(input)
-                .font_family(cx.theme().mono_font_family.clone())
+                input,
+                highlight_degraded,
+                svg: None,
+                ..
+            } => v_flex()
+                .w_full()
                 .when(self.in_tab, |this| this.flex_1().min_h_0())
-                .when(!self.in_tab, |this| this.h(height))
-                .readonly(!editable || self.saving)
+                .gap_1()
+                .when(*highlight_degraded, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("editor.highlight_degraded").into_owned()),
+                    )
+                })
+                .child(
+                    Editor::new(input)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .when(self.in_tab, |this| this.flex_1().min_h_0())
+                        .when(!self.in_tab, |this| this.h(height))
+                        .readonly(!editable || self.saving),
+                )
                 .into_any_element(),
             Body::Text {
                 input,
+                highlight_degraded,
                 svg: Some(svg),
                 ..
             } => {
@@ -1095,7 +1168,7 @@ impl Render for ObjectView {
                             self.render_note(t!("view.svg_preview_failed").into_owned(), false, cx)
                         }
                     }
-                    SvgMode::Source => Textarea::new(input)
+                    SvgMode::Source => Editor::new(input)
                         .font_family(cx.theme().mono_font_family.clone())
                         .when(self.in_tab, |this| this.flex_1().min_h_0())
                         .when(!self.in_tab, |this| this.h(height))
@@ -1124,6 +1197,14 @@ impl Render for ObjectView {
                                 .child(Tab::new().label(t!("view.svg_source").into_owned())),
                         ),
                     )
+                    .when(mode == SvgMode::Source && *highlight_degraded, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(t!("editor.highlight_degraded").into_owned()),
+                        )
+                    })
                     .when_some(note, |this, note| {
                         this.child(div().text_xs().text_color(muted).child(note))
                     })
@@ -1145,6 +1226,28 @@ impl Render for ObjectView {
             .gap_3()
             .when(self.in_tab, |this| this.size_full().p_3())
             .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|view, _: &gpui_kit::component::input::Escape, _, cx| {
+                    if let Body::Text { input, .. } = &view.body {
+                        if input.read(cx).search_session().open {
+                            input.update(cx, |ed, cx| ed.close_search(cx));
+                            return;
+                        }
+                    }
+                    cx.propagate();
+                }),
+            )
+            .on_action(
+                cx.listener(|view, _: &gpui_kit::base::actions::Cancel, _, cx| {
+                    if let Body::Text { input, .. } = &view.body {
+                        if input.read(cx).search_session().open {
+                            input.update(cx, |ed, cx| ed.close_search(cx));
+                            return;
+                        }
+                    }
+                    cx.propagate();
+                }),
+            )
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 div()
@@ -1153,7 +1256,7 @@ impl Render for ObjectView {
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_color(muted)
                     .truncate()
-                    .child(self.file.display()),
+                    .child(syntax::sanitize_display_label(&self.file.display())),
             )
             .child(body)
             .when_some(hint, |this, hint| {

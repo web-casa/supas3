@@ -543,6 +543,12 @@ impl ProfileManager {
                 default_profile_id = Some(profile.id.clone());
             }
 
+            if let Ok(normalized) =
+                super::compat::normalize_default_prefix(profile.compat.default_prefix.as_deref())
+            {
+                profile.compat.default_prefix = normalized;
+            }
+
             normalized_profiles.insert(profile.id.clone(), profile);
         }
 
@@ -616,6 +622,16 @@ impl ProfileManager {
     /// Returns a cloned stored profile without touching the keychain.
     pub fn get_stored_profile(&self, id: &str) -> Option<Profile> {
         self.data.profiles.get(id).cloned()
+    }
+
+    /// The resolved data directory owned by this profile manager.
+    pub(crate) fn config_dir(&self) -> &std::path::Path {
+        &self.config_dir
+    }
+
+    /// Shared keychain handle preserving this instance's portable fallback mode.
+    pub(crate) fn keychain(&self) -> &super::KeychainStorage {
+        &self.keychain
     }
 
     /// Returns whether `profile` currently has a readable, non-empty secret in
@@ -708,6 +724,10 @@ impl ProfileManager {
 
     pub async fn add_profile(&mut self, mut profile: Profile) -> Result<Profile> {
         profile.public_urls.validate()?;
+        profile
+            .compat
+            .normalize_default_prefix_in_place()
+            .map_err(AppError::ConfigError)?;
         if let CredentialType::CustomEndpoint { endpoint_url, .. } = &profile.credential_type {
             validate_endpoint_url_safe(endpoint_url)?;
         }
@@ -767,6 +787,10 @@ impl ProfileManager {
 
     pub async fn update_profile(&mut self, id: &str, mut profile: Profile) -> Result<Profile> {
         profile.public_urls.validate()?;
+        profile
+            .compat
+            .normalize_default_prefix_in_place()
+            .map_err(AppError::ConfigError)?;
         if let CredentialType::CustomEndpoint { endpoint_url, .. } = &profile.credential_type {
             validate_endpoint_url_safe(endpoint_url)?;
         }

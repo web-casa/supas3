@@ -115,6 +115,12 @@ pub(crate) async fn get_object_head_tail_with_client(
         .map_err(|error| {
             AppError::S3Error(aws_sdk_s3::error::DisplayErrorContext(&error).to_string())
         })?;
+    super::operations::ensure_head_object_readable_for_read(
+        head_resp.storage_class().map(|s| s.as_str()),
+        head_resp.archive_status().map(|s| s.as_str()),
+        head_resp.restore(),
+        "preview this object",
+    )?;
     let size = head_resp
         .content_length()
         .and_then(|len| u64::try_from(len).ok())
@@ -267,6 +273,9 @@ async fn read_bounded_range(
     let response = match req.send().await {
         Ok(resp) => resp,
         Err(error) => {
+            if let Some(archive_err) = super::operations::classify_archive_read_error(&error) {
+                return Err(archive_err);
+            }
             if error
                 .raw_response()
                 .is_some_and(|raw| raw.status().as_u16() == 412 || raw.status().as_u16() == 416)
@@ -586,7 +595,9 @@ pub async fn download_object_to_preview_cache(
         .send()
         .await
         .map_err(|error| {
-            AppError::S3Error(aws_sdk_s3::error::DisplayErrorContext(&error).to_string())
+            super::operations::classify_archive_read_error(&error).unwrap_or_else(|| {
+                AppError::S3Error(aws_sdk_s3::error::DisplayErrorContext(&error).to_string())
+            })
         })?;
     let too_large =
         || AppError::InvalidContent(format!("The object is larger than {max_bytes} bytes."));
@@ -681,7 +692,9 @@ pub async fn get_object_bytes(
         .send()
         .await
         .map_err(|error| {
-            AppError::S3Error(aws_sdk_s3::error::DisplayErrorContext(&error).to_string())
+            super::operations::classify_archive_read_error(&error).unwrap_or_else(|| {
+                AppError::S3Error(aws_sdk_s3::error::DisplayErrorContext(&error).to_string())
+            })
         })?;
     let too_large =
         || AppError::InvalidContent(format!("The object is larger than {max_bytes} bytes."));

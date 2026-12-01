@@ -131,27 +131,27 @@ pub fn scan_verified(
         if rel_dir.components().count() > MAX_DEPTH {
             return Err(io_error("Folder nesting exceeds maximum supported depth"));
         }
-        let entries = if rel_dir.as_os_str().is_empty() {
-            root_dir.entries().map_err(io_error)?
-        } else {
-            root_dir
-                .open_dir(&rel_dir)
-                .map_err(io_error)?
-                .entries()
-                .map_err(io_error)?
-        };
+        let dir_handle =
+            crate::fsutil::open_subdir_nofollow(&root_dir, &rel_dir).map_err(io_error)?;
+        let entries = dir_handle.entries().map_err(io_error)?;
         for entry in entries {
             if Instant::now() > deadline {
                 return Err(io_error("Local scan timed out"));
             }
             let entry = entry.map_err(io_error)?;
             let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(crate::transfer::download::is_temp_name)
+            {
+                continue;
+            }
             let relative = if rel_dir.as_os_str().is_empty() {
                 PathBuf::from(&name)
             } else {
                 rel_dir.join(&name)
             };
-            let meta = root_dir.symlink_metadata(&relative).map_err(io_error)?;
+            let meta = dir_handle.symlink_metadata(&name).map_err(io_error)?;
             if meta.is_symlink() {
                 return Err(io_error(
                     "The folder contains a symbolic link. Select a folder without links.",
@@ -399,11 +399,37 @@ fn grants_refused(code: Option<&str>, body: Option<&[u8]>) -> bool {
     }
 }
 
+/// Preserves object-level WORM retention headers only while `retain_until_date`
+/// is strictly in the future; S3 rejects `PutObject` / `CopyObject` carrying an
+/// already-expired `x-amz-object-lock-retain-until-date` with `400 InvalidArgument`.
+pub(crate) fn active_object_lock_retention(
+    mode: Option<&aws_sdk_s3::types::ObjectLockMode>,
+    retain_until: Option<aws_smithy_types::DateTime>,
+) -> (
+    Option<aws_sdk_s3::types::ObjectLockMode>,
+    Option<aws_smithy_types::DateTime>,
+) {
+    let Some(until) = retain_until else {
+        return (None, None);
+    };
+    let in_future = std::time::SystemTime::try_from(until)
+        .is_ok_and(|target| target > std::time::SystemTime::now());
+    if in_future {
+        (mode.cloned(), Some(until))
+    } else {
+        (None, None)
+    }
+}
+
 // Keep ordinary uploads untouched. Only sync replacements inherit destination attributes.
 macro_rules! apply_attributes {
     ($request:expr, $a:expr) => {{
         let a = $a;
         let h = &a.head;
+        let (active_lock_mode, active_retain_until) = active_object_lock_retention(
+            h.object_lock_mode.as_ref(),
+            h.object_lock_retain_until_date,
+        );
         let mut request = $request
             .set_content_type(h.content_type.clone())
             .set_cache_control(h.cache_control.clone())
@@ -416,8 +442,8 @@ macro_rules! apply_attributes {
             .set_server_side_encryption(h.server_side_encryption.clone())
             .set_ssekms_key_id(h.ssekms_key_id.clone())
             .set_bucket_key_enabled(h.bucket_key_enabled)
-            .set_object_lock_mode(h.object_lock_mode.clone())
-            .set_object_lock_retain_until_date(h.object_lock_retain_until_date)
+            .set_object_lock_mode(active_lock_mode)
+            .set_object_lock_retain_until_date(active_retain_until)
             .set_object_lock_legal_hold_status(h.object_lock_legal_hold_status.clone())
             .set_tagging(a.tags.clone());
         #[allow(deprecated)]

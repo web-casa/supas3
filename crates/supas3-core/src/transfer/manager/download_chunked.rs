@@ -20,7 +20,7 @@ use aws_sdk_s3::Client;
 use bytes::Bytes;
 use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -66,10 +66,14 @@ enum WriterCmd {
         reply: oneshot::Sender<std::io::Result<FileIdentity>>,
     },
     SyncAndClose {
+        parent: cap_std::fs::Dir,
+        temporary_name: String,
         reply: oneshot::Sender<std::io::Result<FileIdentity>>,
     },
     FinishAndClose {
-        reply: oneshot::Sender<std::io::Result<()>>,
+        compute_sha256: bool,
+        expected_total: u64,
+        reply: oneshot::Sender<std::io::Result<Option<String>>>,
     },
     AbortAndClose,
 }
@@ -123,29 +127,72 @@ impl WriterActor {
                         };
                         let _ = reply.send(result);
                     }
-                    WriterCmd::SyncAndClose { reply } => {
+                    WriterCmd::SyncAndClose {
+                        parent,
+                        temporary_name,
+                        reply,
+                    } => {
                         let result = if let Some(err) = sticky_err.take() {
                             drop(file.take());
                             Err(err)
                         } else if let Some(mut f) = file.take() {
-                            let res = f
+                            let pre_close = f
                                 .flush()
                                 .and_then(|()| f.sync_data())
                                 .and_then(|()| FileIdentity::of_file(&f));
+                            // Close the writable handle BEFORE reading the kept
+                            // identity so Windows NTFS completes `IRP_MJ_CLEANUP`
+                            // and finalizes `ChangeTime`.
                             drop(f);
-                            res
+                            pre_close.and_then(|id| {
+                                DownloadCommitter::verify_closed_identity(
+                                    &parent,
+                                    &temporary_name,
+                                    id.volume,
+                                    id.index,
+                                )
+                            })
                         } else {
                             Err(std::io::Error::other("Writer file already closed"))
                         };
                         let _ = reply.send(result);
                         break;
                     }
-                    WriterCmd::FinishAndClose { reply } => {
+                    WriterCmd::FinishAndClose {
+                        compute_sha256,
+                        expected_total,
+                        reply,
+                    } => {
                         let result = if let Some(err) = sticky_err.take() {
                             drop(file.take());
                             Err(err)
                         } else if let Some(mut f) = file.take() {
-                            let res = f.flush().and_then(|()| f.sync_all());
+                            let res = f.flush().and_then(|()| f.sync_all()).and_then(|()| {
+                                if !compute_sha256 {
+                                    return Ok(None);
+                                }
+                                f.seek(SeekFrom::Start(0))?;
+                                let mut hasher = sha2::Sha256::new();
+                                let mut buf = vec![0u8; 256 * 1024];
+                                let mut seen = 0u64;
+                                loop {
+                                    let n = f.read(&mut buf)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    hasher.update(&buf[..n]);
+                                    seen = seen.saturating_add(n as u64);
+                                }
+                                if seen != expected_total {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!(
+                                            "Downloaded temporary file length ({seen}) did not match expected size ({expected_total})."
+                                        ),
+                                    ));
+                                }
+                                Ok(Some(format!("{:x}", hasher.finalize())))
+                            });
                             drop(f);
                             res
                         } else {
@@ -191,12 +238,20 @@ impl WriterActor {
             .map_err(Into::into)
     }
 
-    async fn sync_and_close(mut self) -> Result<FileIdentity> {
+    async fn sync_and_close(
+        mut self,
+        parent: cap_std::fs::Dir,
+        temporary_name: String,
+    ) -> Result<FileIdentity> {
         let result = if let Some(tx) = self.tx.take() {
             let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(WriterCmd::SyncAndClose { reply: reply_tx })
-                .await
-                .map_err(|_| AppError::IoError("Download writer stopped unexpectedly".into()))?;
+            tx.send(WriterCmd::SyncAndClose {
+                parent,
+                temporary_name,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| AppError::IoError("Download writer stopped unexpectedly".into()))?;
             reply_rx
                 .await
                 .map_err(|_| AppError::IoError("Download writer dropped sync reply".into()))?
@@ -210,12 +265,20 @@ impl WriterActor {
         result
     }
 
-    async fn finish_and_close(mut self) -> Result<()> {
+    async fn finish_and_close(
+        mut self,
+        compute_sha256: bool,
+        expected_total: u64,
+    ) -> Result<Option<String>> {
         let result = if let Some(tx) = self.tx.take() {
             let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(WriterCmd::FinishAndClose { reply: reply_tx })
-                .await
-                .map_err(|_| AppError::IoError("Download writer stopped unexpectedly".into()))?;
+            tx.send(WriterCmd::FinishAndClose {
+                compute_sha256,
+                expected_total,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| AppError::IoError("Download writer stopped unexpectedly".into()))?;
             reply_rx
                 .await
                 .map_err(|_| AppError::IoError("Download writer dropped finish reply".into()))?
@@ -711,6 +774,26 @@ impl TransferManager {
             }
         }
 
+        crate::commands::operations::ensure_head_object_readable_for_read(
+            head.storage_class().map(|s| s.as_str()),
+            head.archive_status().map(|s| s.as_str()),
+            head.restore(),
+            "download this object",
+        )?;
+
+        if let Some(ds) = &job.download_sync {
+            if !head
+                .e_tag()
+                .is_some_and(|actual| crate::s3::same_etag(actual, &ds.expected_etag))
+                || head.content_length() != Some(ds.expected_size as i64)
+            {
+                return Err(AppError::S3Error(format!(
+                    "Remote object s3://{}/{} changed since preview; preview again before syncing.",
+                    job.bucket, job.key
+                )));
+            }
+        }
+
         let size = head.content_length().filter(|n| *n >= 0).map(|n| n as u64);
         let etag = head.e_tag().filter(|e| is_strong_etag(e));
         let ranges_refused = head
@@ -1191,7 +1274,18 @@ impl TransferManager {
 
             if may_keep_now {
                 if let Some(folder) = Path::new(&job.local_path).parent() {
-                    match writer.sync_and_close().await {
+                    let close_res = match committer.try_clone_parent() {
+                        Ok(parent) => {
+                            writer
+                                .sync_and_close(parent, committer.temporary_name().to_string())
+                                .await
+                        }
+                        Err(err) => {
+                            writer.abort_and_close().await;
+                            Err(AppError::from(err))
+                        }
+                    };
+                    match close_res {
                         Ok(identity) => {
                             let kept = ChunkedDownloadResume {
                                 folder: folder.to_path_buf(),
@@ -1241,11 +1335,15 @@ impl TransferManager {
             )));
         }
 
-        if let Err(err) = writer.finish_and_close().await {
-            self.clear_resume(&job.id).await;
-            drop(committer);
-            return Err(ChunkedLoopExit::Error(err));
-        }
+        let compute_sha256 = job.download_sync.is_some();
+        let whole_sha256 = match writer.finish_and_close(compute_sha256, total).await {
+            Ok(sha) => sha,
+            Err(err) => {
+                self.clear_resume(&job.id).await;
+                drop(committer);
+                return Err(ChunkedLoopExit::Error(err));
+            }
+        };
 
         {
             let mut jobs = self.jobs.write().await;
@@ -1298,6 +1396,10 @@ impl TransferManager {
                 }
             }
         };
+        if let (Some(ds), Some(local_sha256)) = (&job.download_sync, whole_sha256) {
+            self.record_download_sync(ds, &job.bucket, &job.key, &etag, total, local_sha256)
+                .await;
+        }
         self.schedule_persist();
         self.emit_update(&completed_job).await;
         Ok(())

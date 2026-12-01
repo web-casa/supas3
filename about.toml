@@ -16,6 +16,7 @@ accepted = [
     "bzip2-1.0.6",
     "CC0-1.0",
     "Unicode-3.0",
+    "BSL-1.0",
     # Data: the root certificates bundled by webpki-roots.
     "CDLA-Permissive-2.0",
     # File-level copyleft. The crates are used unmodified and their source is

@@ -5,17 +5,22 @@
 use crate::buckets::bucket_name_problem;
 use crate::connection::Service;
 use crate::error_details::ErrorDetails;
+use crate::syntax;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, WindowExt as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
 /// What a bucket dialog asks the workspace to do.
 pub enum BucketEvent {
-    /// Make a bucket of this name in this region.
-    Create(String, String),
+    /// Make a bucket of this name in this region, optionally enabling S3 Object Lock.
+    Create(String, String, bool),
     /// Delete the bucket; the name was typed to confirm.
     Delete(String),
     /// Save this policy, or remove it with `None`.
@@ -77,6 +82,7 @@ pub struct CreateBucketDialog {
     service: Service,
     name: Entity<InputState>,
     region: Entity<InputState>,
+    object_lock_enabled: bool,
     progress: Progress,
     focus_pending: bool,
     _changes: Vec<Subscription>,
@@ -107,7 +113,9 @@ impl CreateBucketDialog {
                             dialog.progress.error = None;
                             cx.notify();
                         }
-                        InputEvent::PressEnter { .. } => dialog.submit(cx),
+                        InputEvent::PressEnter { .. } if !dialog.object_lock_enabled => {
+                            dialog.submit(cx);
+                        }
                         _ => {}
                     },
                 )
@@ -117,6 +125,7 @@ impl CreateBucketDialog {
             service,
             name,
             region,
+            object_lock_enabled: false,
             progress: Progress::default(),
             focus_pending: true,
             _changes: changes,
@@ -136,7 +145,7 @@ impl CreateBucketDialog {
         } else {
             self.progress.busy = true;
             self.progress.error = None;
-            cx.emit(BucketEvent::Create(name, region));
+            cx.emit(BucketEvent::Create(name, region, self.object_lock_enabled));
         }
         cx.notify();
     }
@@ -184,11 +193,30 @@ impl Render for CreateBucketDialog {
                         .child(t!("bucket.region_fixed").into_owned()),
                 )
             })
+            .child(
+                Checkbox::new("create-bucket-object-lock")
+                    .label(t!("bucket_security.create_enable_object_lock").into_owned())
+                    .checked(self.object_lock_enabled)
+                    .disabled(self.progress.busy)
+                    .on_change(cx.listener(|dialog, checked: &bool, _, cx| {
+                        dialog.object_lock_enabled = *checked;
+                        cx.notify();
+                    })),
+            )
+            .when(self.object_lock_enabled, |this| {
+                this.child(
+                    Alert::warning(
+                        "create-bucket-lock-warn",
+                        t!("bucket_security.create_object_lock_warn").into_owned(),
+                    )
+                    .small(),
+                )
+            })
             .child(messages(&self.progress, cx))
             .child(buttons(
                 "create-bucket",
                 t!("bucket.create").into_owned(),
-                false,
+                self.object_lock_enabled,
                 &self.progress,
                 true,
                 cx.listener(|dialog, _, _, cx| dialog.submit(cx)),
@@ -289,7 +317,9 @@ impl Render for DeleteBucketDialog {
 /// Shows a bucket's policy as JSON and saves an edited one.
 pub struct PolicyDialog {
     original: Option<String>,
-    text: Entity<TextareaState>,
+    baseline: String,
+    text: Entity<EditorState>,
+    highlight_degraded: bool,
     progress: Progress,
     _changes: Subscription,
 }
@@ -308,17 +338,42 @@ pub fn pretty_policy(policy: &str) -> String {
 impl PolicyDialog {
     pub fn new(original: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let shown = original.as_deref().map(pretty_policy).unwrap_or_default();
-        let text = cx.new(|cx| TextareaState::new(window, cx).default_value(shown));
-        let changes = cx.subscribe(&text, |dialog: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                dialog.progress.problem = None;
-                dialog.progress.error = None;
-                cx.notify();
-            }
+        let baseline = shown.clone();
+        let (lang, highlight_degraded) = syntax::effective_highlight_language("json", &shown);
+        let text = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(lang)
+                .folding(!highlight_degraded)
+                .line_number(true)
+                .indent_guides(true)
+                .searchable(true)
+                .default_value(shown)
         });
+        let changes = cx.subscribe_in(
+            &text,
+            window,
+            |dialog: &mut Self, text, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    dialog.progress.problem = None;
+                    dialog.progress.error = None;
+                    let (next_lang, next_degraded) =
+                        syntax::effective_highlight_language_for_rope("json", text.read(cx).text());
+                    if dialog.highlight_degraded != next_degraded {
+                        dialog.highlight_degraded = next_degraded;
+                        text.update(cx, |ed, cx| {
+                            ed.set_highlighter(next_lang, cx);
+                            ed.set_folding(!next_degraded, window, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+            },
+        );
         Self {
             original,
+            baseline,
             text,
+            highlight_degraded,
             progress: Progress::default(),
             _changes: changes,
         }
@@ -375,6 +430,10 @@ impl PolicyDialog {
         self.progress.busy
     }
 
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        !syntax::rope_equals(self.text.read(cx).text(), &self.baseline)
+    }
+
     pub fn original(&self) -> Option<String> {
         self.original.clone()
     }
@@ -387,8 +446,34 @@ impl Render for PolicyDialog {
         v_flex()
             .w_full()
             .gap_3()
+            .on_action(
+                cx.listener(|dialog, _: &gpui_kit::component::input::Escape, _, cx| {
+                    if dialog.text.read(cx).search_session().open {
+                        dialog.text.update(cx, |ed, cx| ed.close_search(cx));
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|dialog, _: &gpui_kit::base::actions::Cancel, _, cx| {
+                    if dialog.text.read(cx).search_session().open {
+                        dialog.text.update(cx, |ed, cx| ed.close_search(cx));
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .when(self.highlight_degraded, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("editor.highlight_degraded").into_owned()),
+                )
+            })
             .child(
-                Textarea::new(&self.text)
+                Editor::new(&self.text)
                     .font_family(cx.theme().mono_font_family.clone())
                     .h(height)
                     .disabled(self.progress.busy),

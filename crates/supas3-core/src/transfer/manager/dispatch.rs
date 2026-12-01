@@ -59,28 +59,73 @@ impl TransferManager {
                     break;
                 }
 
-                // 2. Pop the next queued job after capacity is reserved.
-                let Some(next_id) = manager.queue.lock().await.pop_front() else {
-                    drop(slot_guard);
-                    continue;
+                // 2. Select and atomically claim the first runnable Pending job in `queue`,
+                //    skipping sync jobs whose target folder is currently busy in the opposite
+                //    direction so `slot_guard` is never held idle waiting on `FolderSyncGate`.
+                let gate_notified = manager.folder_sync_gate.notified();
+                tokio::pin!(gate_notified);
+                gate_notified.as_mut().enable();
+
+                let claimed = {
+                    let mut queue = manager.queue.lock().await;
+                    let mut jobs = manager.jobs.write().await;
+                    let mut idx = 0;
+                    let mut found = None;
+                    while idx < queue.len() {
+                        let candidate_id = &queue[idx];
+                        let Some(job) = jobs.get(candidate_id) else {
+                            queue.remove(idx);
+                            continue;
+                        };
+                        if job.status != TransferStatus::Pending {
+                            queue.remove(idx);
+                            continue;
+                        }
+                        let sync_target = job
+                            .download_sync
+                            .as_ref()
+                            .map(|ds| {
+                                (
+                                    ds.folder_identity,
+                                    crate::transfer::controls::SyncDirection::Download,
+                                )
+                            })
+                            .or_else(|| {
+                                job.sync_source
+                                    .as_ref()
+                                    .and_then(|ss| ss.folder_identity)
+                                    .map(|fid| {
+                                        (fid, crate::transfer::controls::SyncDirection::Upload)
+                                    })
+                            });
+                        if let Some((fid, dir)) = sync_target {
+                            if !manager
+                                .folder_sync_gate
+                                .can_dispatch_or_mark_waiting(fid, dir)
+                            {
+                                idx += 1;
+                                continue;
+                            }
+                        }
+                        let next_id = queue.remove(idx).unwrap();
+                        let job_mut = jobs.get_mut(&next_id).unwrap();
+                        job_mut.status = TransferStatus::InProgress;
+                        job_mut.bytes_per_second = 0.0;
+                        manager.mark_journal_dirty();
+                        found = Some((next_id, job_mut.clone()));
+                        break;
+                    }
+                    (found, queue.is_empty())
                 };
 
-                // 3. Atomically claim Pending -> InProgress so no second worker
-                //    can run the same job concurrently.
-                let claimed_job = {
-                    let mut jobs = manager.jobs.write().await;
-                    match jobs.get_mut(&next_id) {
-                        Some(job) if job.status == TransferStatus::Pending => {
-                            job.status = TransferStatus::InProgress;
-                            job.bytes_per_second = 0.0;
-                            manager.mark_journal_dirty();
-                            Some(job.clone())
-                        }
-                        _ => None,
-                    }
-                };
-                let Some(job) = claimed_job else {
+                let (Some((next_id, job)), _) = claimed else {
                     drop(slot_guard);
+                    if !claimed.1 {
+                        tokio::select! {
+                            _ = &mut gate_notified => {}
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                    }
                     continue;
                 };
 

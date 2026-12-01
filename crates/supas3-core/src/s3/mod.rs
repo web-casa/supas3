@@ -4,6 +4,7 @@ pub(crate) mod guard;
 pub use guard::{same_etag, WriteTraits};
 pub mod listing;
 pub mod multipart;
+pub mod network;
 pub mod versions;
 
 pub use client::{
@@ -16,6 +17,9 @@ pub use content_type::{
 pub use multipart::{
     plan_multipart_upload, MultipartPart, MultipartPlan, MultipartUploadGuard,
     MULTIPART_UPLOAD_THRESHOLD,
+};
+pub use network::{
+    NetworkRuntime, NetworkSettings, NetworkSettingsSnapshot, ProxyMode, ValidatedCaBundle,
 };
 use std::sync::Arc;
 use tokio::sync::RwLock;

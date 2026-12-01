@@ -203,6 +203,36 @@ impl TransferManager {
                     .into(),
             ));
         }
+        if job
+            .download_sync
+            .as_ref()
+            .is_some_and(|d| !d.current_session || d.profile_identity != profile.cache_identity())
+        {
+            return Err(crate::error::AppError::ConfigError(
+                "Download sync profile settings changed or the app restarted. Create a fresh preview."
+                    .into(),
+            ));
+        }
+        let _folder_sync_guard =
+            if let Some(folder) = job.sync_source.as_ref().and_then(|s| s.folder_identity) {
+                Some(
+                    self.acquire_folder_sync_guard(
+                        folder,
+                        crate::transfer::controls::SyncDirection::Upload,
+                    )
+                    .await,
+                )
+            } else if let Some(ds) = job.download_sync.as_ref() {
+                Some(
+                    self.acquire_folder_sync_guard(
+                        ds.folder_identity,
+                        crate::transfer::controls::SyncDirection::Download,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
         let resolved_region = {
             let s3 = s3_manager.read().await;
             s3.get_bucket_region(profile, &job.bucket)
@@ -295,6 +325,55 @@ impl TransferManager {
                 }
             }
             TransferType::Download => {
+                // For Download Sync transfers, re-open the verified target root
+                // without following symlinks and construct a strict no-follow
+                // `DownloadDestination` right before executing.
+                let prepared_download_job = if let Some(ds) = job.download_sync.clone() {
+                    let display_path = ds.root.join(&ds.relative);
+                    let destination = tokio::task::spawn_blocking(move || {
+                        let (_canonical, dir_file, actual_identity) =
+                            crate::fsutil::open_verified_folder(&ds.root)?;
+                        if actual_identity != ds.folder_identity {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "The local folder was replaced or moved since preview. Preview again before syncing.",
+                            ));
+                        }
+                        let root_dir = Arc::new(cap_std::fs::Dir::from_std_file(dir_file));
+                        match ds.replace_local_identity {
+                            Some(identity) => {
+                                crate::transfer::download::DownloadDestination::new_replacing_verified_root(
+                                    root_dir,
+                                    ds.relative,
+                                    display_path,
+                                    identity,
+                                )
+                            }
+                            None => {
+                                crate::transfer::download::DownloadDestination::new_verified_root(
+                                    root_dir,
+                                    ds.relative,
+                                )
+                            }
+                        }
+                    })
+                    .await
+                    .map_err(|e| crate::error::AppError::IoError(e.to_string()))?
+                    .map_err(crate::error::AppError::from)?;
+                    let mut cloned = job.clone();
+                    cloned.download_destination = Some(Arc::new(destination));
+                    if cloned.version_id.is_none() {
+                        cloned.version_id = cloned
+                            .download_sync
+                            .as_ref()
+                            .and_then(|d| d.expected_version_id.clone());
+                    }
+                    Some(cloned)
+                } else {
+                    None
+                };
+                let job = prepared_download_job.as_ref().unwrap_or(job);
+
                 // supaS3: resume a kept chunked multi-range download if present.
                 let has_chunked_resume = matches!(
                     self.get_job(&job.id).await.and_then(|j| j.resume),
@@ -345,6 +424,10 @@ impl TransferManager {
                                         "The download was stopped".into(),
                                     ));
                                 }
+                                let sync_if_match = job.download_sync.as_ref().and_then(|ds| {
+                                    crate::s3::guard::enforces_conditional_get(&active_client)
+                                        .then(|| ds.expected_etag.clone())
+                                });
                                 let result = tokio::select! {
                                     biased;
                                     _ = notified => {
@@ -359,6 +442,7 @@ impl TransferManager {
                                             .bucket(&job.bucket)
                                             .key(&job.key)
                                             .set_version_id(job.version_id.clone())
+                                            .set_if_match(sync_if_match)
                                             .send(),
                                     ) => res,
                                 };
@@ -375,6 +459,13 @@ impl TransferManager {
                                         )));
                                     }
                                     Ok(Err(err)) => {
+                                        if let Some(archive_err) =
+                                            crate::commands::operations::classify_archive_read_error(
+                                                &err,
+                                            )
+                                        {
+                                            return Err(archive_err);
+                                        }
                                         log::warn!(
                                             "download transfer failed, attempting region discovery: {}",
                                             DisplayErrorContext(&err)
@@ -387,6 +478,13 @@ impl TransferManager {
                                                     .await?
                                                     .clone()
                                             };
+                                            let retry_if_match =
+                                                job.download_sync.as_ref().and_then(|ds| {
+                                                    crate::s3::guard::enforces_conditional_get(
+                                                        &retry_client,
+                                                    )
+                                                    .then(|| ds.expected_etag.clone())
+                                                });
 
                                             tokio::time::timeout(
                                                 METADATA_REQUEST_TIMEOUT,
@@ -395,6 +493,7 @@ impl TransferManager {
                                                     .bucket(&job.bucket)
                                                     .key(&job.key)
                                                     .set_version_id(job.version_id.clone())
+                                                    .set_if_match(retry_if_match)
                                                     .send(),
                                             )
                                             .await
@@ -408,6 +507,11 @@ impl TransferManager {
                                                 ))
                                             })?
                                             .map_err(|e| {
+                                                if let Some(archive_err) =
+                                                    crate::commands::operations::classify_archive_read_error(&e)
+                                                {
+                                                    return archive_err;
+                                                }
                                                 crate::error::AppError::S3Error(format!(
                                                     "Retry download failed: {}",
                                                     DisplayErrorContext(&e)
@@ -437,6 +541,16 @@ impl TransferManager {
                                 )));
                             }
                         }
+                        if let Some(ds) = &job.download_sync {
+                            if !output.e_tag().is_some_and(|actual| {
+                                crate::s3::same_etag(actual, &ds.expected_etag)
+                            }) {
+                                return Err(crate::error::AppError::S3Error(format!(
+                                    "Remote object s3://{}/{} changed since preview; nothing was saved.",
+                                    job.bucket, job.key
+                                )));
+                            }
+                        }
                         let destination = job.download_destination.as_ref().ok_or_else(|| {
                             crate::error::AppError::IoError(
                                 "Missing download destination. Queue the download again."
@@ -453,8 +567,13 @@ impl TransferManager {
                 let etag = output.e_tag().map(str::to_string);
                 let total = resumed_total
                     .or_else(|| output.content_length().map(|length| length.max(0) as u64));
+                let mut sync_sha256 = job.download_sync.as_ref().map(|_| {
+                    use sha2::Digest as _;
+                    sha2::Sha256::new()
+                });
                 let mut cut_off = false;
                 let read: crate::error::Result<()> = async {
+                    use sha2::Digest as _;
                     while let Some(bytes) = crate::transfer::resume::next_chunk_cancellable(
                         &mut output.body,
                         &job.progress,
@@ -467,6 +586,9 @@ impl TransferManager {
                         for chunk in bytes.chunks(16 * 1024) {
                             self.pace_download(job, chunk.len() as u64).await?;
                             download.write_all(chunk).await?;
+                            if let Some(hasher) = sync_sha256.as_mut() {
+                                hasher.update(chunk);
+                            }
                         }
 
                         downloaded += bytes.len() as u64;
@@ -491,6 +613,14 @@ impl TransferManager {
                             "The resumed download did not add up to the object's size; try again."
                                 .into(),
                         ));
+                    }
+                }
+                if let Some(ds) = &job.download_sync {
+                    if downloaded != ds.expected_size {
+                        return Err(crate::error::AppError::S3Error(format!(
+                            "Downloaded size ({downloaded}) for s3://{}/{} did not match previewed size ({}); nothing was saved.",
+                            job.bucket, job.key, ds.expected_size
+                        )));
                     }
                 }
 
@@ -542,6 +672,20 @@ impl TransferManager {
                         }
                     }
                 };
+                if let (Some(ds), Some(hasher)) = (&job.download_sync, sync_sha256) {
+                    use sha2::Digest as _;
+                    let digest = format!("{:x}", hasher.finalize());
+                    let record_etag = etag.as_deref().unwrap_or(&ds.expected_etag);
+                    self.record_download_sync(
+                        ds,
+                        &job.bucket,
+                        &job.key,
+                        record_etag,
+                        downloaded,
+                        digest,
+                    )
+                    .await;
+                }
                 self.schedule_persist();
                 self.emit_update(&completed).await;
             }

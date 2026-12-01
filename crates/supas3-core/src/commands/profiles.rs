@@ -101,11 +101,15 @@ pub async fn test_bucket_access_typed(
     bucket: String,
     prefix: String,
     state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> crate::error::Result<TestConnectionResult> {
     crate::s3::client::validate_profile_compat(&profile)?;
     crate::s3::client::ensure_bucket_allowed(&profile, &bucket)?;
     let profile = state.read().await.resolve_profile_for_test(profile)?;
-    let sdk_config = crate::s3::client::load_sdk_config(&profile, None).await?;
+    super::network::refresh_ca_bundle_if_changed(state.inner(), s3_state.inner()).await?;
+    let network = s3_state.read().await.network_runtime();
+    let sdk_config =
+        crate::s3::client::load_sdk_config_with_network(&profile, None, &network).await?;
     let resolved_region = sdk_config
         .region()
         .map(|region| region.as_ref().to_string())
@@ -150,8 +154,9 @@ pub async fn test_bucket_access(
     bucket: String,
     prefix: String,
     state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<TestConnectionResult, String> {
-    test_bucket_access_typed(profile, bucket, prefix, state)
+    test_bucket_access_typed(profile, bucket, prefix, state, s3_state)
         .await
         .map_err(|e| e.to_string())
 }
@@ -161,6 +166,7 @@ pub async fn test_bucket_access(
 pub async fn test_connection_typed(
     profile: Profile,
     state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> crate::error::Result<TestConnectionResult> {
     use aws_sdk_s3::error::ProvideErrorMetadata;
 
@@ -176,11 +182,14 @@ pub async fn test_connection_typed(
             })?
             .to_string();
         let prefix = profile.compat.default_prefix.clone().unwrap_or_default();
-        return test_bucket_access_typed(profile, bucket, prefix, state).await;
+        return test_bucket_access_typed(profile, bucket, prefix, state, s3_state).await;
     }
 
     let profile = state.read().await.resolve_profile_for_test(profile)?;
-    let sdk_config = crate::s3::client::load_sdk_config(&profile, None).await?;
+    super::network::refresh_ca_bundle_if_changed(state.inner(), s3_state.inner()).await?;
+    let network = s3_state.read().await.network_runtime();
+    let sdk_config =
+        crate::s3::client::load_sdk_config_with_network(&profile, None, &network).await?;
 
     if let Some(provider) = sdk_config.credentials_provider() {
         if let Err(err) = provider.provide_credentials().await {
@@ -263,8 +272,9 @@ pub async fn test_connection_typed(
 pub async fn test_connection(
     profile: Profile,
     state: State<'_, ProfileState>,
+    s3_state: State<'_, S3State>,
 ) -> Result<TestConnectionResult, String> {
-    test_connection_typed(profile, state)
+    test_connection_typed(profile, state, s3_state)
         .await
         .map_err(|e| e.to_string())
 }

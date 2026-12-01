@@ -14,7 +14,7 @@ use crate::object_actions::{
 use crate::object_view::{ObjectView, ObjectViewEvent};
 use crate::share_view::ShareView;
 use crate::sync_view::{SyncView, SyncViewEvent};
-use crate::versions_view::VersionsView;
+use crate::versions_view::{VersionsView, VersionsViewEvent};
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
@@ -178,9 +178,60 @@ impl Workspace {
             }
             return;
         };
+        if action == RowAction::RestoreArchive {
+            self.show_restore_archive(object, None, None, None, false, window, cx);
+            return;
+        }
         if action == RowAction::Versions {
             let view = cx.new(|cx| VersionsView::new(object, cx));
-            let title: SharedString = t!("versions.title", name = name).into_owned().into();
+            cx.subscribe_in(
+                &view,
+                window,
+                |workspace, _, event: &VersionsViewEvent, window, cx| match event {
+                    VersionsViewEvent::UnfreezeVersion { object, version_id } => {
+                        window.close_dialog(cx);
+                        let (object, version_id) = (object.clone(), version_id.clone());
+                        workspace.show_restore_archive(
+                            object,
+                            Some(version_id),
+                            None,
+                            None,
+                            false,
+                            window,
+                            cx,
+                        );
+                    }
+                    VersionsViewEvent::ManageObjectLock { object, version_id } => {
+                        window.close_dialog(cx);
+                        workspace.show_object_lock(
+                            object.clone(),
+                            version_id.clone(),
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    VersionsViewEvent::CompareVersions {
+                        object,
+                        side_a,
+                        side_b,
+                    } => {
+                        window.close_dialog(cx);
+                        workspace.show_version_diff(
+                            object.clone(),
+                            side_a.clone(),
+                            side_b.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
+            .detach();
+            let clean_name = crate::syntax::sanitize_display_label(&name);
+            let title: SharedString = t!("versions.title", name = clean_name.as_str())
+                .into_owned()
+                .into();
             let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
             window.open_dialog(cx, move |dialog, _, _| {
                 dialog.title(title.clone()).width(width).child(view.clone())
@@ -343,12 +394,12 @@ impl Workspace {
         &mut self,
         side: Side,
         source: &Location,
-        folder: Option<&str>,
+        entry: Option<&crate::listing::Entry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let target = self.pane(Self::other(side)).read(cx).location().clone();
-        let pair = match sync_pair(source, folder, &target) {
+        let pair = match sync_pair(source, entry, &target) {
             Ok(pair) => pair,
             Err(refusal) => {
                 let message = t!(refusal.message_key()).into_owned();
@@ -356,21 +407,41 @@ impl Workspace {
                 return;
             }
         };
+        let is_download = pair.direction.is_download();
         let view = cx.new(|cx| SyncView::new(pair, window, cx));
-        cx.subscribe_in(&view, window, |workspace, _, event, window, cx| {
-            let SyncViewEvent::SaveAsJob(pair, filters) = event;
-            window.close_dialog(cx);
-            workspace.show_job_form(
-                JobFormSeed::from_sync(pair.clone(), filters.clone()),
-                window,
-                cx,
-            );
-        })
+        cx.subscribe_in(
+            &view,
+            window,
+            |workspace, _, event, window, cx| match event {
+                SyncViewEvent::SaveAsJob(pair, filters) => {
+                    window.close_dialog(cx);
+                    workspace.show_job_form(
+                        JobFormSeed::from_sync(pair.clone(), filters.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                SyncViewEvent::DiscardPlan(plan_id) => {
+                    let plan_id = plan_id.clone();
+                    if let Some(requests) = AppBackend::requests(cx) {
+                        cx.spawn(async move |_, _| {
+                            requests.discard_sync_plan(plan_id).await;
+                        })
+                        .detach();
+                    }
+                }
+            },
+        )
         .detach();
-        let title: SharedString = t!("sync.title").into_owned().into();
+        let title: SharedString = if is_download {
+            t!("sync.dl_title").into_owned().into()
+        } else {
+            t!("sync.title").into_owned().into()
+        };
         let width = rems(WIDE_WIDTH).to_pixels(window.rem_size());
         window.open_dialog(cx, move |dialog, _, cx| {
             let enter = view.clone();
+            let cancel_view = view.clone();
             // Once a sync is being started it goes ahead; the dialog stays
             // until the answer arrives, so what it shows stays true.
             let starting = view.read(cx).is_starting();
@@ -380,6 +451,10 @@ impl Workspace {
                 .close_button(!starting)
                 .title(title.clone())
                 .width(width)
+                .on_cancel(move |_, _, cx| {
+                    cancel_view.update(cx, |view, cx| view.discard_cached_plan(cx));
+                    true
+                })
                 // Enter starts the sync when it may start, and never closes
                 // the comparison by itself.
                 .on_ok(move |_, window, cx| {
@@ -519,6 +594,43 @@ impl Workspace {
                 .close_button(!busy)
                 .on_ok(|_, _, _| false)
                 .child(dialog.clone())
+        });
+    }
+
+    /// Opens the responsive wide modal dialog comparing two pinned object versions.
+    pub(super) fn show_version_diff(
+        &mut self,
+        object: crate::object_actions::ObjectRef,
+        side_a: crate::version_diff_view::DiffVersionMeta,
+        side_b: crate::version_diff_view::DiffVersionMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let raw_name = object
+            .key
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&object.key);
+        let safe_name = crate::syntax::sanitize_display_label(raw_name);
+        let title: SharedString = t!("diff.title", name = safe_name.as_str())
+            .into_owned()
+            .into();
+        let view =
+            cx.new(|cx| crate::version_diff_view::VersionDiffView::new(object, side_a, side_b, cx));
+        let rem = window.rem_size();
+        let width = (window.viewport_size().width * 0.9)
+            .max(rems(WIDE_WIDTH).to_pixels(rem))
+            .min(rems(76.).to_pixels(rem));
+        window.open_dialog(cx, move |modal, _, _| {
+            modal
+                .title(title.clone())
+                .width(width)
+                .on_ok(|_, _, _| false)
+                .child(view.clone())
         });
     }
 }

@@ -649,6 +649,21 @@ impl Workspace {
                             })),
                     )
                     .child(
+                        Button::new("command-palette")
+                            .w_full()
+                            .ghost()
+                            .icon(IconName::Search)
+                            .when(!collapsed, |this| {
+                                this.label(t!("sidebar.command_palette").into_owned())
+                            })
+                            .when(collapsed, |this| {
+                                this.tooltip(t!("sidebar.command_palette").into_owned())
+                            })
+                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                workspace.open_command_palette(window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("scheduled-jobs")
                             .w_full()
                             .ghost()
@@ -692,89 +707,120 @@ impl Workspace {
                         });
                     }
                 };
-                menu.label(t!("preferences.language").into_owned())
-                    .item(
-                        PopupMenuItem::new(t!("preferences.follow_system").into_owned())
-                            .checked(settings.language == Language::System)
-                            .on_click(pick(&workspace, |s| s.language = Language::System)),
-                    )
-                    .item(
-                        PopupMenuItem::new("English")
-                            .checked(settings.language == Language::English)
-                            .on_click(pick(&workspace, |s| s.language = Language::English)),
-                    )
-                    .item(
-                        PopupMenuItem::new("简体中文")
-                            .checked(settings.language == Language::SimplifiedChinese)
-                            .on_click(pick(&workspace, |s| {
-                                s.language = Language::SimplifiedChinese
-                            })),
-                    )
-                    .separator()
-                    .label(t!("preferences.appearance").into_owned())
-                    .item(
-                        PopupMenuItem::new(t!("preferences.follow_system").into_owned())
-                            .checked(settings.appearance == Appearance::System)
-                            .on_click(pick(&workspace, |s| s.appearance = Appearance::System)),
-                    )
-                    .item(
-                        PopupMenuItem::new(t!("preferences.light").into_owned())
-                            .checked(settings.appearance == Appearance::Light)
-                            .on_click(pick(&workspace, |s| s.appearance = Appearance::Light)),
-                    )
-                    .item(
-                        PopupMenuItem::new(t!("preferences.dark").into_owned())
-                            .checked(settings.appearance == Appearance::Dark)
-                            .on_click(pick(&workspace, |s| s.appearance = Appearance::Dark)),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(t!("preferences.transfers").into_owned()).on_click({
+                menu.item(
+                    PopupMenuItem::new(t!("settings.open_ellipsis").into_owned()).on_click({
+                        let workspace = workspace.clone();
+                        move |_, window, cx| {
+                            let _ = workspace
+                                .update(cx, |workspace, cx| workspace.show_settings(0, window, cx));
+                        }
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("settings.network_ellipsis").into_owned()).on_click({
+                        let workspace = workspace.clone();
+                        move |_, window, cx| {
+                            let _ = workspace
+                                .update(cx, |workspace, cx| workspace.show_settings(2, window, cx));
+                        }
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("settings.diagnostics_ellipsis").into_owned()).on_click(
+                        {
                             let workspace = workspace.clone();
                             move |_, window, cx| {
                                 let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.show_transfer_settings(window, cx)
+                                    workspace.show_settings(3, window, cx)
                                 });
                             }
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new(t!("preferences.clear_preview_cache").into_owned())
-                            .on_click({
-                                let workspace = workspace.clone();
-                                move |_, window, cx| {
-                                    let _ = workspace.update(cx, |workspace, cx| {
-                                        workspace.clear_preview_cache(window, cx)
-                                    });
-                                }
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(t!("config.export_menu").into_owned()).on_click({
+                        },
+                    ),
+                )
+                .separator()
+                .label(t!("preferences.language").into_owned())
+                .item(
+                    PopupMenuItem::new(t!("preferences.follow_system").into_owned())
+                        .checked(settings.language == Language::System)
+                        .on_click(pick(&workspace, |s| s.language = Language::System)),
+                )
+                .item(
+                    PopupMenuItem::new("English")
+                        .checked(settings.language == Language::English)
+                        .on_click(pick(&workspace, |s| s.language = Language::English)),
+                )
+                .item(
+                    PopupMenuItem::new("简体中文")
+                        .checked(settings.language == Language::SimplifiedChinese)
+                        .on_click(pick(&workspace, |s| {
+                            s.language = Language::SimplifiedChinese
+                        })),
+                )
+                .separator()
+                .label(t!("preferences.appearance").into_owned())
+                .item(
+                    PopupMenuItem::new(t!("preferences.follow_system").into_owned())
+                        .checked(settings.appearance == Appearance::System)
+                        .on_click(pick(&workspace, |s| s.appearance = Appearance::System)),
+                )
+                .item(
+                    PopupMenuItem::new(t!("preferences.light").into_owned())
+                        .checked(settings.appearance == Appearance::Light)
+                        .on_click(pick(&workspace, |s| s.appearance = Appearance::Light)),
+                )
+                .item(
+                    PopupMenuItem::new(t!("preferences.dark").into_owned())
+                        .checked(settings.appearance == Appearance::Dark)
+                        .on_click(pick(&workspace, |s| s.appearance = Appearance::Dark)),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t!("preferences.transfers").into_owned()).on_click({
+                        let workspace = workspace.clone();
+                        move |_, window, cx| {
+                            let _ = workspace.update(cx, |workspace, cx| {
+                                workspace.show_transfer_settings(window, cx)
+                            });
+                        }
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("preferences.clear_preview_cache").into_owned())
+                        .on_click({
                             let workspace = workspace.clone();
                             move |_, window, cx| {
                                 let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.show_export_config(window, cx)
+                                    workspace.clear_preview_cache(window, cx)
                                 });
                             }
                         }),
-                    )
-                    .item(
-                        PopupMenuItem::new(t!("config.import_menu").into_owned()).on_click({
-                            let workspace = workspace.clone();
-                            move |_, window, cx| {
-                                let _ = workspace.update(cx, |workspace, cx| {
-                                    workspace.start_import_config(window, cx)
-                                });
-                            }
-                        }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(t!("about.menu").into_owned())
-                            .on_click(|_, window, cx| Self::show_about(window, cx)),
-                    )
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t!("config.export_menu").into_owned()).on_click({
+                        let workspace = workspace.clone();
+                        move |_, window, cx| {
+                            let _ = workspace.update(cx, |workspace, cx| {
+                                workspace.show_export_config(window, cx)
+                            });
+                        }
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("config.import_menu").into_owned()).on_click({
+                        let workspace = workspace.clone();
+                        move |_, window, cx| {
+                            let _ = workspace.update(cx, |workspace, cx| {
+                                workspace.start_import_config(window, cx)
+                            });
+                        }
+                    }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t!("about.menu").into_owned())
+                        .on_click(|_, window, cx| Self::show_about(window, cx)),
+                )
             })
     }
 }

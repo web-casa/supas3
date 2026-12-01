@@ -193,6 +193,7 @@ impl ResumeState {
 pub fn may_keep(job: &TransferJob) -> bool {
     job.resumable
         && job.sync_source.is_none()
+        && job.download_sync.is_none()
         && job.url_import.is_none()
         && job.remote_source.is_none()
         && job.restore_guard.is_none()

@@ -621,9 +621,16 @@ fn object_actions_work_end_to_end_on_real_storage() {
         ));
 
         // Filters: excluding the stylesheets leaves one new file.
+        let site_folder = crate::listing::Entry {
+            name: "site".into(),
+            kind: crate::listing::EntryKind::Folder,
+            size: None,
+            modified: None,
+            prefix: None,
+        };
         let filtered = requests
             .compare_for_sync(
-                sync_pair(&Location::Local(work.clone()), Some("site"), &here).unwrap(),
+                sync_pair(&Location::Local(work.clone()), Some(&site_folder), &here).unwrap(),
                 SyncFilters {
                     exclude: vec!["**/*.css".into()],
                     ..Default::default()
@@ -643,7 +650,7 @@ fn object_actions_work_end_to_end_on_real_storage() {
         ));
         let rejected = requests
             .compare_for_sync(
-                sync_pair(&Location::Local(work.clone()), Some("site"), &here).unwrap(),
+                sync_pair(&Location::Local(work.clone()), Some(&site_folder), &here).unwrap(),
                 SyncFilters {
                     include: vec!["/absolute/**".into()],
                     ..Default::default()
@@ -660,7 +667,7 @@ fn object_actions_work_end_to_end_on_real_storage() {
 
         // Sync: everything is new, then nothing is, then one file changed.
         let target = here.child("site");
-        let pair = sync_pair(&Location::Local(work.clone()), Some("site"), &here).unwrap();
+        let pair = sync_pair(&Location::Local(work.clone()), Some(&site_folder), &here).unwrap();
         let compared = requests
             .compare_for_sync(
                 pair.clone(),
@@ -683,7 +690,7 @@ fn object_actions_work_end_to_end_on_real_storage() {
         ));
         if let Ok(preview) = compared {
             let started = requests
-                .start_sync(profile.id.clone(), preview.id.clone(), false)
+                .start_sync(profile.id.clone(), preview.id.clone(), false, false)
                 .await;
             steps.push((
                 "sync queues two uploads",
@@ -691,7 +698,7 @@ fn object_actions_work_end_to_end_on_real_storage() {
             ));
             steps.push(("sync finishes", settle().await));
             let reused = requests
-                .start_sync(profile.id.clone(), preview.id, false)
+                .start_sync(profile.id.clone(), preview.id, false, false)
                 .await;
             steps.push((
                 "a plan cannot be used twice",
@@ -765,14 +772,14 @@ fn object_actions_work_end_to_end_on_real_storage() {
         ));
         if let Ok(preview) = third {
             let refused = requests
-                .start_sync(profile.id.clone(), preview.id.clone(), false)
+                .start_sync(profile.id.clone(), preview.id.clone(), false, false)
                 .await;
             steps.push((
                 "replacing without agreement is refused",
                 check(refused.is_err(), format!("{refused:?}")),
             ));
             let agreed = requests
-                .start_sync(profile.id.clone(), preview.id, true)
+                .start_sync(profile.id.clone(), preview.id, true, false)
                 .await;
             steps.push((
                 "replacing with agreement is queued",
@@ -2834,6 +2841,7 @@ fn phase5_config_import_export_and_missing_secret_e2e_on_real_storage() {
                 bandwidth: 0,
                 interval_minutes: Some(30),
                 allow_replacement: false,
+                direction: supas3_core::transfer::controls::SyncDirection::Upload,
             };
             let _saved_job = requests
                 .save_sync_job(job_cfg, true, Some(profile.cache_identity()))
@@ -2909,6 +2917,7 @@ fn phase5_config_import_export_and_missing_secret_e2e_on_real_storage() {
                             bandwidth: preview.jobs[0].bandwidth,
                             interval_minutes: preview.jobs[0].interval_minutes,
                             allow_replacement: preview.jobs[0].allow_replacement,
+                            direction: preview.jobs[0].direction,
                         }),
                     }],
                 })

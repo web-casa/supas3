@@ -11,8 +11,10 @@ mod aws_profiles;
 mod backend;
 mod batch_properties_view;
 mod bucket_config_view;
+mod bucket_security_views;
 mod bucket_views;
 mod buckets;
+mod command_palette;
 mod config_export_view;
 mod config_import_view;
 mod conflicts;
@@ -31,24 +33,31 @@ mod jobs_view;
 mod listing;
 mod local_copy;
 mod location;
+mod logging;
 mod metadata_view;
 mod moves;
+mod mpu_view;
 mod name_dialog;
 mod object_actions;
 mod object_view;
 mod pane;
 mod places;
 mod preview_meta;
+mod restore_view;
 mod search_view;
 mod settings;
+mod settings_view;
 mod share_view;
 mod storage_class_view;
+mod storage_stats_view;
 mod sync_view;
+mod syntax;
 mod tags_view;
 mod task_center;
 mod tasks;
 mod transfer_plan;
 mod transfers_view;
+mod version_diff_view;
 mod versions_view;
 mod workspace;
 
@@ -96,7 +105,12 @@ actions!(
         CopyToOther,
         MoveToOther,
         ExportConfig,
-        ImportConfig
+        ImportConfig,
+        OpenCommandPalette,
+        NewTab,
+        FocusLocation,
+        OpenGlobalSearch,
+        OpenSettings
     ]
 );
 
@@ -280,10 +294,12 @@ pub fn set_app_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("supaS3").items([
             MenuItem::action(t!("about.menu").into_owned(), About),
+            MenuItem::action(t!("settings.open_ellipsis").into_owned(), OpenSettings),
             MenuItem::separator(),
             MenuItem::action(t!("menu.quit").into_owned(), Quit),
         ]),
         Menu::new(t!("menu.file").into_owned()).items([
+            MenuItem::action(t!("palette.new_tab").into_owned(), NewTab),
             MenuItem::action(t!("menu.new_folder").into_owned(), NewFolder),
             MenuItem::action(t!("menu.rename").into_owned(), RenameSelection),
             MenuItem::separator(),
@@ -307,10 +323,14 @@ pub fn set_app_menus(cx: &mut App) {
             ),
         ]),
         Menu::new(t!("menu.view").into_owned()).items([
+            MenuItem::action(t!("palette.title").into_owned(), OpenCommandPalette),
+            MenuItem::action(t!("palette.focus_location").into_owned(), FocusLocation),
+            MenuItem::separator(),
             MenuItem::action(t!("menu.toggle_sidebar").into_owned(), ToggleSidebar),
             MenuItem::action(t!("menu.toggle_details").into_owned(), ToggleDetails),
             MenuItem::separator(),
             MenuItem::action(t!("menu.filter").into_owned(), FilterRows),
+            MenuItem::action(t!("palette.global_search").into_owned(), OpenGlobalSearch),
         ]),
         Menu::new(t!("menu.window").into_owned()).items([
             MenuItem::action(t!("menu.minimize").into_owned(), Minimize),
@@ -331,14 +351,10 @@ fn with_front_window(cx: &mut App, action: impl FnOnce(&mut Window, &mut App) + 
 }
 
 fn main() {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("warn,supas3=info,supas3_core=info"),
-    )
-    .init();
-
-    install_panic_log();
-
     let config_dir = backend::default_config_dir();
+    logging::init_logging(config_dir.as_deref().ok());
+    logging::install_panic_log(config_dir.as_ref().ok().cloned());
+
     let settings = config_dir
         .as_ref()
         .map(|dir| Settings::load(dir))
@@ -461,6 +477,31 @@ fn main() {
                 workspace.start_import_config(window, cx)
             });
         });
+        cx.on_action(|_: &OpenCommandPalette, cx| {
+            with_workspace(cx, |workspace, window, cx| {
+                workspace.open_command_palette(window, cx)
+            });
+        });
+        cx.on_action(|_: &NewTab, cx| {
+            with_workspace(cx, |workspace, window, cx| {
+                workspace.new_tab_in_active(window, cx)
+            });
+        });
+        cx.on_action(|_: &FocusLocation, cx| {
+            with_workspace(cx, |workspace, window, cx| {
+                workspace.focus_active_location(window, cx)
+            });
+        });
+        cx.on_action(|_: &OpenGlobalSearch, cx| {
+            with_workspace(cx, |workspace, window, cx| {
+                workspace.open_global_search(window, cx)
+            });
+        });
+        cx.on_action(|_: &OpenSettings, cx| {
+            with_workspace(cx, |workspace, window, cx| {
+                workspace.open_settings(window, cx)
+            });
+        });
         cx.on_action(|_: &Minimize, cx| {
             with_front_window(cx, |window, _| window.minimize_window());
         });
@@ -532,6 +573,31 @@ fn bind_keys(cx: &mut App) {
             MoveToOther,
             Some("Workspace && !Input"),
         ),
+        KeyBinding::new(
+            primary("cmd-k", "ctrl-k"),
+            OpenCommandPalette,
+            Some("Workspace && !Input"),
+        ),
+        KeyBinding::new(
+            primary("cmd-t", "ctrl-t"),
+            NewTab,
+            Some("Workspace && !Input"),
+        ),
+        KeyBinding::new(
+            primary("cmd-l", "ctrl-l"),
+            FocusLocation,
+            Some("Workspace && !Input"),
+        ),
+        KeyBinding::new(
+            primary("cmd-shift-f", "ctrl-shift-f"),
+            OpenGlobalSearch,
+            Some("Workspace && !Input"),
+        ),
+        KeyBinding::new(
+            primary("cmd-,", "ctrl-,"),
+            OpenSettings,
+            Some("Workspace && !Input"),
+        ),
         KeyBinding::new("f6", workspace::FocusNextRegion, Some("Workspace")),
         KeyBinding::new(
             "shift-f6",
@@ -568,10 +634,18 @@ fn bind_keys(cx: &mut App) {
 fn open_main_window(settings: Settings, events: std::sync::Arc<tasks::EventQueue>, cx: &mut App) {
     let available = cx.primary_display().map(|display| {
         let size = display.visible_bounds().size;
-        (f32::from(size.width), f32::from(size.height))
+        settings::WindowPlacement::usable_display_area(
+            (f32::from(size.width), f32::from(size.height)),
+            cfg!(target_os = "windows"),
+        )
     });
+    let unclamped = settings.window.sanitized();
     let (width, height) = settings.window.resolved_size(available);
     let (min_w, min_h) = settings::WindowPlacement::resolved_min_size(available);
+    let opened_w = width.round() as u32;
+    let opened_h = height.round() as u32;
+    let clamped_viewport =
+        (opened_w < unclamped.width || opened_h < unclamped.height).then_some((opened_w, opened_h));
     let restored = Bounds::centered(None, size(px(width), px(height)), cx);
     let window_bounds = if settings.window.maximized {
         WindowBounds::Maximized(restored)
@@ -593,28 +667,14 @@ fn open_main_window(settings: Settings, events: std::sync::Arc<tasks::EventQueue
 
     let (_, workspace) = gpui_kit::open_window(options, cx, move |window, cx| {
         window.activate_window();
-        cx.new(|cx| Workspace::new(settings, events.clone(), window, cx))
+        cx.new(|cx| {
+            let mut workspace = Workspace::new(settings, events.clone(), window, cx);
+            workspace.set_clamped_launch_viewport(clamped_viewport);
+            workspace
+        })
     })
     .expect("failed to open the main window");
     cx.set_global(MainWorkspace(workspace.downgrade()));
-}
-
-/// Records panics in `panic.log` in the configuration directory as well as the
-/// log, because a release build on Windows has no console to print to.
-fn install_panic_log() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let message = format!(
-            "{info}\nBacktrace:\n{}",
-            std::backtrace::Backtrace::force_capture()
-        );
-        log::error!("{message}");
-        if let Ok(dir) = backend::default_config_dir() {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("panic.log"), &message);
-        }
-        previous(info);
-    }));
 }
 
 #[cfg(test)]
@@ -706,6 +766,33 @@ mod tests {
                 .bindings_for_action(&super::MoveToOther)
                 .next()
                 .is_some());
+            for (name, binding) in [
+                (
+                    "OpenCommandPalette",
+                    keymap
+                        .bindings_for_action(&super::OpenCommandPalette)
+                        .next(),
+                ),
+                ("NewTab", keymap.bindings_for_action(&super::NewTab).next()),
+                (
+                    "FocusLocation",
+                    keymap.bindings_for_action(&super::FocusLocation).next(),
+                ),
+                (
+                    "OpenGlobalSearch",
+                    keymap.bindings_for_action(&super::OpenGlobalSearch).next(),
+                ),
+                (
+                    "OpenSettings",
+                    keymap.bindings_for_action(&super::OpenSettings).next(),
+                ),
+            ] {
+                let binding =
+                    binding.unwrap_or_else(|| panic!("{name} binding must be registered"));
+                let mods = binding.keystrokes()[0].inner().modifiers;
+                assert_eq!(mods.platform, is_mac, "{name} platform modifier");
+                assert_eq!(mods.control, !is_mac, "{name} control modifier");
+            }
             assert!(keymap
                 .bindings_for_action(&super::workspace::FocusNextRegion)
                 .next()

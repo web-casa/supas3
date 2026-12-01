@@ -6,6 +6,7 @@ use crate::backend::default_config_dir;
 use crate::i18n;
 use crate::places::{Layout, Places};
 use crate::settings::{Appearance, Settings};
+use crate::settings_view::{SettingsView, SettingsViewEvent};
 use crate::transfers_view::{TransfersDialog, TransfersDialogEvent};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::link::Link;
@@ -88,6 +89,13 @@ impl Workspace {
         Some(self.places.read(cx).clone())
     }
 
+    /// Records a launch-time viewport that was clamped down to fit the active
+    /// display so the initial bounds notification does not overwrite the user's
+    /// un-clamped window preference on disk.
+    pub fn set_clamped_launch_viewport(&mut self, viewport: Option<(u32, u32)>) {
+        self.clamped_launch_viewport = viewport;
+    }
+
     /// Captures the latest window dimensions and maximized state. Normal size
     /// is updated only while not maximized so restoring from a maximized
     /// session keeps the last unmaximized size.
@@ -104,9 +112,15 @@ impl Workspace {
                 && (200.0..=16384.0).contains(&width)
                 && (200.0..=16384.0).contains(&height)
             {
-                next.width = width as u32;
-                next.height = height as u32;
+                let observed = (width as u32, height as u32);
+                if self.clamped_launch_viewport != Some(observed) {
+                    self.clamped_launch_viewport = None;
+                    next.width = observed.0;
+                    next.height = observed.1;
+                }
             }
+        } else {
+            self.clamped_launch_viewport = None;
         }
         if next == self.settings.window {
             false
@@ -201,6 +215,67 @@ impl Workspace {
         change(&mut self.settings);
         self.save_settings_in_background(window, cx);
         cx.notify();
+    }
+
+    /// Opens the unified multi-page Settings dialog (General, Transfers,
+    /// Network & TLS, Diagnostics).
+    pub fn show_settings(
+        &mut self,
+        initial_page: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let current = self.settings.clone();
+        let dialog = cx.new(|cx| SettingsView::new(current, initial_page, window, cx));
+        cx.subscribe_in(
+            &dialog,
+            window,
+            |workspace, _, event: &SettingsViewEvent, window, cx| match event {
+                SettingsViewEvent::ChangeLanguage(lang) => {
+                    let lang = *lang;
+                    workspace.change_settings(move |s| s.language = lang, window, cx);
+                }
+                SettingsViewEvent::ChangeAppearance(appearance) => {
+                    let appearance = *appearance;
+                    workspace.change_settings(move |s| s.appearance = appearance, window, cx);
+                }
+                SettingsViewEvent::ToggleSidebarDefault(collapsed) => {
+                    let collapsed = *collapsed;
+                    workspace.store_settings(move |s| s.sidebar_collapsed = collapsed, window, cx);
+                }
+                SettingsViewEvent::ToggleDetailsDefault(open) => {
+                    let open = *open;
+                    workspace.store_settings(move |s| s.details_open = open, window, cx);
+                    if open {
+                        workspace.refresh_details(cx);
+                    }
+                }
+                SettingsViewEvent::TransfersSaved(limits) => {
+                    let limits = limits.clone();
+                    workspace.store_settings(move |s| s.transfers = limits, window, cx);
+                }
+                SettingsViewEvent::ClearPreviewCache => {
+                    workspace.clear_preview_cache(window, cx);
+                }
+            },
+        )
+        .detach();
+        let title: SharedString = t!("settings.title").into_owned().into();
+        let width = rems(52.).to_pixels(window.rem_size());
+        window.open_dialog(cx, move |modal, _, cx| {
+            let busy = dialog.read(cx).is_busy();
+            modal
+                .title(title.clone())
+                .width(width)
+                .keyboard(!busy)
+                .overlay_closable(!busy)
+                .close_button(!busy)
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+        });
     }
 
     /// Asks for the transfer limits, applies them and saves them.

@@ -18,7 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
-use supas3_core::credentials::{Profile, SecretState};
+use supas3_core::credentials::{Addressing, ListVersion, Profile, SecretState};
 
 /// What the form asks its owner to do.
 pub enum ConnectionFormEvent {
@@ -48,7 +48,13 @@ pub struct ConnectionForm {
     region: Entity<InputState>,
     endpoint: Entity<InputState>,
     bucket: Entity<InputState>,
+    default_prefix: Entity<InputState>,
     bucket_domain: bool,
+    generic_addressing: Addressing,
+    generic_list_version: ListVersion,
+    addressing_select: Entity<SelectState<Vec<SharedString>>>,
+    list_version_select: Entity<SelectState<Vec<SharedString>>>,
+    advanced_open: bool,
     access_key: Entity<InputState>,
     secret_key: Entity<InputState>,
     session_token: Entity<InputState>,
@@ -113,9 +119,47 @@ impl ConnectionForm {
         let region = input(&draft.region, false);
         let endpoint = input(&draft.endpoint, false);
         let bucket = input(&draft.bucket, false);
+        let default_prefix = input(&draft.default_prefix, false);
         let access_key = input(&draft.access_key, false);
         let secret_key = input("", true);
         let session_token = input("", true);
+
+        let addressing_items: Vec<SharedString> = vec![
+            t!("form.addressing_path").into_owned().into(),
+            t!("form.addressing_virtual").into_owned().into(),
+        ];
+        let addressing_row = match draft.generic_addressing {
+            Addressing::Virtual => 1,
+            _ => 0,
+        };
+        let addressing_select = cx.new(|cx| {
+            SelectState::new(
+                addressing_items,
+                Some(IndexPath::default().row(addressing_row)),
+                window,
+                cx,
+            )
+        });
+
+        let list_version_items: Vec<SharedString> = vec![
+            t!("form.list_version_v2").into_owned().into(),
+            t!("form.list_version_v1").into_owned().into(),
+        ];
+        let list_version_row = match draft.generic_list_version {
+            ListVersion::V1 => 1,
+            ListVersion::V2 => 0,
+        };
+        let list_version_select = cx.new(|cx| {
+            SelectState::new(
+                list_version_items,
+                Some(IndexPath::default().row(list_version_row)),
+                window,
+                cx,
+            )
+        });
+        let advanced_open = draft.service == Service::Generic
+            && (draft.generic_addressing == Addressing::Virtual
+                || draft.generic_list_version == ListVersion::V1);
 
         let services: Vec<SharedString> = Service::ALL
             .iter()
@@ -191,6 +235,7 @@ impl ConnectionForm {
             &region,
             &endpoint,
             &bucket,
+            &default_prefix,
             &access_key,
             &secret_key,
             &session_token,
@@ -253,11 +298,40 @@ impl ConnectionForm {
                     if form.service != Service::Oss {
                         form.bucket_domain = false;
                     }
+                    if form.service != Service::Generic {
+                        form.advanced_open = false;
+                    }
                     form.problems.clear();
                     form.save_error = None;
                     form.clear_sso_feedback();
                     cx.notify();
                 }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &addressing_select,
+            |form, select, _: &SelectEvent<Vec<SharedString>>, cx| {
+                let row = select.read(cx).selected_index(cx).map(|index| index.row);
+                form.generic_addressing = match row {
+                    Some(1) => Addressing::Virtual,
+                    _ => Addressing::Path,
+                };
+                form.problems.clear();
+                form.save_error = None;
+                cx.notify();
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &list_version_select,
+            |form, select, _: &SelectEvent<Vec<SharedString>>, cx| {
+                let row = select.read(cx).selected_index(cx).map(|index| index.row);
+                form.generic_list_version = match row {
+                    Some(1) => ListVersion::V1,
+                    _ => ListVersion::V2,
+                };
+                form.problems.clear();
+                form.save_error = None;
+                cx.notify();
             },
         ));
 
@@ -268,7 +342,13 @@ impl ConnectionForm {
             region,
             endpoint,
             bucket,
+            default_prefix,
             bucket_domain: draft.bucket_domain,
+            generic_addressing: draft.generic_addressing,
+            generic_list_version: draft.generic_list_version,
+            addressing_select,
+            list_version_select,
+            advanced_open,
             access_key,
             secret_key,
             session_token,
@@ -310,7 +390,10 @@ impl ConnectionForm {
             secret_key: text(&self.secret_key),
             session_token: text(&self.session_token),
             bucket: text(&self.bucket),
+            default_prefix: text(&self.default_prefix),
             bucket_domain: self.bucket_domain,
+            generic_addressing: self.generic_addressing,
+            generic_list_version: self.generic_list_version,
             aws_auth: self.aws_auth.clone(),
         }
     }
@@ -664,6 +747,9 @@ impl Render for ConnectionForm {
                 None if self.service == Service::Minio => {
                     Some(t!("form.endpoint_minio_example").into_owned())
                 }
+                None if self.service == Service::R2 => {
+                    Some(t!("form.endpoint_r2_example").into_owned())
+                }
                 None if self.service == Service::Generic => None,
                 None => Some(t!("form.endpoint_from_region").into_owned()),
             }
@@ -772,6 +858,14 @@ impl Render for ConnectionForm {
                                                     .text_sm()
                                                     .text_color(cx.theme().muted_foreground)
                                                     .child(t!("form.unverified").into_owned()),
+                                            )
+                                        })
+                                        .when(self.service == Service::R2, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(t!("form.r2_note").into_owned()),
                                             )
                                         }),
                                 ),
@@ -1071,7 +1165,100 @@ impl Render for ConnectionForm {
                                     Problem::BucketHasDot,
                                 ],
                                 cx,
-                            )),
+                            ))
+                            .child(
+                                self.field(
+                                    "form.default_prefix",
+                                    &self.default_prefix,
+                                    Some(t!("form.default_prefix_help").into_owned()),
+                                    &[Problem::DefaultPrefixInvalid],
+                                    cx,
+                                )
+                                .visible(!draft.bucket.trim().is_empty() || uses_bucket_domain),
+                            )
+                            .child(
+                                Field::new()
+                                    .label(t!("form.advanced_compat").into_owned())
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("toggle-advanced-compat")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(if self.advanced_open {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    })
+                                                    .label(
+                                                        if self.advanced_open {
+                                                            t!("form.advanced_hide")
+                                                        } else {
+                                                            t!("form.advanced_show")
+                                                        }
+                                                        .into_owned(),
+                                                    )
+                                                    .disabled(busy)
+                                                    .on_click(cx.listener(|form, _, _, cx| {
+                                                        form.advanced_open = !form.advanced_open;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .when(self.advanced_open, |this| {
+                                                this.child(
+                                                    v_flex()
+                                                        .gap_2()
+                                                        .p_2()
+                                                        .rounded(radius)
+                                                        .border_1()
+                                                        .border_color(border_color)
+                                                        .bg(secondary_bg)
+                                                        .child(
+                                                            v_flex()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(muted_fg)
+                                                                        .child(
+                                                                            t!("form.addressing")
+                                                                                .into_owned(),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    Select::new(
+                                                                        &self.addressing_select,
+                                                                    )
+                                                                    .small()
+                                                                    .disabled(busy),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            v_flex()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(muted_fg)
+                                                                        .child(
+                                                                            t!("form.list_version")
+                                                                                .into_owned(),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    Select::new(
+                                                                        &self.list_version_select,
+                                                                    )
+                                                                    .small()
+                                                                    .disabled(busy),
+                                                                ),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .visible(self.service == Service::Generic),
+                            ),
                     ),
             )
             .when_some(check_text, |this, text| {

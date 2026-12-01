@@ -33,7 +33,7 @@ use crate::fsutil::{
 };
 use crate::host::State;
 use crate::s3::S3State;
-use crate::transfer::controls::{validate_bandwidth, Filters, SyncOptions};
+use crate::transfer::controls::{validate_bandwidth, Filters, SyncDirection, SyncOptions};
 use crate::transfer::public_url::PublicUrls;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -185,6 +185,8 @@ pub struct ExportedScheduledJob {
     pub interval_minutes: Option<u32>,
     #[serde(default)]
     pub allow_replacement: bool,
+    #[serde(default, skip_serializing_if = "SyncDirection::is_upload")]
+    pub direction: SyncDirection,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -281,6 +283,8 @@ pub struct JobImportPreview {
     pub bandwidth: u64,
     pub interval_minutes: Option<u32>,
     pub allow_replacement: bool,
+    #[serde(default)]
+    pub direction: SyncDirection,
     pub target_needs_secret: bool,
 }
 
@@ -329,6 +333,8 @@ pub struct ApprovedJobSnapshot {
     pub bandwidth: u64,
     pub interval_minutes: Option<u32>,
     pub allow_replacement: bool,
+    #[serde(default)]
+    pub direction: SyncDirection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,6 +490,10 @@ fn exported_profile_to_profile(item: &ExportedProfile) -> Result<Profile> {
         .map(str::to_string);
     let mut profile = Profile::new(name, credential_type, region);
     profile.compat = item.compat.clone().into();
+    profile
+        .compat
+        .normalize_default_prefix_in_place()
+        .map_err(AppError::ConfigError)?;
     profile.public_urls = item.public_urls.clone().into();
     profile.public_urls.validate()?;
     crate::s3::client::validate_profile_compat(&profile)?;
@@ -729,6 +739,7 @@ pub async fn export_config_bundle(
                 bandwidth: job.config.bandwidth,
                 interval_minutes: job.config.interval_minutes,
                 allow_replacement: job.config.allow_replacement,
+                direction: job.config.direction,
             });
         }
         if exported_jobs.len() > MAX_EXPORTED_JOBS {
@@ -1020,6 +1031,7 @@ pub async fn preview_config_import_json(
             bandwidth: job.bandwidth,
             interval_minutes: job.interval_minutes,
             allow_replacement: job.allow_replacement,
+            direction: job.direction,
             target_needs_secret: target.needs_secret(),
         });
     }
@@ -1206,9 +1218,16 @@ pub async fn apply_config_import(
             || snap.options.exclude != bundle_job.options.exclude
             || snap.bandwidth != bundle_job.bandwidth
             || snap.interval_minutes != bundle_job.interval_minutes
+            || snap.direction != bundle_job.direction
         {
             return Err(AppError::ConfigError(format!(
                 "Approved snapshot for scheduled job '{}' does not match the previewed bundle.",
+                bundle_job.name
+            )));
+        }
+        if snap.allow_replacement && !bundle_job.allow_replacement {
+            return Err(AppError::ConfigError(format!(
+                "Scheduled job '{}' cannot enable replacement when the exported bundle had replacement disabled.",
                 bundle_job.name
             )));
         }
@@ -1393,6 +1412,7 @@ pub async fn apply_config_import(
                     bandwidth: snap.bandwidth,
                     interval_minutes: snap.interval_minutes,
                     allow_replacement: snap.allow_replacement,
+                    direction: snap.direction,
                 };
                 if let Err(err) = config.validate() {
                     prep_err = Some(err);
@@ -1599,6 +1619,7 @@ mod tests {
                     bandwidth: 128 * 1024,
                     interval_minutes: Some(60),
                     allow_replacement: true,
+                    direction: SyncDirection::Upload,
                 },
             }])
             .unwrap();
@@ -1697,6 +1718,7 @@ mod tests {
                     bandwidth: preview.jobs[0].bandwidth,
                     interval_minutes: preview.jobs[0].interval_minutes,
                     allow_replacement: false,
+                    direction: preview.jobs[0].direction,
                 }),
             }],
         };
@@ -2041,6 +2063,7 @@ mod tests {
                         bandwidth: 0,
                         interval_minutes: Some(30),
                         allow_replacement: false,
+                        direction: SyncDirection::Upload,
                     }),
                 }],
             },

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Compile Rust and C dependencies (such as aws-lc-sys) against the static MSVC
+# runtime (/MT) on Windows so shipped binaries never depend on VCRUNTIME140.dll
+# being pre-installed on a clean Windows machine. `crates/supas3-app/build.rs`
+# pairs this with Hybrid CRT linker flags so the OS-inbox Universal CRT
+# (`ucrtbase.dll` / `api-ms-win-crt-*.dll`) remains dynamically linked.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -132,6 +132,12 @@ pub enum RowAction {
     Share,
     /// Show the object's version history.
     Versions,
+    /// Initiate or extend archive restore (`RestoreObject`).
+    RestoreArchive,
+    /// Open incomplete multipart uploads manager for a bucket.
+    MultipartUploads,
+    /// Open storage usage analytics for a bucket or folder.
+    StorageStats,
     /// Sync the local folder to the other pane.
     Sync,
     /// Show what the service reports about the object.
@@ -738,37 +744,52 @@ impl EntriesDelegate {
         let mut entries = Vec::new();
         // Actions for the row under the pointer alone.
         if let Some(entry) = self.entry(row_ix) {
-            let actions: &[(RowAction, &str)] = match entry.kind {
-                EntryKind::File if remote => &[
+            let mut actions: Vec<(RowAction, &str)> = match entry.kind {
+                EntryKind::File if remote => vec![
                     (RowAction::Open, "action.open"),
                     (RowAction::OpenExternal, "action.open_external"),
                     (RowAction::Share, "action.share_ellipsis"),
                     (RowAction::Versions, "action.versions_ellipsis"),
+                    (
+                        RowAction::RestoreArchive,
+                        "action.unfreeze_archive_ellipsis",
+                    ),
                     (RowAction::Properties, "action.properties_ellipsis"),
                     (RowAction::Rename, "action.rename_ellipsis"),
                 ],
-                EntryKind::File => &[
+                EntryKind::File => vec![
                     (RowAction::Open, "action.open"),
                     (RowAction::OpenExternal, "action.open_external"),
                     (RowAction::Rename, "action.rename_ellipsis"),
                 ],
-                EntryKind::Folder if local => &[
+                EntryKind::Folder if local => vec![
                     (RowAction::Sync, "action.sync_ellipsis"),
                     (RowAction::Rename, "action.rename_ellipsis"),
                 ],
-                EntryKind::Folder if remote => &[(RowAction::Rename, "action.rename_ellipsis")],
-                EntryKind::Bucket if self.allow_bucket_delete => {
-                    &[(RowAction::DeleteBucket, "bucket.delete_ellipsis")]
+                EntryKind::Folder if remote => vec![
+                    (RowAction::Sync, "action.sync_ellipsis"),
+                    (RowAction::StorageStats, "action.storage_stats_ellipsis"),
+                    (RowAction::Rename, "action.rename_ellipsis"),
+                ],
+                EntryKind::Bucket => {
+                    let mut list = vec![
+                        (RowAction::MultipartUploads, "action.mpu_ellipsis"),
+                        (RowAction::StorageStats, "action.storage_stats_ellipsis"),
+                    ];
+                    if self.allow_bucket_delete {
+                        list.push((RowAction::DeleteBucket, "bucket.delete_ellipsis"));
+                    }
+                    list
                 }
-                _ => &[],
+                _ => Vec::new(),
             };
-            for (action, label) in actions.iter().copied() {
+            for (action, label) in actions.drain(..) {
                 entries.push(MenuEntry::Item(
                     t!(label).into_owned(),
                     RowCommand::One(action, self.location.clone(), entry.clone()),
                 ));
             }
-            if !actions.is_empty() {
+            if !entries.is_empty() {
                 entries.push(MenuEntry::Separator);
             }
         }

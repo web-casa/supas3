@@ -2,6 +2,28 @@ use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// One-way synchronization direction.
+///
+/// Defaults to [`SyncDirection::Upload`] for backwards compatibility with
+/// saved jobs and config bundles created before `v0.10.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDirection {
+    #[default]
+    Upload,
+    Download,
+}
+
+impl SyncDirection {
+    pub fn is_upload(&self) -> bool {
+        matches!(self, Self::Upload)
+    }
+
+    pub fn is_download(&self) -> bool {
+        matches!(self, Self::Download)
+    }
+}
+
 pub fn validate_bandwidth(rate: u64) -> Result<()> {
     if rate != 0 && !(64 * 1024..=1024 * 1024 * 1024).contains(&rate) {
         return Err(AppError::ConfigError(

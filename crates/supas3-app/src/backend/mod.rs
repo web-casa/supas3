@@ -7,6 +7,7 @@ mod config_bundle;
 mod files;
 mod listing;
 mod moves;
+mod network;
 mod objects;
 mod profiles;
 mod sync_jobs;
@@ -18,10 +19,12 @@ mod tests;
 pub use transfers::AutoRetry;
 
 /// Structured error classification preserved across the core→app boundary so
-/// UI surfaces can react to missing credentials without matching English text.
+/// UI surfaces can react to missing credentials or archived objects without
+/// matching English text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendErrorKind {
     MissingCredentials,
+    ArchiveBlocked,
     Other,
 }
 
@@ -37,6 +40,7 @@ impl BackendError {
             supas3_core::error::AppError::MissingCredentials(_) => {
                 BackendErrorKind::MissingCredentials
             }
+            supas3_core::error::AppError::ArchiveBlocked(_) => BackendErrorKind::ArchiveBlocked,
             _ => BackendErrorKind::Other,
         };
         Self {
@@ -54,6 +58,11 @@ impl BackendError {
 
     pub fn is_missing_credentials(&self) -> bool {
         self.kind == BackendErrorKind::MissingCredentials
+    }
+
+    #[allow(dead_code)]
+    pub fn is_archive_blocked(&self) -> bool {
+        self.kind == BackendErrorKind::ArchiveBlocked
     }
 }
 

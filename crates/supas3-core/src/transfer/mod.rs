@@ -7,6 +7,7 @@ pub mod resume;
 mod speed;
 pub mod staging;
 pub mod sync;
+pub mod sync_download;
 pub mod sync_state;
 pub mod url_import;
 pub mod web;
@@ -55,6 +56,8 @@ pub struct TransferJob {
     pub local_path: String,
     #[serde(default)]
     pub sync_source: Option<sync::SyncSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_sync: Option<sync_download::DownloadSyncSource>,
     #[serde(default)]
     pub remote_source: Option<remote::RemoteSource>,
     #[serde(default)]
@@ -154,6 +157,7 @@ impl TransferJob {
             key,
             local_path: local_path.to_string_lossy().to_string(),
             sync_source: None,
+            download_sync: None,
             remote_source: None,
             restore_guard: None,
             version_id: None,
