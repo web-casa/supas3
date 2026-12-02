@@ -100,7 +100,7 @@ impl Requests {
         }
         let count = paths.len();
         self.runtime
-            .spawn_blocking(move || trash::delete_all(&paths).map_err(|error| error.to_string()))
+            .spawn_blocking(move || move_paths_to_trash(&paths).map_err(|error| error.to_string()))
             .await
             .map_err(|error| format!("The request was interrupted: {error}"))??;
         Ok(count)
@@ -401,5 +401,24 @@ impl Requests {
             .map_err(|error| error.to_string())
         })
         .await
+    }
+}
+
+/// Moves local paths to the OS recycle bin / Trash.
+///
+/// On macOS this selects `NSFileManager::trashItemAtURL` rather than the
+/// default Finder AppleScript backend, avoiding Automation TCC prompts and
+/// Finder AppleEvent timeouts.
+fn move_paths_to_trash(paths: &[PathBuf]) -> Result<(), trash::Error> {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut ctx = trash::TrashContext::default();
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx.delete_all(paths)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        trash::delete_all(paths)
     }
 }

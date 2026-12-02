@@ -100,6 +100,10 @@ jobs:
             os: macos-15
             target: aarch64-apple-darwin
             binary: supas3
+          - name: macOS x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: supas3
           - name: Windows x64
             os: windows-2025
             target: x86_64-pc-windows-msvc
@@ -251,10 +255,11 @@ jobs:
       # On macOS and Windows the window cannot be inspected here. These check
       # that the main window drew a frame (the app writes SUPAS3_LAUNCH_REPORT
       # after its first one), that the app quits by itself after five
-      # seconds, and that it then ends cleanly within 40 seconds. What the
-      # window looks like is confirmed by hand.
+      # seconds, and that it then ends cleanly within 40 seconds. GitHub's
+      # macos-15 (Apple Silicon) provides AppleParavirtGPU Metal, whereas
+      # macos-15-intel runs in a VM without a Metal device.
       - name: Launch check (macOS)
-        if: runner.os == 'macOS'
+        if: matrix.target == 'aarch64-apple-darwin'
         env:
           SUPAS3_EXIT_AFTER_LAUNCH: quit
         run: |
@@ -484,7 +489,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # On a version tag: gathers the packages of all five platforms into a draft
+  # On a version tag: gathers the packages of all six platforms into a draft
   # release. A person reviews the draft and publishes it.
   release:
     name: Draft release
@@ -517,7 +522,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           ls -l dist
-          test "$(ls dist | wc -l)" -eq 13
+          test "$(ls dist | wc -l)" -eq 14
           (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           # The section of CHANGELOG.md for this version.
           awk -v heading="## ${TAG#v}" '

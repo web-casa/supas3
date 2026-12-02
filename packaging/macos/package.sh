@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Builds supaS3.app and a .dmg holding it, from a release binary.
 #   packaging/macos/package.sh <binary> <licenses-file> <out-dir>
+# Output disk image architecture suffix (x64, arm64, universal) is detected from
+# the Mach-O binary via lipo, or overridden with MACOS_ARCH.
 # Without further settings the bundle is signed ad hoc: it runs, but macOS
 # asks the user to confirm the first launch. Two optional settings change that:
 #   MACOS_SIGN_IDENTITY   a "Developer ID Application: ..." identity in the
@@ -17,7 +19,36 @@ mkdir -p "$3"
 out=$(cd "$3" && pwd)
 cd "$(dirname "$0")/../.."
 
+detect_macos_arch() {
+  if [ -n "${MACOS_ARCH:-}" ]; then
+    case "$MACOS_ARCH" in
+      x64|arm64|universal) printf '%s\n' "$MACOS_ARCH"; return 0 ;;
+      *) echo "unsupported MACOS_ARCH: $MACOS_ARCH (expected x64, arm64, or universal)" >&2; return 2 ;;
+    esac
+  fi
+  local archs has_x64=0 has_arm64=0 a
+  archs=$(lipo -archs "$binary" 2>/dev/null || true)
+  for a in $archs; do
+    case "$a" in
+      x86_64|x86_64h) has_x64=1 ;;
+      arm64|arm64e|arm64e.*) has_arm64=1 ;;
+      *) echo "unsupported architecture '$a' in $binary ($archs)" >&2; return 2 ;;
+    esac
+  done
+  if [ "$has_x64" -eq 1 ] && [ "$has_arm64" -eq 1 ]; then
+    printf 'universal\n'
+  elif [ "$has_x64" -eq 1 ]; then
+    printf 'x64\n'
+  elif [ "$has_arm64" -eq 1 ]; then
+    printf 'arm64\n'
+  else
+    echo "could not detect macOS binary architecture for $binary" >&2
+    return 2
+  fi
+}
+
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/supas3-app/Cargo.toml | head -1)
+arch=$(detect_macos_arch)
 work=$(mktemp -d)
 mount_point=""
 cleanup() {
@@ -74,7 +105,7 @@ codesign --verify --strict "$app"
 # The disk image shows the app next to a shortcut to Applications.
 ln -s /Applications "$work/dmg/Applications"
 cp LICENSE "$work/dmg/LICENSE.txt"
-name=supas3-$version-macos-arm64
+name=supas3-$version-macos-$arch
 hdiutil_retry create -volname "supaS3 $version" -srcfolder "$work/dmg" -ov -format UDZO "$out/$name.dmg" >/dev/null
 hdiutil_retry verify "$out/$name.dmg" >/dev/null
 

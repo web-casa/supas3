@@ -752,11 +752,11 @@ preferences.follow_system:
   en: Follow system
   zh-CN: 跟随系统
 preferences.light:
-  en: Light
-  zh-CN: 浅色
+  en: Light (Spruce)
+  zh-CN: 云杉白昼（浅色）
 preferences.dark:
-  en: Dark
-  zh-CN: 深色
+  en: Graphite Dark
+  zh-CN: 静谧石墨（深色）
 preferences.transfers:
   en: Transfers…
   zh-CN: 传输设置…
@@ -794,11 +794,11 @@ transfers.staging_path_only:
   en: "Current: %{path}"
   zh-CN: "当前：%{path}"
 transfers.staging_note:
-  en: Used for URL imports, folder sync snapshots, and cross-connection copy fallback. Leave empty to use the system temporary folder.
-  zh-CN: 用于网址导入、文件夹同步快照，以及跨连接复制无法流式转发时的暂存；留空则使用系统默认临时目录。
+  en: Staging folder for URL imports, sync snapshots, and cross-connection copy fallback; empty uses system temp.
+  zh-CN: 用于网址导入、同步快照及跨连接中转暂存；留空则使用系统临时目录。
 transfers.note:
-  en: The limit applies to each transfer on its own, and only to transfers added from now on; leave it empty for no limit. Transfers already added, waiting or retried keep the limit they were added with.
-  zh-CN: 速度上限按每个传输分别计算，只对之后添加的传输生效；留空表示不限。已经添加、正在等待或重试的传输沿用添加时的上限。
+  en: Per-transfer limit applied only to newly added transfers; leave empty for unlimited.
+  zh-CN: 仅对后续新建传输生效的单条限速；留空表示不限。
 transfers.save:
   en: Save
   zh-CN: 保存
@@ -1480,8 +1480,8 @@ sync.exclude_placeholder:
   en: Nothing
   zh-CN: 不排除
 sync.patterns_hint:
-  en: "Separate patterns with commas. Paths are inside the folder and use /. *.log matches files at the top level only; **/*.log matches them at any depth. Exclusions win."
-  zh-CN: "多个规则用逗号分隔。路径相对于该文件夹，用 / 分隔。*.log 只匹配第一层的文件，**/*.log 匹配任意层级。排除优先。"
+  en: "Comma-separated relative globs (* for top level, ** for any depth); exclusions win."
+  zh-CN: "逗号分隔相对路径通配符（*.log 匹配首层，**/*.log 匹配任意层），排除优先。"
 action.properties_ellipsis:
   en: Properties…
   zh-CN: 属性…
@@ -1976,8 +1976,8 @@ jobs.title:
   en: Scheduled sync jobs
   zh-CN: 定时同步任务
 jobs.in_process_note:
-  en: One-way upload from a local folder to storage; nothing in storage is deleted. Schedules run only while supaS3 is open—missed runs pause automatically instead of running unexpectedly on restart.
-  zh-CN: 仅从本机文件夹单向上传到存储，不删除存储中的任何对象。定时计划仅在 supaS3 运行期间执行；关闭期间错过的任务会自动暂停，重启后不会意外补跑。
+  en: "One-way sync active only while supaS3 is open; missed runs pause automatically instead of running on restart."
+  zh-CN: "仅在 supaS3 打开时执行单向同步；错过窗口的任务会自动暂停，重启后不会意外补跑。"
 jobs.loading:
   en: Loading scheduled jobs…
   zh-CN: 正在加载定时任务…
@@ -3159,6 +3159,41 @@ palette.toggle_theme:
   en: Toggle light / dark theme
   zh-CN: 切换亮色 / 暗色主题
 
+toolbar.ak_sk:
+  en: AK / SK…
+  zh-CN: 连接 / AK·SK…
+toolbar.ak_sk_tooltip:
+  en: Add storage connection or configure AccessKey / SecretKey…
+  zh-CN: 添加存储连接或配置 AK / SK 密钥…
+toolbar.transfer:
+  en: Transfer
+  zh-CN: 传输到对侧
+toolbar.theme_light:
+  en: Light
+  zh-CN: 浅色
+toolbar.theme_dark:
+  en: Graphite
+  zh-CN: 石墨
+toolbar.theme_to_light:
+  en: Switch to Spruce Light theme
+  zh-CN: 切换至云杉白昼（浅色）
+toolbar.theme_to_dark:
+  en: Switch to Graphite Dark theme
+  zh-CN: 切换至静谧石墨（深色）
+toolbar.details:
+  en: Details
+  zh-CN: 详情
+toolbar.command_palette_tooltip:
+  en: Open command palette (%{shortcut})
+  zh-CN: 打开命令面板 (%{shortcut})
+
+form.credentials_section:
+  en: Access Key Credentials (AK / SK)
+  zh-CN: 访问密钥凭证（AK / SK）
+form.keychain_note:
+  en: Secret Access Key is encrypted in your OS Keychain and never stored in plain text.
+  zh-CN: Secret Access Key 将安全加密保存在系统钥匙串中，绝不以明文落盘。
+
 settings.title:
   en: Settings
   zh-CN: 设置中心
@@ -3199,8 +3234,8 @@ settings.clear_cache_button:
   en: Clear cache
   zh-CN: 清理缓存
 settings.clear_cache_help:
-  en: Removes temporary copies created when opening remote files in external applications.
-  zh-CN: 清理使用外部应用打开远端文件时生成的本地临时副本。
+  en: Removes temporary copies from external app previews.
+  zh-CN: 清理通过外部应用打开远端文件后留存的临时副本。
 settings.apply_transfers:
   en: Apply transfer settings
   zh-CN: 应用传输设置
@@ -3224,23 +3259,23 @@ network.mode_manual:
   en: Manual HTTP/HTTPS proxy
   zh-CN: 手动 HTTP/HTTPS 代理
 network.direct_help:
-  en: Connects directly to S3 endpoints without reading HTTP_PROXY / HTTPS_PROXY environment variables.
-  zh-CN: 直接连接 S3 端点，忽略环境变量中的 HTTP_PROXY / HTTPS_PROXY。
+  en: Connects directly to S3 endpoints, ignoring proxy environment variables.
+  zh-CN: 直接连接 S3 端点，忽略环境变量中的代理设置。
 network.system_env_help:
-  en: "Reads HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY from process environment variables. Manual NO_PROXY rules below are disabled in this mode."
-  zh-CN: "自动读取进程环境变量中的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 与 NO_PROXY（该模式下不使用下方手动 NO_PROXY 列表）。"
+  en: "Uses process HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY variables (ignores manual NO_PROXY rules)."
+  zh-CN: "跟随进程环境变量 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY（忽略下方手动绕过列表）。"
 network.proxy_url:
   en: Proxy URL
   zh-CN: 代理地址
 network.proxy_url_help:
-  en: "Only http:// or https:// host[:port] is supported (no embedded credentials, no SOCKS5)."
-  zh-CN: "仅支持 http:// 或 https:// 主机与端口（不允许内嵌账号密码，不支持 SOCKS5）。"
+  en: "http:// or https:// host[:port] only (no embedded credentials or SOCKS5)."
+  zh-CN: "仅支持 http:// 或 https:// 主机与端口（不含内嵌凭据或 SOCKS5）。"
 network.no_proxy:
   en: Bypass proxy (NO_PROXY)
   zh-CN: 绕过代理列表（NO_PROXY）
 network.no_proxy_help:
-  en: "Comma-separated hostnames, IP/CIDR, or domain suffixes (e.g. localhost,127.0.0.1,.internal)."
-  zh-CN: "以逗号分隔的主机名、IP/CIDR 或域名后缀（如 localhost,127.0.0.1,.internal）。"
+  en: "Comma-separated hostnames, IP/CIDR, or domain suffixes."
+  zh-CN: "逗号分隔主机名、IP/CIDR 或域名后缀（如 .internal）。"
 network.proxy_username:
   en: Proxy username (optional)
   zh-CN: 代理用户名（可选）
@@ -3309,8 +3344,8 @@ diagnostics.config_dir:
   en: Configuration directory
   zh-CN: 配置目录
 diagnostics.privacy_note:
-  en: "All log files, panic reports, and copied diagnostics are automatically redacted for SigV4 headers, presigned URLs, proxy credentials, cookies, and STS tokens. On Unix files are created 0600; on Windows logs live in LocalAppData under your user ACL."
-  zh-CN: "所有日志、崩溃报告与诊断摘要均自动脱敏 SigV4 头、预签名链接、代理凭据、Cookie 与 STS 令牌。Unix 默认 0600 权限；Windows 存放于 LocalAppData 并继承当前用户 ACL。"
+  en: "Logs, panic reports, and copied summaries redact credentials, SigV4 headers, and presigned URLs (Unix 0600; Windows user ACL)."
+  zh-CN: "日志、崩溃报告与诊断摘要均自动脱敏凭据、SigV4 签名与预签名链接（Unix 0600 权限；Windows 用户 ACL）。"
 diagnostics.dropped_lines:
   en: "%{count} log line(s) were dropped while the async writer buffer was full."
   zh-CN: "异步日志队列满时已非阻塞丢弃 %{count} 条日志。"

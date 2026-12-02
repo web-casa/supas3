@@ -511,6 +511,18 @@ impl DetailsPanel {
         })))
     }
 
+    fn section_card(cx: &App) -> Div {
+        let theme = cx.theme();
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_3()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.muted.opacity(0.26))
+    }
+
     /// Renders the object's S3 tags section with edit entry.
     fn render_tags(&self, object: &ObjectRef, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
@@ -524,8 +536,7 @@ impl DetailsPanel {
         };
         match &self.tags {
             Tags::None => div().into_any_element(),
-            Tags::Loading => v_flex()
-                .gap_1()
+            Tags::Loading => Self::section_card(cx)
                 .child(heading)
                 .child(
                     div()
@@ -534,8 +545,7 @@ impl DetailsPanel {
                         .child(t!("view.loading").into_owned()),
                 )
                 .into_any_element(),
-            Tags::Failed(error) => v_flex()
-                .gap_1()
+            Tags::Failed(error) => Self::section_card(cx)
                 .child(heading)
                 .child(ErrorDetails::new("tags-load-error", error.clone()))
                 .into_any_element(),
@@ -563,9 +573,15 @@ impl DetailsPanel {
                                 version_id: pinned_version.clone(),
                             });
                         }));
-                    v_flex()
-                        .gap_2()
-                        .child(heading)
+                    Self::section_card(cx)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(heading)
+                                .child(edit_btn),
+                        )
                         .when(loaded.tags.is_empty(), |this| {
                             this.child(
                                 div()
@@ -583,11 +599,9 @@ impl DetailsPanel {
                                 }),
                             ))
                         })
-                        .child(h_flex().child(edit_btn))
                         .into_any_element()
                 }
-                "unsupported" => v_flex()
-                    .gap_1()
+                "unsupported" => Self::section_card(cx)
                     .child(heading)
                     .child(
                         div()
@@ -597,8 +611,7 @@ impl DetailsPanel {
                             .child(t!("tags.unsupported").into_owned()),
                     )
                     .into_any_element(),
-                _ => v_flex()
-                    .gap_1()
+                _ => Self::section_card(cx)
                     .child(heading)
                     .child(
                         div()
@@ -698,8 +711,7 @@ impl DetailsPanel {
         v_flex()
             .gap_3()
             .child(
-                v_flex()
-                    .gap_2()
+                Self::section_card(cx)
                     .child(
                         div()
                             .text_sm()
@@ -783,8 +795,7 @@ impl DetailsPanel {
                     ),
             )
             .child(
-                v_flex()
-                    .gap_2()
+                Self::section_card(cx)
                     .child(
                         div()
                             .text_sm()
@@ -928,8 +939,7 @@ impl DetailsPanel {
                     .into_any_element()
             }
         };
-        v_flex()
-            .gap_2()
+        Self::section_card(cx)
             .child(heading)
             .child(body)
             .into_any_element()
@@ -1108,19 +1118,59 @@ impl Render for DetailsPanel {
         let mono = cx.theme().mono_font_family.clone();
         let label_width = rems(8.).to_pixels(window.rem_size());
         // What the panel describes, named in its title.
-        let heading = match &self.subject {
-            Some(Subject::Object { entry, .. })
-            | Some(Subject::LocalFile { entry, .. })
-            | Some(Subject::Folder { entry, .. }) => entry.name.clone(),
-            Some(Subject::Bucket { bucket, .. }) => bucket.clone(),
-            _ => t!("details.title").into_owned(),
+        let (heading, heading_icon, heading_color) = match &self.subject {
+            Some(Subject::Object { entry, .. }) | Some(Subject::LocalFile { entry, .. }) => (
+                entry.name.clone(),
+                gpui_kit::component::IconName::File,
+                cx.theme().muted_foreground,
+            ),
+            Some(Subject::Folder { entry, .. }) => (
+                entry.name.clone(),
+                gpui_kit::component::IconName::Folder,
+                cx.theme().primary,
+            ),
+            Some(Subject::Bucket { bucket, .. }) => (
+                bucket.clone(),
+                gpui_kit::component::IconName::HardDrive,
+                cx.theme().info,
+            ),
+            _ => (
+                t!("details.title").into_owned(),
+                gpui_kit::component::IconName::Info,
+                cx.theme().muted_foreground,
+            ),
         };
         let unknown = || t!("properties.unknown").into_owned();
         let list = || DescriptionList::new().columns(1).label_width(label_width);
         let note = |text: String| div().text_sm().text_color(muted).child(text);
 
         let body = match self.subject.clone() {
-            None => note(t!("details.nothing").into_owned()).into_any_element(),
+            None => Self::section_card(cx)
+                .items_center()
+                .py_6()
+                .child(
+                    h_flex()
+                        .size_10()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            gpui_kit::component::Icon::new(gpui_kit::component::IconName::Info)
+                                .small()
+                                .text_color(muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_center()
+                        .text_color(muted)
+                        .child(t!("details.nothing").into_owned()),
+                )
+                .into_any_element(),
             Some(Subject::Location { location, loaded }) => {
                 let place = match &location {
                     Location::Local(path) => path.display().to_string(),
@@ -1390,25 +1440,28 @@ impl Render for DetailsPanel {
                             )
                             .when(changes, |this| {
                                 this.child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t!("access.title").into_owned()),
-                                )
-                                .child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .gap_1()
-                                        .child(choice(
-                                            "folder-private",
-                                            Access::Private,
-                                            t!("folder_access.make_private").into_owned(),
-                                        ))
-                                        .child(choice(
-                                            "folder-public",
-                                            Access::PublicRead,
-                                            t!("folder_access.make_public").into_owned(),
-                                        )),
+                                    Self::section_card(cx)
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .child(t!("access.title").into_owned()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .child(choice(
+                                                    "folder-private",
+                                                    Access::Private,
+                                                    t!("folder_access.make_private").into_owned(),
+                                                ))
+                                                .child(choice(
+                                                    "folder-public",
+                                                    Access::PublicRead,
+                                                    t!("folder_access.make_public").into_owned(),
+                                                )),
+                                        ),
                                 )
                             })
                             .into_any_element()
@@ -1740,19 +1793,34 @@ impl Render for DetailsPanel {
             .child(
                 h_flex()
                     .flex_shrink_0()
+                    .h_9()
                     .justify_between()
                     .px_3()
-                    .py_2()
+                    .gap_2()
+                    .bg(cx.theme().title_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_semibold()
-                            .child(heading),
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                gpui_kit::component::Icon::new(heading_icon)
+                                    .small()
+                                    .flex_shrink_0()
+                                    .text_color(heading_color),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(heading),
+                            ),
                     )
                     .child(
                         Button::new("details-close")

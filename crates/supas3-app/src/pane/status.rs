@@ -7,9 +7,7 @@ use crate::listing::LoadState;
 use crate::location::Location;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{
-    h_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
-};
+use gpui_kit::component::{h_flex, ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
@@ -114,16 +112,17 @@ impl Pane {
             .w_full()
             .h_7()
             .px_3()
-            .gap_2()
+            .gap_1p5()
+            .bg(cx.theme().status_bar)
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(cx.theme().status_bar_border)
             .text_xs()
             .text_color(if show_failed {
                 cx.theme().danger
             } else {
                 cx.theme().muted_foreground
             })
-            // The count keeps room for itself; the commands give way.
+            // The count keeps room for itself; contextual actions sit neatly on the right.
             .child(div().flex_1().min_w(rems(4.5)).truncate().child(text))
             .when_some(more_failure, |this, error| {
                 this.child(
@@ -152,210 +151,125 @@ impl Pane {
                         .on_click(cx.listener(move |pane, _, _, cx| pane.load_more(id, cx))),
                 )
             })
-            .when(holds_folders && !narrow, |this| {
+            .when(has_selection && !narrow, |this| {
                 this.child(
-                    Button::new(self.id("new-folder"))
+                    Button::new(self.id("copy"))
                         .ghost()
                         .xsmall()
-                        .icon(Icon::default().path("icons/folder-plus.svg"))
-                        .tooltip(t!("action.new_folder_ellipsis").into_owned())
+                        .icon(copy_icon)
+                        .label(t!("action.copy_to_other").into_owned())
                         .on_click(cx.listener(|pane, _, _, cx| {
-                            let location = pane.location().clone();
-                            cx.emit(PaneEvent::NewFolderRequested(location));
+                            let rows = pane.selection(cx);
+                            cx.emit(PaneEvent::CopyRequested(rows));
                         })),
-                )
-            })
-            .when_some(
-                bucket_list.clone().filter(|_| !narrow),
-                |this, profile_id| {
-                    this.child(
-                        Button::new(self.id("new-bucket"))
-                            .ghost()
-                            .xsmall()
-                            .label(t!("bucket.new_ellipsis").into_owned())
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(PaneEvent::NewBucketRequested(profile_id.clone()));
-                            })),
-                    )
-                },
-            )
-            .when(in_bucket && !narrow, |this| {
-                let pane = cx.weak_entity();
-                this.child(
-                    Button::new(self.id("upload"))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::ArrowUp)
-                        .label(t!("upload.button").into_owned())
-                        .dropdown_menu(move |menu, _, _| {
-                            let emit = |directories: bool| {
-                                let pane = pane.clone();
-                                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                    let _ = pane.update(cx, |pane, cx| {
-                                        cx.emit(PaneEvent::UploadRequested {
-                                            location: pane.location().clone(),
-                                            directories,
-                                        });
-                                    });
-                                }
-                            };
-                            menu.item(
-                                PopupMenuItem::new(t!("upload.files").into_owned())
-                                    .on_click(emit(false)),
-                            )
-                            .item(
-                                PopupMenuItem::new(t!("upload.folder").into_owned())
-                                    .on_click(emit(true)),
-                            )
-                        }),
                 )
                 .child(
-                    Button::new(self.id("import"))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Globe)
-                        .tooltip(t!("import.button").into_owned())
-                        .on_click(cx.listener(|pane, _, _, cx| {
-                            let location = pane.location().clone();
-                            cx.emit(PaneEvent::ImportRequested(location));
-                        })),
-                )
-            })
-            .when((is_local || in_bucket) && !narrow, |this| {
-                let hint_key = if is_local {
-                    "sync.button_hint"
-                } else {
-                    "sync.dl_button_hint"
-                };
-                this.child(
-                    Button::new(self.id("sync"))
-                        .ghost()
-                        .xsmall()
-                        .label(t!("action.sync_ellipsis").into_owned())
-                        .tooltip(t!(hint_key).into_owned())
-                        .on_click(cx.listener(|pane, _, _, cx| {
-                            let location = pane.location().clone();
-                            cx.emit(PaneEvent::SyncRequested(location));
-                        })),
-                )
-            })
-            .child(
-                Button::new(self.id("copy"))
-                    .xsmall()
-                    .icon(copy_icon)
-                    .label(t!("action.copy_to_other").into_owned())
-                    .disabled(!has_selection)
-                    .on_click(cx.listener(|pane, _, _, cx| {
-                        let rows = pane.selection(cx);
-                        cx.emit(PaneEvent::CopyRequested(rows));
-                    })),
-            )
-            .when(!narrow, |this| {
-                this.child(
                     Button::new(self.id("delete"))
                         .ghost()
                         .xsmall()
                         .label(t!("action.delete_ellipsis").into_owned())
-                        .disabled(!has_selection)
                         .on_click(cx.listener(|pane, _, _, cx| {
                             let rows = pane.selection(cx);
                             cx.emit(PaneEvent::DeleteRequested(rows));
                         })),
                 )
             })
-            .when(narrow, |this| {
+            .child({
                 let pane = cx.weak_entity();
-                this.child(
-                    Button::new(self.id("status-more"))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Ellipsis)
-                        .tooltip(t!("details.more").into_owned())
-                        .dropdown_menu(move |menu, _, _| {
-                            let emit = |make: fn(&Pane, &App) -> Option<PaneEvent>| {
-                                let pane = pane.clone();
-                                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                    let _ = pane.update(cx, |pane, cx| {
-                                        if let Some(event) = make(pane, cx) {
-                                            cx.emit(event);
-                                        }
-                                    });
-                                }
-                            };
-                            menu.when(holds_folders, |menu| {
-                                menu.item(
-                                    PopupMenuItem::new(
-                                        t!("action.new_folder_ellipsis").into_owned(),
-                                    )
-                                    .on_click(emit(
-                                        |pane, _| {
-                                            Some(PaneEvent::NewFolderRequested(
-                                                pane.location().clone(),
-                                            ))
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(bucket_list.is_some(), |menu| {
-                                menu.item(
-                                    PopupMenuItem::new(t!("bucket.new_ellipsis").into_owned())
-                                        .on_click(emit(|pane, _| match pane.location() {
-                                            Location::Buckets { profile_id } => Some(
-                                                PaneEvent::NewBucketRequested(profile_id.clone()),
-                                            ),
-                                            _ => None,
-                                        })),
-                                )
-                            })
-                            .when(in_bucket, |menu| {
-                                menu.item(
-                                    PopupMenuItem::new(t!("upload.files").into_owned()).on_click(
-                                        emit(|pane, _| {
-                                            Some(PaneEvent::UploadRequested {
-                                                location: pane.location().clone(),
-                                                directories: false,
-                                            })
-                                        }),
-                                    ),
-                                )
-                                .item(
-                                    PopupMenuItem::new(t!("upload.folder").into_owned()).on_click(
-                                        emit(|pane, _| {
-                                            Some(PaneEvent::UploadRequested {
-                                                location: pane.location().clone(),
-                                                directories: true,
-                                            })
-                                        }),
-                                    ),
-                                )
-                                .item(
-                                    PopupMenuItem::new(t!("import.button").into_owned()).on_click(
-                                        emit(|pane, _| {
-                                            Some(PaneEvent::ImportRequested(
-                                                pane.location().clone(),
-                                            ))
-                                        }),
-                                    ),
-                                )
-                            })
-                            .when(is_local || in_bucket, |menu| {
-                                menu.item(
-                                    PopupMenuItem::new(t!("action.sync_ellipsis").into_owned())
-                                        .on_click(emit(|pane, _| {
-                                            Some(PaneEvent::SyncRequested(pane.location().clone()))
-                                        })),
-                                )
-                            })
-                            .separator()
-                            .item(
-                                PopupMenuItem::new(t!("action.delete_ellipsis").into_owned())
-                                    .disabled(!has_selection)
-                                    .on_click(emit(|pane, cx| {
-                                        Some(PaneEvent::DeleteRequested(pane.selection(cx)))
+                Button::new(self.id("status-more"))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ellipsis)
+                    .tooltip(t!("details.more").into_owned())
+                    .dropdown_menu(move |menu, _, _| {
+                        let emit = |make: fn(&Pane, &App) -> Option<PaneEvent>| {
+                            let pane = pane.clone();
+                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let _ = pane.update(cx, |pane, cx| {
+                                    if let Some(event) = make(pane, cx) {
+                                        cx.emit(event);
+                                    }
+                                });
+                            }
+                        };
+                        menu.when(holds_folders, |menu| {
+                            menu.item(
+                                PopupMenuItem::new(t!("action.new_folder_ellipsis").into_owned())
+                                    .icon(Icon::default().path("icons/folder-plus.svg"))
+                                    .on_click(emit(|pane, _| {
+                                        Some(PaneEvent::NewFolderRequested(pane.location().clone()))
                                     })),
                             )
-                        }),
-                )
+                        })
+                        .when(bucket_list.is_some(), |menu| {
+                            menu.item(
+                                PopupMenuItem::new(t!("bucket.new_ellipsis").into_owned())
+                                    .icon(IconName::Plus)
+                                    .on_click(emit(|pane, _| match pane.location() {
+                                        Location::Buckets { profile_id } => {
+                                            Some(PaneEvent::NewBucketRequested(profile_id.clone()))
+                                        }
+                                        _ => None,
+                                    })),
+                            )
+                        })
+                        .when(in_bucket, |menu| {
+                            menu.item(
+                                PopupMenuItem::new(t!("upload.files").into_owned())
+                                    .icon(Icon::default().path("icons/upload.svg"))
+                                    .on_click(emit(|pane, _| {
+                                        Some(PaneEvent::UploadRequested {
+                                            location: pane.location().clone(),
+                                            directories: false,
+                                        })
+                                    })),
+                            )
+                            .item(
+                                PopupMenuItem::new(t!("upload.folder").into_owned())
+                                    .icon(Icon::default().path("icons/folder-plus.svg"))
+                                    .on_click(emit(|pane, _| {
+                                        Some(PaneEvent::UploadRequested {
+                                            location: pane.location().clone(),
+                                            directories: true,
+                                        })
+                                    })),
+                            )
+                            .item(
+                                PopupMenuItem::new(t!("import.button").into_owned())
+                                    .icon(IconName::Globe)
+                                    .on_click(emit(|pane, _| {
+                                        Some(PaneEvent::ImportRequested(pane.location().clone()))
+                                    })),
+                            )
+                        })
+                        .when(is_local || in_bucket, |menu| {
+                            menu.item(
+                                PopupMenuItem::new(t!("action.sync_ellipsis").into_owned())
+                                    .icon(Icon::default().path("icons/folder-sync.svg"))
+                                    .on_click(emit(|pane, _| {
+                                        Some(PaneEvent::SyncRequested(pane.location().clone()))
+                                    })),
+                            )
+                        })
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(t!("action.copy_to_other").into_owned())
+                                .icon(IconName::Copy)
+                                .disabled(!has_selection)
+                                .on_click(emit(|pane, cx| {
+                                    Some(PaneEvent::CopyRequested(pane.selection(cx)))
+                                })),
+                        )
+                        .item(
+                            PopupMenuItem::new(t!("action.delete_ellipsis").into_owned())
+                                .icon(IconName::Delete)
+                                .danger()
+                                .disabled(!has_selection)
+                                .on_click(emit(|pane, cx| {
+                                    Some(PaneEvent::DeleteRequested(pane.selection(cx)))
+                                })),
+                        )
+                    })
             })
     }
 }

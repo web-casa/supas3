@@ -782,14 +782,16 @@ impl Render for ConnectionForm {
                 _ => (None, None),
             }
         };
+        let check_passed =
+            !self.testing && matches!(&self.check, Check::Passed(tested) if *tested == draft);
         let check_failed = check_error.is_some();
         // The fields take what the window leaves after the dialog's title,
         // its actions, margins and any result shown under the fields, so
         // the actions stay in view.
-        let below = 14.
+        let below = 15.
             + if missing_banner.is_some() { 4. } else { 0. }
             + if editing_session_only { 2.5 } else { 0. }
-            + if check_text.is_some() { 2. } else { 0. }
+            + if check_text.is_some() { 3. } else { 0. }
             + if check_error.is_some() { 5. } else { 0. }
             + if self.save_error.is_some() { 3. } else { 0. };
         let fields_height = (window.viewport_size().height
@@ -798,10 +800,14 @@ impl Render for ConnectionForm {
         .min(rems(32.).to_pixels(window.rem_size()));
 
         let warning_color = cx.theme().warning;
+        let success_color = cx.theme().success;
+        let danger_color = cx.theme().danger;
+        let primary_color = cx.theme().primary;
         let border_color = cx.theme().border;
         let secondary_bg = cx.theme().secondary;
         let muted_fg = cx.theme().muted_foreground;
         let radius = cx.theme().radius;
+        let radius_lg = cx.theme().radius_lg;
 
         v_flex()
             .gap_4()
@@ -845,6 +851,7 @@ impl Render for ConnectionForm {
                     .max_h(fields_height)
                     .overflow_y_scrollbar()
                     .pr_3()
+                    .gap_3()
                     .child(
                         Form::new()
                             .child(
@@ -1103,50 +1110,89 @@ impl Render for ConnectionForm {
                                             }),
                                     )
                                     .visible(show_sso)
-                            })
-                            .child(
-                                self.field(
-                                    "form.access_key",
-                                    &self.access_key,
-                                    None,
-                                    &[Problem::AccessKeyMissing],
-                                    cx,
+                            }),
+                    )
+                    .when(typed_keys, |this| {
+                        this.child(
+                            v_flex()
+                                .gap_3()
+                                .p_3()
+                                .rounded(radius_lg)
+                                .border_1()
+                                .border_color(border_color)
+                                .bg(secondary_bg.opacity(0.45))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::default()
+                                                .path("icons/key-round.svg")
+                                                .small()
+                                                .text_color(primary_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .child(t!("form.credentials_section").into_owned()),
+                                        ),
                                 )
-                                .visible(typed_keys),
-                            )
-                            .child(
-                                self.field(
-                                    "form.secret_key",
-                                    &self.secret_key,
-                                    secret_help,
-                                    &[
-                                        Problem::SecretKeyMissing,
-                                        Problem::SecretRequiredForCredentialChange,
-                                    ],
-                                    cx,
+                                .child(
+                                    Form::new()
+                                        .child(self.field(
+                                            "form.access_key",
+                                            &self.access_key,
+                                            None,
+                                            &[Problem::AccessKeyMissing],
+                                            cx,
+                                        ))
+                                        .child(self.field(
+                                            "form.secret_key",
+                                            &self.secret_key,
+                                            secret_help,
+                                            &[
+                                                Problem::SecretKeyMissing,
+                                                Problem::SecretRequiredForCredentialChange,
+                                            ],
+                                            cx,
+                                        ))
+                                        .child(self.field(
+                                            "form.session_token",
+                                            &self.session_token,
+                                            Some(
+                                                if self.existing.is_some()
+                                                    && !editing_missing
+                                                    && !requires_reentry
+                                                {
+                                                    t!("form.session_token_keep")
+                                                } else {
+                                                    t!("form.session_token_help")
+                                                }
+                                                .into_owned(),
+                                            ),
+                                            &[],
+                                            cx,
+                                        )),
                                 )
-                                .visible(typed_keys),
-                            )
-                            .child(
-                                self.field(
-                                    "form.session_token",
-                                    &self.session_token,
-                                    Some(
-                                        if self.existing.is_some()
-                                            && !editing_missing
-                                            && !requires_reentry
-                                        {
-                                            t!("form.session_token_keep")
-                                        } else {
-                                            t!("form.session_token_help")
-                                        }
-                                        .into_owned(),
-                                    ),
-                                    &[],
-                                    cx,
-                                )
-                                .visible(typed_keys),
-                            )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child(
+                                            Icon::default()
+                                                .path("icons/lock.svg")
+                                                .xsmall()
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(t!("form.keychain_note").into_owned()),
+                                ),
+                        )
+                    })
+                    .child(
+                        Form::new()
                             .child(self.field(
                                 "form.bucket",
                                 &self.bucket,
@@ -1262,15 +1308,30 @@ impl Render for ConnectionForm {
                     ),
             )
             .when_some(check_text, |this, text| {
+                let (banner_border, banner_text, banner_icon) = if check_failed {
+                    (danger_color, danger_color, IconName::TriangleAlert)
+                } else if check_passed {
+                    (success_color, success_color, IconName::CircleCheck)
+                } else {
+                    (border_color, muted_fg, IconName::RotateCw)
+                };
                 this.child(
-                    div()
-                        .text_sm()
-                        .text_color(if check_failed {
-                            cx.theme().danger
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .child(text),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(banner_border)
+                        .bg(secondary_bg)
+                        .child(
+                            Icon::new(banner_icon)
+                                .small()
+                                .flex_shrink_0()
+                                .text_color(banner_text),
+                        )
+                        .child(div().text_sm().text_color(banner_text).child(text)),
                 )
             })
             .when_some(check_error, |this, error| {
@@ -1280,15 +1341,17 @@ impl Render for ConnectionForm {
                 this.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().danger)
+                        .text_color(danger_color)
                         .child(t!("form.save_failed", detail = error).into_owned()),
                 )
             })
             .child(
                 h_flex()
                     .gap_2()
+                    .pt_1()
                     .child(
                         Button::new("test-connection")
+                            .outline()
                             .label(t!("form.test").into_owned())
                             .loading(self.testing)
                             .disabled(busy)
@@ -1297,7 +1360,7 @@ impl Render for ConnectionForm {
                     .child(div().flex_1())
                     .child(
                         Button::new("cancel-connection")
-                            .outline()
+                            .ghost()
                             .label(t!("action.cancel").into_owned())
                             .disabled(busy)
                             .on_click(cx.listener(|_, _, _, cx| {
@@ -1307,7 +1370,6 @@ impl Render for ConnectionForm {
                     .child(
                         Button::new("save-connection")
                             .primary()
-                            // A new connection is added; an existing one saved.
                             .label(
                                 if self.existing.is_some() {
                                     t!("action.save")

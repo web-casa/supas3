@@ -130,14 +130,16 @@ pub enum Language {
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {
     /// Follow the system's light or dark setting.
-    #[default]
     System,
     Light,
+    /// Graphite dark theme with orange primary accents.
+    #[default]
     Dark,
 }
 
 /// Preferences saved in the configuration directory. Unknown or missing
-/// values fall back to following the system.
+/// values fall back to their defaults (system language, Graphite Dark
+/// appearance).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {

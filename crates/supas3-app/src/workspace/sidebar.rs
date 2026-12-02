@@ -622,20 +622,25 @@ impl Workspace {
             .child(
                 v_flex()
                     .px_2()
-                    .pt_2()
+                    .pt_2p5()
                     .w_full()
-                    .gap_2()
+                    .gap_1p5()
+                    .border_t_1()
+                    .border_color(theme.sidebar_border)
                     .when(!has_connections && !collapsed, |this| {
                         this.child(
                             div()
                                 .px_2()
-                                .text_sm()
+                                .pb_1()
+                                .text_xs()
                                 .text_color(muted)
                                 .child(t!("sidebar.no_connections").into_owned()),
                         )
                     })
                     .child(
                         Button::new("add-connection")
+                            .map(|b| if collapsed { b.ghost() } else { b.outline() })
+                            .small()
                             .w_full()
                             .icon(IconName::Plus)
                             .when(!collapsed, |this| {
@@ -648,37 +653,40 @@ impl Workspace {
                                 workspace.show_form(None, window, cx);
                             })),
                     )
-                    .child(
-                        Button::new("command-palette")
-                            .w_full()
-                            .ghost()
-                            .icon(IconName::Search)
-                            .when(!collapsed, |this| {
-                                this.label(t!("sidebar.command_palette").into_owned())
-                            })
-                            .when(collapsed, |this| {
-                                this.tooltip(t!("sidebar.command_palette").into_owned())
-                            })
-                            .on_click(cx.listener(|workspace, _, window, cx| {
-                                workspace.open_command_palette(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("scheduled-jobs")
-                            .w_full()
-                            .ghost()
-                            .icon(IconName::Calendar)
-                            .when(!collapsed, |this| {
-                                this.label(t!("sidebar.scheduled_jobs").into_owned())
-                            })
-                            .when(collapsed, |this| {
-                                this.tooltip(t!("sidebar.scheduled_jobs").into_owned())
-                            })
-                            .on_click(cx.listener(|workspace, _, window, cx| {
-                                workspace.show_jobs(window, cx);
-                            })),
-                    )
-                    .child(self.preferences_button(workspace, settings, collapsed)),
+                    .map(|this| {
+                        if collapsed {
+                            this.child(
+                                Button::new("scheduled-jobs")
+                                    .w_full()
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Calendar)
+                                    .tooltip(t!("sidebar.scheduled_jobs").into_owned())
+                                    .on_click(cx.listener(|workspace, _, window, cx| {
+                                        workspace.show_jobs(window, cx);
+                                    })),
+                            )
+                            .child(self.preferences_button(workspace, settings, collapsed))
+                        } else {
+                            this.child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("scheduled-jobs")
+                                            .flex_1()
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Calendar)
+                                            .label(t!("sidebar.scheduled_jobs").into_owned())
+                                            .on_click(cx.listener(|workspace, _, window, cx| {
+                                                workspace.show_jobs(window, cx);
+                                            })),
+                                    )
+                                    .child(self.preferences_button(workspace, settings, collapsed)),
+                            )
+                        }
+                    }),
             )
     }
 
@@ -689,15 +697,11 @@ impl Workspace {
         collapsed: bool,
     ) -> impl IntoElement {
         Button::new("preferences")
-            .w_full()
             .ghost()
+            .small()
+            .when(collapsed, |this| this.w_full())
             .icon(IconName::Settings)
-            .when(!collapsed, |this| {
-                this.label(t!("sidebar.preferences").into_owned())
-            })
-            .when(collapsed, |this| {
-                this.tooltip(t!("sidebar.preferences").into_owned())
-            })
+            .tooltip(t!("sidebar.preferences").into_owned())
             .dropdown_menu(move |menu, _, _| {
                 let pick = |workspace: &WeakEntity<Workspace>, change: fn(&mut Settings)| {
                     let workspace = workspace.clone();

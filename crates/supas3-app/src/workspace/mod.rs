@@ -29,15 +29,20 @@ use crate::entries_table::RowAction;
 use crate::jobs_view::JobsView;
 use crate::location::Location;
 use crate::object_actions::brief_error;
-use crate::pane::{Pane, PaneEvent};
+use crate::pane::{can_hold_folders, Pane, PaneEvent};
 use crate::places::{Layout, PaneLayout, Places};
 use crate::settings::{Appearance, Settings};
 use crate::task_center::{TaskCenter, TaskCenterEvent};
 use crate::tasks::{EventQueue, TaskState};
 use crate::transfer_plan::{plan, plan_drop};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Theme, WindowExt as _};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Theme,
+    WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
@@ -889,18 +894,264 @@ impl Workspace {
         }
     }
 
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_pane = self.pane(self.active).clone();
+        let active_read = active_pane.read(cx);
+        let location = active_read.location().clone();
+        let has_selection = active_read.has_selection(cx);
+        let is_local = matches!(location, Location::Local(_));
+        let in_bucket = matches!(location, Location::Objects { .. });
+        let holds_folders = can_hold_folders(&location);
+        let bucket_list_profile = match &location {
+            Location::Buckets { profile_id }
+                if self.connections.read(cx).get(profile_id).is_none_or(|p| {
+                    p.compat.addressing != supas3_core::credentials::Addressing::BucketDomain
+                }) =>
+            {
+                Some(profile_id.clone())
+            }
+            _ => None,
+        };
+        let transfer_icon = if self.active == Side::Left {
+            IconName::ArrowRight
+        } else {
+            IconName::ArrowLeft
+        };
+        let is_dark = cx.theme().mode.is_dark();
+        let details_open = self.settings.details_open;
+        let active_side = self.active;
+        let theme = cx.theme();
+
+        let primary_action: AnyElement = if in_bucket {
+            let workspace = cx.weak_entity();
+            let loc = location.clone();
+            Button::new("toolbar-upload")
+                .primary()
+                .small()
+                .icon(Icon::default().path("icons/upload.svg"))
+                .label(t!("upload.button").into_owned())
+                .dropdown_menu(move |menu, _, _| {
+                    let emit_upload = |directories: bool| {
+                        let (workspace, loc) = (workspace.clone(), loc.clone());
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            let _ = workspace.update(cx, |workspace, cx| {
+                                workspace.prompt_upload(loc.clone(), directories, window, cx);
+                            });
+                        }
+                    };
+                    let (import_ws, import_loc) = (workspace.clone(), loc.clone());
+                    menu.item(
+                        PopupMenuItem::new(t!("upload.files").into_owned())
+                            .icon(Icon::default().path("icons/upload.svg"))
+                            .on_click(emit_upload(false)),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("upload.folder").into_owned())
+                            .icon(Icon::default().path("icons/folder-plus.svg"))
+                            .on_click(emit_upload(true)),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("import.button").into_owned())
+                            .icon(IconName::Globe)
+                            .on_click(move |_, window, cx| {
+                                let _ = import_ws.update(cx, |workspace, cx| {
+                                    workspace.show_import(import_loc.clone(), window, cx);
+                                });
+                            }),
+                    )
+                })
+                .into_any_element()
+        } else if let Some(profile_id) = bucket_list_profile {
+            Button::new("toolbar-new-bucket")
+                .primary()
+                .small()
+                .icon(IconName::Plus)
+                .label(t!("bucket.new_ellipsis").into_owned())
+                .on_click(cx.listener(move |workspace, _, window, cx| {
+                    workspace.show_create_bucket(active_side, profile_id.clone(), window, cx);
+                }))
+                .into_any_element()
+        } else {
+            Button::new("toolbar-transfer-primary")
+                .primary()
+                .small()
+                .icon(transfer_icon.clone())
+                .label(t!("toolbar.transfer").into_owned())
+                .disabled(!has_selection)
+                .on_click(cx.listener(|workspace, _, window, cx| {
+                    workspace.pane_command(PaneCommand::Copy, window, cx);
+                }))
+                .into_any_element()
+        };
+
+        h_flex()
+            .w_full()
+            .h_10()
+            .flex_shrink_0()
+            .px_3()
+            .gap_1p5()
+            .items_center()
+            .bg(theme.title_bar)
+            .border_b_1()
+            .border_color(theme.title_bar_border)
+            .child(primary_action)
+            .when(holds_folders, |this| {
+                this.child(
+                    Button::new("toolbar-new-folder")
+                        .outline()
+                        .small()
+                        .icon(Icon::default().path("icons/folder-plus.svg"))
+                        .label(t!("action.new_folder_ellipsis").into_owned())
+                        .on_click(cx.listener(|workspace, _, window, cx| {
+                            workspace.pane_command(PaneCommand::NewFolder, window, cx);
+                        })),
+                )
+            })
+            .when(is_local || in_bucket, |this| {
+                let loc = location.clone();
+                let hint_key = if is_local {
+                    "sync.button_hint"
+                } else {
+                    "sync.dl_button_hint"
+                };
+                this.child(
+                    Button::new("toolbar-sync")
+                        .ghost()
+                        .small()
+                        .icon(Icon::default().path("icons/folder-sync.svg"))
+                        .label(t!("action.sync_ellipsis").into_owned())
+                        .tooltip(t!(hint_key).into_owned())
+                        .on_click(cx.listener(move |workspace, _, window, cx| {
+                            workspace.show_sync(active_side, &loc, None, window, cx);
+                        })),
+                )
+            })
+            .when(in_bucket, |this| {
+                this.child(
+                    Button::new("toolbar-transfer")
+                        .ghost()
+                        .small()
+                        .icon(transfer_icon)
+                        .label(t!("toolbar.transfer").into_owned())
+                        .disabled(!has_selection)
+                        .on_click(cx.listener(|workspace, _, window, cx| {
+                            workspace.pane_command(PaneCommand::Copy, window, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("toolbar-refresh")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RotateCw)
+                    .tooltip(t!("nav.refresh").into_owned())
+                    .on_click(cx.listener(|workspace, _, _, cx| {
+                        let pane = workspace.pane(workspace.active).clone();
+                        pane.update(cx, |pane, cx| pane.refresh(cx));
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("toolbar-ak-sk")
+                    .outline()
+                    .small()
+                    .icon(Icon::default().path("icons/key-round.svg"))
+                    .label(t!("toolbar.ak_sk").into_owned())
+                    .tooltip(t!("toolbar.ak_sk_tooltip").into_owned())
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.show_form(None, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("toolbar-theme")
+                    .ghost()
+                    .small()
+                    .icon(if is_dark {
+                        IconName::Sun
+                    } else {
+                        IconName::Moon
+                    })
+                    .label(
+                        if is_dark {
+                            t!("toolbar.theme_light")
+                        } else {
+                            t!("toolbar.theme_dark")
+                        }
+                        .into_owned(),
+                    )
+                    .tooltip(
+                        if is_dark {
+                            t!("toolbar.theme_to_light")
+                        } else {
+                            t!("toolbar.theme_to_dark")
+                        }
+                        .into_owned(),
+                    )
+                    .on_click(cx.listener(move |workspace, _, window, cx| {
+                        let next = if is_dark {
+                            Appearance::Light
+                        } else {
+                            Appearance::Dark
+                        };
+                        workspace.change_settings(move |s| s.appearance = next, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("toolbar-details")
+                    .small()
+                    .when(details_open, |b| b.secondary())
+                    .when(!details_open, |b| b.ghost())
+                    .icon(if details_open {
+                        IconName::PanelRightClose
+                    } else {
+                        IconName::PanelRight
+                    })
+                    .label(t!("toolbar.details").into_owned())
+                    .tooltip(t!("menu.toggle_details").into_owned())
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.toggle_details(window, cx);
+                    })),
+            )
+            .child({
+                let (shortcut_label, tooltip_shortcut) = if cfg!(target_os = "macos") {
+                    ("K", "⌘K")
+                } else {
+                    ("Ctrl+K", "Ctrl+K")
+                };
+                let btn = Button::new("toolbar-command-palette")
+                    .ghost()
+                    .small()
+                    .label(shortcut_label)
+                    .tooltip(
+                        t!(
+                            "toolbar.command_palette_tooltip",
+                            shortcut = tooltip_shortcut
+                        )
+                        .into_owned(),
+                    )
+                    .on_click(cx.listener(|workspace, _, window, cx| {
+                        workspace.open_command_palette(window, cx);
+                    }));
+                if cfg!(target_os = "macos") {
+                    btn.icon(Icon::default().path("icons/command.svg"))
+                } else {
+                    btn.icon(IconName::Search)
+                }
+            })
+    }
+
     fn render_pane(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
-        // The active pane is outlined; sidebar choices open there. The
-        // focus ring's color stays for the keyboard focus.
-        let outline = if self.active == side {
-            cx.theme().list_active_border
+        // Active pane uses a crisp top accent bar instead of a noisy 4-sided box.
+        let top_accent = if self.active == side {
+            cx.theme().primary
         } else {
             cx.theme().transparent
         };
         div()
             .size_full()
-            .border_1()
-            .border_color(outline)
+            .border_t_2()
+            .border_color(top_accent)
             .child(self.pane(side).clone())
     }
 }
@@ -958,6 +1209,7 @@ impl Render for Workspace {
                 v_flex()
                     .flex_1()
                     .min_w_0()
+                    .child(self.render_toolbar(cx))
                     // Lasting problems, until the user has read them.
                     .when_some(self.notice.clone(), |this, notice| {
                         let workspace = cx.weak_entity();

@@ -29,6 +29,7 @@ fn open_with(
 ) -> (AnyWindowHandle, Entity<Workspace>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::theme::install(cx);
         cx.set_global(AppBackend::new(backend));
         cx.set_global(AppJobs::default());
         crate::bind_keys(cx);
@@ -345,4 +346,31 @@ async fn close_window_action_closes_extra_tab_before_closing_window(cx: &mut Tes
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+async fn leaving_workspace_with_quit_or_close_window_does_not_reenter_workspace_update(
+    cx: &mut TestAppContext,
+) {
+    let (window, workspace) = open(cx);
+    cx.update(|cx| {
+        cx.set_global(crate::MainWorkspace(workspace.downgrade()));
+        cx.on_window_closed(|cx, _| crate::quit(cx)).detach();
+    });
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| ws.leave(super::Leave::Quit, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let (window2, workspace2) = open(cx);
+    cx.update(|cx| {
+        cx.set_global(crate::Quitting(false));
+        cx.set_global(crate::MainWorkspace(workspace2.downgrade()));
+    });
+    cx.update_window(window2, |_, window, cx| {
+        workspace2.update(cx, |ws, cx| ws.close_active_tab_or_window(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
 }

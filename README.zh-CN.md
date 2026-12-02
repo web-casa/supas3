@@ -56,6 +56,7 @@
 | 电脑 | 文件 |
 |---|---|
 | macOS，Apple 芯片 | `supas3-<版本>-macos-arm64.dmg` |
+| macOS，Intel 芯片（x64） | `supas3-<版本>-macos-x64.dmg` |
 | Windows，x64 | `supas3-<版本>-windows-x64-setup.exe`，或免安装的 `.zip` |
 | Windows，ARM64 | `supas3-<版本>-windows-arm64-setup.exe`，或 `.zip` |
 | Linux，x64 | `supas3_<版本>_amd64.deb`、`supas3-<版本>-1.x86_64.rpm`、`supas3-<版本>-linux-x64.AppImage`，或 `.tar.gz` |

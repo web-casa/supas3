@@ -231,6 +231,10 @@ impl Pane {
         }
     }
 
+    pub fn has_selection(&self, cx: &App) -> bool {
+        !self.selection(cx).entries.is_empty()
+    }
+
     pub(super) fn selection(&self, cx: &App) -> DraggedEntries {
         let tab = &self.tabs[self.active];
         let table = tab.table.read(cx);
@@ -269,17 +273,21 @@ impl Pane {
                     MenuEntry::Separator => list.child(div().h_px().my_1().bg(border)),
                     MenuEntry::Item(label, command) => {
                         let (commands, command) = (commands.clone(), command.clone());
-                        list.child(
-                            Button::new(("row-menu", index))
-                                .ghost()
-                                .w_full()
-                                .justify_start()
-                                .label(label.clone())
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    commands(command.clone(), window, cx);
-                                }),
-                        )
+                        let mut button = Button::new(("row-menu", index))
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .label(label.clone());
+                        if let Some(icon) = command.menu_icon() {
+                            button = button.icon(icon);
+                        }
+                        if command.is_danger() {
+                            button = button.text_color(cx.theme().danger);
+                        }
+                        list.child(button.on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            commands(command.clone(), window, cx);
+                        }))
                     }
                 };
             }

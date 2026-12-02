@@ -114,9 +114,16 @@ impl Workspace {
     }
 
     fn leave_now(how: Leave, window: &mut Window, cx: &mut App) {
+        // Defer teardown until `workspace.update` finishes; shutdown flushes
+        // pending state through `MainWorkspace` and panics on re-entrant update.
         match how {
-            Leave::Quit => crate::quit(cx),
-            Leave::CloseWindow => window.remove_window(),
+            Leave::Quit => cx.defer(crate::quit),
+            Leave::CloseWindow => {
+                let handle = window.window_handle();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            }
         }
     }
 

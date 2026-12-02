@@ -56,6 +56,7 @@ Download the file for your computer from the [releases page](https://github.com/
 | Computer | File |
 |---|---|
 | macOS, Apple Silicon | `supas3-<version>-macos-arm64.dmg` |
+| macOS, Intel (x64) | `supas3-<version>-macos-x64.dmg` |
 | Windows, x64 | `supas3-<version>-windows-x64-setup.exe`, or the `.zip` to run without installing |
 | Windows, ARM64 | `supas3-<version>-windows-arm64-setup.exe`, or the `.zip` |
 | Linux, x64 | `supas3_<version>_amd64.deb`, `supas3-<version>-1.x86_64.rpm`, `supas3-<version>-linux-x64.AppImage`, or the `.tar.gz` |

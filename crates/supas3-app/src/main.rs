@@ -55,6 +55,7 @@ mod syntax;
 mod tags_view;
 mod task_center;
 mod tasks;
+mod theme;
 mod transfer_plan;
 mod transfers_view;
 mod version_diff_view;
@@ -67,8 +68,11 @@ use gpui_kit::*;
 use settings::Settings;
 use workspace::Workspace;
 
-// The default icon set leaves out a few icons shown here.
-gpui_kit::assets::icon_assets!(ExtraIcons, [FolderPlus]);
+// The default icon set leaves out a few icons used across toolbars and wizards.
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [FolderPlus, KeyRound, FolderSync, Upload, Download, Command, Snowflake, Lock]
+);
 
 /// The default icons, and the extra ones above.
 struct AppAssets;
@@ -403,6 +407,8 @@ fn main() {
     });
     application.run(move |cx| {
         gpui_kit::init(cx);
+        theme::install(cx);
+        theme::apply_appearance(settings.appearance, None, cx);
         i18n::apply(settings.language);
         cx.set_global(AppBackend::new(started));
         cx.set_global(app_jobs::AppJobs::default());

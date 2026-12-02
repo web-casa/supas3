@@ -628,9 +628,10 @@ impl JobsView {
             .w_full()
             .p_3()
             .gap_2()
-            .rounded(cx.theme().radius)
+            .rounded(cx.theme().radius_lg)
             .border_1()
             .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.26))
             .child(
                 h_flex()
                     .w_full()
@@ -887,19 +888,39 @@ impl Render for JobsView {
                     .when(empty, |this| {
                         this.child(
                             v_flex()
-                                .py_6()
-                                .gap_2()
+                                .w_full()
+                                .p_6()
+                                .gap_2p5()
                                 .items_center()
-                                .child(Icon::new(IconName::Calendar).size_6().text_color(muted))
+                                .rounded(cx.theme().radius_lg)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted.opacity(0.26))
+                                .child(
+                                    h_flex()
+                                        .size_10()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(cx.theme().secondary)
+                                        .child(
+                                            Icon::new(IconName::Calendar)
+                                                .small()
+                                                .text_color(cx.theme().primary),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(muted)
+                                        .font_medium()
                                         .child(t!("jobs.empty").into_owned()),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
+                                        .text_center()
                                         .text_color(muted)
                                         .whitespace_normal()
                                         .child(t!("jobs.empty_hint").into_owned()),
@@ -1786,10 +1807,14 @@ impl Render for JobForm {
                             v_flex()
                                 .p_3()
                                 .gap_2()
-                                .rounded(cx.theme().radius)
+                                .rounded(cx.theme().radius_lg)
                                 .border_1()
-                                .border_color(cx.theme().border)
-                                .bg(cx.theme().secondary)
+                                .border_color(if self.approved {
+                                    cx.theme().border
+                                } else {
+                                    cx.theme().warning
+                                })
+                                .bg(cx.theme().muted.opacity(0.26))
                                 .child(
                                     div()
                                         .text_sm()
@@ -1865,7 +1890,7 @@ impl Render for JobForm {
                     .justify_end()
                     .child(
                         Button::new("job-form-cancel")
-                            .outline()
+                            .ghost()
                             .label(t!("action.cancel").into_owned())
                             .disabled(busy)
                             .on_click(cx.listener(|_, _, _, cx| {

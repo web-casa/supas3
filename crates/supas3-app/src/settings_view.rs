@@ -746,9 +746,17 @@ impl Render for SettingsView {
                             let v_browse = transfers_view.clone();
                             let v_clear = transfers_view.clone();
                             let v_save = transfers_view.clone();
+                            let border = cx.theme().border;
+                            let radius_lg = cx.theme().radius_lg;
+                            let card_bg = cx.theme().muted.opacity(0.26);
                             v_flex()
                                 .w_full()
                                 .gap_3()
+                                .p_3p5()
+                                .rounded(radius_lg)
+                                .border_1()
+                                .border_color(border)
+                                .bg(card_bg)
                                 .child(
                                     v_flex()
                                         .gap_1()
@@ -895,6 +903,8 @@ impl Render for SettingsView {
                             let border = cx.theme().border;
                             let secondary_bg = cx.theme().secondary;
                             let radius = cx.theme().radius;
+                            let radius_lg = cx.theme().radius_lg;
+                            let card_bg = cx.theme().muted.opacity(0.26);
                             let net_busy =
                                 state.network_loading || state.network_saving || state.ca_reloading;
                             let mode = state.proxy_mode;
@@ -961,36 +971,49 @@ impl Render for SettingsView {
                                 })
                                 .child(
                                     v_flex()
-                                        .gap_1()
+                                        .w_full()
+                                        .gap_2p5()
+                                        .p_3p5()
+                                        .rounded(radius_lg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(card_bg)
                                         .child(
-                                            div()
-                                                .text_sm()
-                                                .child(t!("network.proxy_mode").into_owned()),
-                                        )
-                                        .child(Select::new(&mode_select).disabled(net_busy))
-                                        .when(mode == ProxyMode::SystemEnv, |this| {
-                                            this.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .whitespace_normal()
-                                                    .child(
-                                                        t!("network.system_env_help").into_owned(),
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div().text_sm().font_semibold().child(
+                                                        t!("network.proxy_mode").into_owned(),
                                                     ),
-                                            )
-                                        })
-                                        .when(mode == ProxyMode::Direct, |this| {
+                                                )
+                                                .child(Select::new(&mode_select).disabled(net_busy))
+                                                .when(mode == ProxyMode::SystemEnv, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .whitespace_normal()
+                                                            .child(
+                                                                t!("network.system_env_help")
+                                                                    .into_owned(),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(mode == ProxyMode::Direct, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .whitespace_normal()
+                                                            .child(
+                                                                t!("network.direct_help")
+                                                                    .into_owned(),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                        .when(mode == ProxyMode::Manual, |this| {
                                             this.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .whitespace_normal()
-                                                    .child(t!("network.direct_help").into_owned()),
-                                            )
-                                        }),
-                                )
-                                .when(mode == ProxyMode::Manual, |this| {
-                                    this.child(
                                         v_flex()
                                             .gap_2()
                                             .p_2p5()
@@ -1114,10 +1137,17 @@ impl Render for SettingsView {
                                                     ),
                                             ),
                                     )
-                                })
+                                        }),
+                                )
                                 .child(
                                     v_flex()
-                                        .gap_2()
+                                        .w_full()
+                                        .gap_2p5()
+                                        .p_3p5()
+                                        .rounded(radius_lg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(card_bg)
                                         .child(
                                             h_flex()
                                                 .items_center()
@@ -1248,7 +1278,7 @@ impl Render for SettingsView {
                                             this.child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(cx.theme().warning_foreground)
+                                                    .text_color(cx.theme().warning)
                                                     .child(
                                                         t!("network.unsaved_changes").into_owned(),
                                                     ),
@@ -1291,6 +1321,8 @@ impl Render for SettingsView {
                             let border = cx.theme().border;
                             let secondary_bg = cx.theme().secondary;
                             let radius = cx.theme().radius;
+                            let radius_lg = cx.theme().radius_lg;
+                            let card_bg = cx.theme().muted.opacity(0.26);
                             let cfg_dir = state.config_dir.clone();
                             let logs_dir = cfg_dir.as_deref().map(logging::log_dir);
                             let log_file = cfg_dir
@@ -1316,6 +1348,11 @@ impl Render for SettingsView {
                             v_flex()
                                 .w_full()
                                 .gap_3()
+                                .p_3p5()
+                                .rounded(radius_lg)
+                                .border_1()
+                                .border_color(border)
+                                .bg(card_bg)
                                 .child(
                                     v_flex()
                                         .gap_1()

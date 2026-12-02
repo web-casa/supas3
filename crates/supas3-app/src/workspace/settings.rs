@@ -5,13 +5,13 @@ use crate::app_state::AppBackend;
 use crate::backend::default_config_dir;
 use crate::i18n;
 use crate::places::{Layout, Places};
-use crate::settings::{Appearance, Settings};
+use crate::settings::Settings;
 use crate::settings_view::{SettingsView, SettingsViewEvent};
 use crate::transfers_view::{TransfersDialog, TransfersDialogEvent};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::link::Link;
 use gpui_kit::component::notification::NotificationType;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Theme, ThemeMode, WindowExt as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use rust_i18n::t;
 
@@ -423,11 +423,7 @@ impl Workspace {
         });
     }
     pub(super) fn apply_appearance(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.settings.appearance {
-            Appearance::System => Theme::sync_system_appearance(Some(window), cx),
-            Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
-            Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
-        }
+        crate::theme::apply_appearance(self.settings.appearance, Some(window), cx);
     }
 
     pub(super) fn change_settings(

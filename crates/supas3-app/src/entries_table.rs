@@ -148,6 +148,48 @@ pub enum RowAction {
     DeleteBucket,
 }
 
+impl RowCommand {
+    /// Returns a menu icon matching this row command for context menus and keyboard sheets.
+    pub fn menu_icon(&self) -> Option<Icon> {
+        Some(match self {
+            Self::One(RowAction::Open, _, _) => Icon::new(IconName::FolderOpen),
+            Self::One(RowAction::OpenExternal, _, _) => Icon::new(IconName::ExternalLink),
+            Self::One(RowAction::Share, _, _) | Self::ShareMany(_) => Icon::new(IconName::Globe),
+            Self::One(RowAction::Versions, _, _) => Icon::new(IconName::Redo2),
+            Self::One(RowAction::RestoreArchive, _, _) => {
+                Icon::default().path("icons/snowflake.svg")
+            }
+            Self::One(RowAction::Properties, _, _) | Self::BatchProperties(_) => {
+                Icon::new(IconName::Info)
+            }
+            Self::One(RowAction::Sync, _, _) => Icon::default().path("icons/folder-sync.svg"),
+            Self::One(RowAction::StorageStats, _, _) => Icon::new(IconName::ChartPie),
+            Self::One(RowAction::MultipartUploads, _, _) => Icon::new(IconName::Inbox),
+            Self::One(RowAction::DeleteBucket, _, _) | Self::Delete(_) => {
+                Icon::new(IconName::Delete)
+            }
+            Self::One(RowAction::Rename, _, _) => return None,
+            Self::Copy(_) => Icon::new(IconName::ArrowRight),
+            Self::Move(_) => Icon::new(IconName::Replace),
+            Self::CopyAddresses { .. } => Icon::new(IconName::Copy),
+            Self::Sort(_)
+            | Self::LoadMore
+            | Self::SelectAllVisible(_)
+            | Self::ToggleMark(_)
+            | Self::EntriesDroppedInto { .. }
+            | Self::FilesDroppedInto { .. } => return None,
+        })
+    }
+
+    /// Whether this command permanently removes items or buckets.
+    pub fn is_danger(&self) -> bool {
+        matches!(
+            self,
+            Self::One(RowAction::DeleteBucket, _, _) | Self::Delete(_)
+        )
+    }
+}
+
 /// Carries a row command to the owning pane.
 pub type Commands = Rc<dyn Fn(RowCommand, &mut Window, &mut App)>;
 
@@ -1024,10 +1066,16 @@ impl TableDelegate for EntriesDelegate {
                 MenuEntry::Separator => menu.separator(),
                 MenuEntry::Item(label, command) => {
                     let commands = self.commands.clone();
-                    menu.item(
-                        PopupMenuItem::new(label)
-                            .on_click(move |_, window, cx| commands(command.clone(), window, cx)),
-                    )
+                    let mut item = PopupMenuItem::new(label);
+                    if let Some(icon) = command.menu_icon() {
+                        item = item.icon(icon);
+                    }
+                    if command.is_danger() {
+                        item = item.danger();
+                    }
+                    menu.item(item.on_click(move |_, window, cx| {
+                        commands(command.clone(), window, cx);
+                    }))
                 }
             };
         }
@@ -1074,19 +1122,15 @@ impl TableDelegate for EntriesDelegate {
                 )
                 .into_any_element(),
             NAME => {
-                let icon = match entry.kind {
-                    EntryKind::Bucket => IconName::HardDrive,
-                    EntryKind::Folder => IconName::Folder,
-                    EntryKind::File => IconName::File,
+                let (icon, icon_color) = match entry.kind {
+                    EntryKind::Bucket => (IconName::HardDrive, cx.theme().info),
+                    EntryKind::Folder => (IconName::Folder, cx.theme().primary),
+                    EntryKind::File => (IconName::File, cx.theme().muted_foreground),
                 };
                 h_flex()
                     .gap_2()
                     .min_w_0()
-                    .child(
-                        Icon::new(icon)
-                            .small()
-                            .text_color(cx.theme().muted_foreground),
-                    )
+                    .child(Icon::new(icon).small().text_color(icon_color))
                     .child(div().truncate().child(entry.name.clone()))
                     .into_any_element()
             }

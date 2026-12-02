@@ -587,95 +587,139 @@ impl Render for SyncView {
             t!("sync.agree_replace", count = counts.replaced()).into_owned()
         };
 
+        let border = cx.theme().border;
+        let radius_lg = cx.theme().radius_lg;
+        let card_bg = cx.theme().muted.opacity(0.26);
+        let mono = cx.theme().mono_font_family.clone();
+
         v_flex()
             .w_full()
             .gap_3()
-            .child(h_flex().gap_2().items_center().child(direction_badge))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_sm()
-                    .child(
-                        div()
-                            .w(rems(4.))
-                            .flex_shrink_0()
-                            .text_color(muted)
-                            .child(t!("sync.from").into_owned()),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(from_value)),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_sm()
-                    .child(
-                        div()
-                            .w(rems(4.))
-                            .flex_shrink_0()
-                            .text_color(muted)
-                            .child(t!("sync.to").into_owned()),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(to_value))
-                    .when(is_download, |this| {
-                        this.child(
-                            Button::new("change-local-target")
-                                .outline()
-                                .xsmall()
-                                .label(t!("sync.change_folder_ellipsis").into_owned())
-                                .disabled(busy)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.choose_local_target(window, cx);
-                                })),
-                        )
-                    }),
-            )
-            .child(div().text_xs().text_color(muted).child(one_way_note))
-            .child(
-                Checkbox::new("skip-existing")
-                    .label(skip_existing_label)
-                    .checked(self.skip_existing)
-                    .disabled(busy)
-                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
-                        view.skip_existing = *checked;
-                        view.compare(cx);
-                    })),
-            )
             .child(
                 v_flex()
-                    .gap_2()
+                    .w_full()
+                    .gap_2p5()
+                    .p_3()
+                    .rounded(radius_lg)
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
                     .child(
                         h_flex()
                             .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(direction_badge)
+                            .child(div().text_xs().text_color(muted).child(one_way_note)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
                             .child(
                                 div()
                                     .w(rems(4.))
                                     .flex_shrink_0()
-                                    .text_sm()
                                     .text_color(muted)
-                                    .child(t!("sync.include").into_owned()),
+                                    .child(t!("sync.from").into_owned()),
                             )
                             .child(
-                                div().flex_1().child(
-                                    Input::new(&self.include).small().disabled(self.starting),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .truncate()
+                                    .child(from_value),
                             ),
                     )
                     .child(
                         h_flex()
                             .gap_2()
+                            .items_center()
+                            .text_sm()
                             .child(
                                 div()
                                     .w(rems(4.))
                                     .flex_shrink_0()
-                                    .text_sm()
                                     .text_color(muted)
-                                    .child(t!("sync.exclude").into_owned()),
+                                    .child(t!("sync.to").into_owned()),
                             )
                             .child(
-                                div().flex_1().child(
-                                    Input::new(&self.exclude).small().disabled(self.starting),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .truncate()
+                                    .child(to_value),
+                            )
+                            .when(is_download, |this| {
+                                this.child(
+                                    Button::new("change-local-target")
+                                        .outline()
+                                        .xsmall()
+                                        .label(t!("sync.change_folder_ellipsis").into_owned())
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.choose_local_target(window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .p_3()
+                    .rounded(radius_lg)
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .child(
+                        Checkbox::new("skip-existing")
+                            .label(skip_existing_label)
+                            .checked(self.skip_existing)
+                            .disabled(busy)
+                            .on_change(cx.listener(|view, checked: &bool, _, cx| {
+                                view.skip_existing = *checked;
+                                view.compare(cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(t!("sync.include").into_owned()),
+                                    )
+                                    .child(
+                                        Input::new(&self.include).small().disabled(self.starting),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(t!("sync.exclude").into_owned()),
+                                    )
+                                    .child(
+                                        Input::new(&self.exclude).small().disabled(self.starting),
+                                    ),
                             ),
                     )
                     .child(
@@ -754,7 +798,7 @@ impl Render for SyncView {
                     )
                     .child(
                         Button::new("cancel-sync")
-                            .outline()
+                            .ghost()
                             .label(t!("action.cancel").into_owned())
                             .disabled(self.starting)
                             .on_click(cx.listener(|view, _, window, cx| {

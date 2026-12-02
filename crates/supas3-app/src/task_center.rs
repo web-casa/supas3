@@ -598,8 +598,9 @@ impl TaskCenter {
             .flex_shrink_0()
             .px_2()
             .gap_2()
+            .bg(cx.theme().status_bar)
             .when(!self.expanded, |this| {
-                this.border_t_1().border_color(cx.theme().border)
+                this.border_t_1().border_color(cx.theme().status_bar_border)
             })
             .child(
                 Button::new("toggle-tasks")

@@ -157,7 +157,7 @@ impl Pane {
         }
     }
 
-    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
         if matches!(tab.listing.state(), LoadState::MissingCredentials(_)) {
             if let Some(profile_id) = tab.history.current().profile_id() {

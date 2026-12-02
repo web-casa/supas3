@@ -246,6 +246,7 @@ impl Pane {
             .gap_1()
             .px_2()
             .py_1()
+            .bg(cx.theme().background)
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
