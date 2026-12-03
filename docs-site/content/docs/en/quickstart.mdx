@@ -1,0 +1,43 @@
+---
+title: Quickstart
+description: Connect your first object storage account, navigate the dual-pane workbench, and run your first verified transfer in five minutes.
+---
+
+Once [supaS3 is installed](/docs/installation), you can connect a storage service and move files between local disk and cloud buckets in a few steps.
+
+## 1. Add a Storage Connection
+
+1. Click **+ Add connection…** at the bottom of the left sidebar (or press `Cmd+K` / `Ctrl+K` and choose **New Connection**).
+2. Select your storage service preset:
+   - **Alibaba Cloud OSS**
+   - **Tencent Cloud COS**
+   - **Cloudflare R2**
+   - **IDrive e2**
+   - **MinIO**
+   - **Amazon S3**
+   - **Huawei Cloud OBS** or **Generic S3-compatible**
+3. Fill in the connection name, region or endpoint, and credentials (typed Access Key / Secret Key, environment variables, or local AWS CLI profile for Amazon S3).
+4. Optional: Set a **Default bucket** and **Default prefix**—essential when using bucket-scoped IAM or R2 tokens that do not grant `s3:ListAllMyBuckets` (`ListBuckets`).
+5. Click **Test connection** to verify connectivity before saving. Secret keys are stored directly in your operating system's credential store.
+
+## 2. Open Locations Side by Side
+
+- Click your saved connection in the sidebar to open it in the active pane.
+- Click the opposite pane's header or path bar to keep **Home** (your local filesystem) or a second cloud connection open alongside it.
+- Open additional tabs in either pane with `+` or `Cmd+T` / `Ctrl+T`.
+
+## 3. Upload, Download, Copy, or Move
+
+You have three ways to transfer items between the two panes:
+
+- **Toolbar actions**: Select files or folders in one pane and click **Transfer** (or **Upload…** to pick local files from a system dialog).
+- **Drag and drop**: Drag selected rows—or files from Finder / Explorer—onto the other pane, or drop them **directly onto a specific folder or bucket row**. Hold `Command` on macOS (`Shift` on Windows/Linux) while dragging to **Move** instead of Copy.
+- **Context / keyboard menu**: Right-click any selection (or press the row action shortcut) and choose **Copy to other side** or **Move to other side**.
+
+When a destination name already exists, supaS3 never overwrites silently: you choose **Skip**, **Keep both**, or **Replace** (verified against the seen ETag where supported).
+
+## 4. Monitor Progress & Inspect Objects
+
+- Expand the **Transfers** bar at the bottom of the window (drag its top edge to resize) to inspect throughput, pause or resume large transfers, or retry interrupted items.
+- Click **Details** in the top bar to inspect the selected object's ETag, `Content-Type`, storage class, S3 tags, ACL, Object Lock status, or generate a presigned download URL.
+- Press `Cmd+K` / `Ctrl+K` anytime to jump between connections, recent prefixes, **Scheduled Jobs**, **Storage Usage Analytics**, and **Settings**.

@@ -1,0 +1,59 @@
+---
+title: Workbench, Previews & Shortcuts
+description: Master the dual-pane Graphite Dark interface, multi-selection, row drag-and-drop, instant client filters, code editor, media previews, and keyboard shortcuts.
+---
+
+`supaS3 v0.11.0` introduces the **Graphite Dark + Vibrant Orange** default appearance alongside **Minimal Light** and **System** appearance tracking, designed to keep visual focus on your paths, object keys, and transfer telemetry.
+
+![Command Palette open over the dual-pane workbench](/screenshots/command-palette.png)
+
+## Navigation & Selection
+
+### Tabs & Breadcrumbs
+- Each pane maintains independent tabs (`Cmd+T` / `Ctrl+T` to open, middle-click or `×` to close).
+- Deep bucket prefixes keep the root, parent, and active folder visible in the breadcrumb bar while collapsing intermediate folders into an interactive **`…`** dropdown menu for one-click upward jumps.
+- Click **Go to…** or press `Cmd+L` / `Ctrl+L` to type or paste an exact local path, bucket prefix, or `s3://bucket/prefix` URI.
+
+### Desktop Multi-Selection
+File tables implement native desktop selection semantics—and **preserve your selection by stable item identity** across refreshes, sorts, client filters, and incremental pagination:
+
+| Input | Behavior |
+|---|---|
+| `Click` | Select single row and move focus |
+| `Cmd+Click` / `Ctrl+Click` | Toggle row in selection with clean focus relocation |
+| `Shift+Click` / `Shift+Up/Down` | Extend or shrink contiguous range selection |
+| `Cmd+A` / `Ctrl+A` | Select all visible rows in the focused pane (never intercepts text inputs) |
+| `Right-Click` | Preserves existing multi-selection when right-clicking a selected row; switches selection when right-clicking an unselected row |
+
+### Row-Level Drag-and-Drop
+Drag internal rows or files from your OS file manager either onto the pane background (transfers into the pane's current directory/prefix) or **directly onto a folder or bucket row** (highlighted on hover, dispatched once without triggering parent-pane drop). Hold `Command` (macOS) or `Shift` (Windows/Linux) to **Move** instead of Copy.
+
+## Filtering, Prefix Search & Sorting
+
+- **Inline row filter**: Filter currently loaded rows instantly in the active pane.
+- **Bucket prefix search (`Cmd+Shift+F` / `Ctrl+Shift+F`)**: Search below any bucket prefix and narrow results client-side by **file category**, **custom extension**, **minimum size threshold**, and **storage class**, with timezone-accurate modified-date sorting and direct row actions.
+
+## Built-In Previews & `syntect` Code Editor
+
+| Format | Built-In Capability |
+|---|---|
+| **Text, Code & JSON (`<= 8 MiB`)** | Opens in a tab with pure-Rust `syntect` syntax highlighting, line numbers, indent guides, code folding, and in-editor search (`Cmd/Ctrl+F`, `Esc` closes search before modals). Files `> 512 KiB` or with lines `> 4 KiB` automatically fall back to plain-text rendering so minified bundles never stall the UI. |
+| **SVG (`<= 8 MiB`)** | Segmented **Preview / Source** mode with pre-raster complexity checks (`<= 2 MiB` raster preview cap) and live source editing/saving. |
+| **Images (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `ICO`)** | Zoomable native preview; animated GIFs are bounded at `120` frames and `64M` cumulative pixels (gracefully showing a static first frame with a notice if exceeded). |
+| **PDF, Audio & Video** | `.pdf`, `.mp4`, `.mov`, `.m4v`, `.mkv`, `.webm`, `.mp3`, `.wav`, `.flac`, `.m4a`, `.ogg`, `.opus` read at most `64 KiB` head + `64 KiB` tail via conditional `Range` requests to display format, duration, resolution, codec, or page count without downloading large media files. |
+| **Open with System App (`<= 64 MiB`)** | Local files reject symlinks and open directly; remote objects stream into a `0700` private cache as `0444` read-only randomized files (cleaned automatically after 24 hours, or manually in **Settings**). |
+
+> Closing a tab, closing the window (`Cmd/Ctrl+W`), or quitting (`Cmd/Ctrl+Q`) prompts before discarding unsaved editor changes.
+
+## Keyboard Shortcuts Reference
+
+| Action | macOS | Windows / Linux |
+|---|---|---|
+| Open Command Palette | `⌘K` | `Ctrl+K` |
+| New Tab in Active Pane | `⌘T` | `Ctrl+T` |
+| Focus Location / Path Bar | `⌘L` | `Ctrl+L` |
+| Prefix Search in Bucket | `⌘⇧F` | `Ctrl+Shift+F` |
+| Open Settings | `⌘,` | `Ctrl+,` |
+| Select All Rows in Focused Pane | `⌘A` | `Ctrl+A` |
+| Find Inside Code / Policy Editor | `⌘F` | `Ctrl+F` |
+| Close Window / Quit | `⌘W` / `⌘Q` | `Ctrl+W` / `Ctrl+Q` |

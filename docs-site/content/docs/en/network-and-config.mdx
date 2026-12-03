@@ -1,0 +1,46 @@
+---
+title: Proxy, TLS CA & Config Portability
+description: Configure enterprise HTTP/HTTPS proxies, custom root CA PEM bundles, sanitized configuration export, two-phase approval import, and missing-credential recovery.
+---
+
+Enterprise storage environments frequently sit behind authenticated forward proxies or private TLS certificate authorities, and teams often need to move connection definitions across workstations without exposing secrets.
+
+## Global Proxy & Custom TLS Root CAs
+
+Open **Settings → Network & TLS** (`Cmd+,` / `Ctrl+,`) to configure how S3 API traffic reaches storage endpoints:
+
+### Proxy Modes
+- **Direct**: Connects directly to endpoints, ignoring proxy environment variables.
+- **System environment variables**: Respects `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` from the launch environment.
+- **Manual HTTP/HTTPS Proxy**: Specify proxy URL (`http://` or `https://`), optional `NO_PROXY` bypass list (domains, CIDRs, wildcards), and optional proxy username/password. Proxy passwords are stored in the OS keychain—isolated per configuration directory—and cleared automatically if you change proxy usernames or switch back to Direct mode.
+
+### Custom Root CA Bundles (PEM)
+- Point supaS3 to a `.pem` / `.crt` bundle containing one or more enterprise or self-signed root CA certificates (for internal MinIO, Ceph, or TLS-inspecting gateways).
+- **Additive trust**: Platform native root certificates remain enabled alongside your custom PEM bundle, so public cloud connections (OSS, COS, R2, S3) keep working simultaneously.
+- **Zero-TOCTOU & live rotation**: Certificates are validated in memory once before activation, re-read before connection tests so rotated CAs take effect without restarting, and bump a monotonic `network_revision` that immediately evicts warm cached S3 clients.
+
+### SSRF Isolation for Web URL Imports
+When importing an object into a bucket from an external HTTP/HTTPS URL, `transfer::web` deliberately **never** uses your custom S3 proxy or custom enterprise CA bundle, preserving strict SSRF isolation against internal networks.
+
+## Sanitized Configuration Export & Two-Phase Import
+
+From the sidebar overflow menu, you can export and import portable configuration bundles (`version: 1` JSON, bounded at `4 MiB`).
+
+### What is (and is never) exported
+- **Included**: Connection names, service presets, endpoints, regions, addressing/listing flags, default buckets/prefixes, and saved scheduled sync job definitions.
+- **Strictly excluded**: Secret Access Keys, session tokens, proxy passwords, internal keychain references (`secret_ref`), and internal profile UUIDs.
+- **Optional**: Check **Omit Access Key IDs** during export if sharing a template across team members who use individual IAM keys.
+
+### Two-Phase Approval Import
+Importing a bundle never mutates your workspace immediately:
+1. **Validation & 15-minute review session**: The bundle is read via bounded regular-file I/O (rejecting symlinks/FIFOs/devices) with strict `deny_unknown_fields` parsing and safe endpoint URL checks.
+2. **Per-connection conflict resolution**: Choose **Skip**, **Keep both**, or **Overwrite** for colliding names. Overwrite is blocked if unsaved editors, active transfers, or running jobs depend on that connection, and **refuses to reuse an existing secret key** if the endpoint URL, credential mode, or Access Key ID changed.
+3. **Explicit local folder approval**: Every imported scheduled sync job must have its local folder explicitly reviewed and bound to its verified non-symlink `FolderIdentity` on the target machine, and always imports **paused** (`enabled = false`).
+
+## Missing-Credentials Recovery (`credentials_missing`)
+
+Connections imported without secrets—or whose keychain entry was removed—enter the authoritative **`credentials_missing`** state:
+
+- **Sidebar & Jobs**: Marked with a warning indicator and disabled run/enable toggles.
+- **File panes**: Opening the connection displays a clean recovery card with an **Enter credentials…** button rather than firing doomed network requests or leaving stale file rows visible.
+- **Metadata-safe editing**: You can still rename the connection or adjust its default bucket/prefix while credentials remain missing; entering the secret key immediately restores connectivity.

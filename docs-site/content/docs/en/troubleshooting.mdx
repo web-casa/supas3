@@ -1,0 +1,46 @@
+---
+title: Diagnostics & Troubleshooting
+description: Inspect sanitized rolling logs, copy diagnostic summaries, and resolve common S3 permission, endpoint, TLS, and desktop platform issues.
+---
+
+When a connection test, transfer, or bucket configuration call fails, supaS3 surfaces structured provider error codes alongside copyable, credential-redacted diagnostics.
+
+## Sanitized Rolling Logs & Diagnostics
+
+Open **Settings → Diagnostics** (`Cmd+,` / `Ctrl+,`):
+
+- **Rolling log files**: supaS3 writes lock-free rolling logs (`5 MiB × 3` files, created with `0600` owner-only permissions on Unix) plus an atomic `panic.log` crash capture if an unexpected panic ever occurs.
+- **Automatic secret redaction**: Authorization headers, presigned query signatures (`X-Amz-Signature`, `X-Amz-Security-Token`), secret keys, and proxy credentials are scrubbed before reaching disk.
+- **Copy Diagnostics**: Click **Copy diagnostic summary** to copy your app version, OS/architecture, active network mode, and recent redacted error context for bug reports.
+
+## Common Storage & Network Errors
+
+### `403 AccessDenied` immediately after connecting
+Your IAM policy or R2/OSS/COS token likely permits access to a single bucket (`s3:ListBucket` on `arn:aws:s3:::my-bucket`) without granting account-wide `s3:ListAllMyBuckets`.
+- **Fix**: Edit the connection and fill in **Default bucket** (and optional **Default prefix**) so supaS3 opens that bucket directly instead of listing all buckets.
+
+### Alibaba Cloud OSS `PublicEndpointForbidden`
+Alibaba Cloud accounts that activated OSS after **20 March 2025** are blocked from accessing mainland China buckets over default `*.aliyuncs.com` public endpoints without a custom domain bound to the bucket.
+- **Fix**: Bind a custom domain in the OSS console and enable **Experimental: Bucket-bound custom domain** in the OSS connection form, or connect from within the matching Alibaba Cloud VPC internal endpoint.
+
+### Alibaba Cloud OSS / Tencent Cloud COS `403 SecondLevelDomainForbidden` or `PathStyleDomainForbidden`
+You connected to OSS or COS using the **Generic S3-compatible** preset (which defaults to path-style addressing).
+- **Fix**: Switch the connection's service preset to **Alibaba Cloud OSS** or **Tencent Cloud COS**, which enforces virtual-hosted addressing and native atomic overwrite headers.
+
+### `MissingCredentials` warning badge on a connection
+Shown after importing a sanitized configuration bundle or if the OS keychain entry was deleted.
+- **Fix**: Click **Enter credentials…** in the pane recovery card or sidebar menu to store the secret key in your OS keychain.
+
+### `ArchiveBlocked` when downloading, previewing, or copying
+The object is stored in an un-restored archive tier (`GLACIER`, `DEEP_ARCHIVE`, Cold Archive).
+- **Fix**: Right-click the object (or open **Details**) → **Restore from archive…**, choose retention days and retrieval tier, and wait for restoration to finish (`Ongoing restore` → `Restored until …`).
+
+### TLS Handshake / Certificate Verification Failure on Internal Endpoints
+Your internal MinIO/Ceph gateway uses a private enterprise CA or self-signed root certificate.
+- **Fix**: Open **Settings → Network & TLS**, select your root CA `.pem` bundle under **Custom Root CA**, and click **Test connection** again.
+
+## Platform-Specific Questions
+
+- **Linux window fails to open in a headless or VM session**: Install a Vulkan driver (`sudo apt install mesa-vulkan-drivers` provides `llvmpipe` software Vulkan when no hardware GPU is attached).
+- **Linux forgets typed secret keys after restart**: Start or install a D-Bus Secret Service provider (`gnome-keyring` or `kwalletmanager`) so secrets persist across sessions.
+- **Windows SmartScreen prompt on setup**: Verify the installer against `SHA256SUMS.txt` (see [Installation & Verification](/docs/installation)), then choose **More info → Run anyway**.

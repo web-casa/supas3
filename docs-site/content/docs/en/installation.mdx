@@ -1,0 +1,88 @@
+---
+title: Installation & Verification
+description: Install supaS3 on macOS (Apple Silicon & Intel), Windows (x64 & ARM64), or Linux (x64 & ARM64), and verify SHA-256 checksums and code signatures.
+---
+
+Official binaries for all six target platforms are built reproducibly on GitHub Actions and published on the [GitHub Releases](https://github.com/web-casa/supas3/releases) page alongside a `SHA256SUMS.txt` manifest.
+
+## Package Matrix
+
+| Platform | Architecture | Recommended Package | Additional Formats |
+|---|---|---|---|
+| **macOS** | Apple Silicon (`arm64`) | `supas3-<version>-macos-arm64.dmg` | — |
+| **macOS** | Intel (`x86_64`) | `supas3-<version>-macos-x64.dmg` | — |
+| **Windows** | 64-bit (`x64`) | `supas3-<version>-windows-x64-setup.exe` | `supas3-<version>-windows-x64.zip` |
+| **Windows** | ARM64 (`aarch64`) | `supas3-<version>-windows-arm64-setup.exe` | `supas3-<version>-windows-arm64.zip` |
+| **Linux** | 64-bit (`x86_64`) | `supas3_<version>_amd64.deb` / `.rpm` | `.AppImage`, `.tar.gz` |
+| **Linux** | ARM64 (`aarch64`) | `supas3_<version>_arm64.deb` / `.rpm` | `.AppImage`, `.tar.gz` |
+
+## Platform Notes
+
+### macOS (13 Ventura or later)
+1. Download `supas3-<version>-macos-arm64.dmg` (M1/M2/M3/M4 Macs) or `supas3-<version>-macos-x64.dmg` (Intel Macs).
+2. Both disk images and the enclosed `supaS3.app` bundle are signed with an **Apple Developer ID Application** certificate, notarized by Apple, and stapled with a notarization ticket.
+3. Open the `.dmg` and drag **supaS3** into **Applications**.
+
+You can verify the Gatekeeper signature locally in Terminal:
+
+```sh
+spctl --assess --type execute --verbose=4 /Applications/supaS3.app
+```
+
+### Windows (Windows 10 / 11)
+- **Self-contained runtime**: Windows binaries are linked with the **Hybrid CRT**, so clean Windows 10 and Windows 11 installations run immediately without needing `VCRUNTIME140.dll` or the Microsoft Visual C++ Redistributable pre-installed.
+- **Per-user installer**: `supas3-<version>-windows-<arch>-setup.exe` installs into your user profile without requiring Administrator elevation.
+- **SmartScreen notice**: Windows binaries are not Authenticode-signed yet; if Windows Defender SmartScreen shows an unrecognized-app prompt, click **More info → Run anyway** after verifying the SHA-256 checksum below.
+- **Portable archive**: Extract `supas3-<version>-windows-<arch>.zip` anywhere to run without installation.
+
+### Linux (Ubuntu 22.04+, Debian 12+, Fedora 40+)
+All Linux release artifacts are compiled against a strict **`glibc 2.35` compatibility baseline** (verified in CI via `readelf --version-info`).
+
+- **Debian / Ubuntu**:
+  ```sh
+  sudo apt install ./supas3_<version>_amd64.deb
+  ```
+- **Fedora / RHEL / openSUSE**:
+  ```sh
+  sudo dnf install ./supas3-<version>-1.x86_64.rpm
+  ```
+- **AppImage**:
+  ```sh
+  chmod +x supas3-<version>-linux-x64.AppImage
+  ./supas3-<version>-linux-x64.AppImage
+  ```
+
+**Graphics & Keychain prerequisites on Linux**:
+- GPUI renders through **Vulkan**. On desktops without a discrete GPU or inside virtual machines, install Mesa's Vulkan driver (`sudo apt install mesa-vulkan-drivers` on Debian/Ubuntu).
+- Credentials are stored via the D-Bus **Secret Service** API (GNOME Keyring or KWallet). If no Secret Service daemon is running, typed secret keys are held in memory for the current session only.
+
+## Verifying Checksums
+
+Every release includes `SHA256SUMS.txt`. Always verify downloaded packages before running:
+
+```sh
+# macOS / Linux
+curl -sLO https://github.com/web-casa/supas3/releases/latest/download/SHA256SUMS.txt
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+```
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\supas3-0.11.0-windows-x64-setup.exe -Algorithm SHA256
+```
+
+## Building from Source
+
+supaS3 pins its Rust compiler in `rust-toolchain.toml` (installed automatically by `rustup`).
+
+```sh
+git clone https://github.com/web-casa/supas3.git
+cd supas3
+
+# Debian / Ubuntu build dependencies
+sudo apt-get install gcc g++ clang pkg-config libfontconfig-dev libwayland-dev \
+  libxkbcommon-x11-dev libx11-xcb-dev libdbus-1-dev libvulkan1
+
+cargo run --release -p supas3-app
+cargo test --workspace --locked
+```

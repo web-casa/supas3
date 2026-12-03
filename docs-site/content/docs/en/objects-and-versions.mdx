@@ -1,0 +1,41 @@
+---
+title: Versions, Diff, Restore & Batch Actions
+description: Inspect object version history, run Split or Unified text diffs, restore Glacier/Archive objects, and batch-update tags, metadata, or presigned URLs.
+---
+
+Beyond everyday file transfers, supaS3 provides deep per-object and batch lifecycle workflows from the **Details** inspector and file context menu.
+
+![Object details and governance inspector](/screenshots/details-dark.png)
+
+## Object Version History & Text Diff
+
+On buckets with S3 Versioning enabled (or suspended with historical versions):
+
+- **Version Inspector**: View every object version and Delete Marker in chronological order, download any specific `versionId`, revert to an earlier version (or undelete from a Delete Marker), or permanently delete a pinned version.
+- **Object Version Text Diff**:
+  - Compare any historical data version against the current version in one click, or select any two data versions (`<= 2 MiB` UTF-8 text, verified against `Content-Length` within a 60-second bounded stream; Delete Markers and archived versions short-circuit immediately).
+  - Switch between **Split** and **Unified** diff layouts, **Swap A ↔ B**, jump across hunks with **Next / Previous change**, and toggle `CRLF` / UTF-8 BOM normalization.
+  - Guarded by `20,000`-line and `500 ms` Myers diff budgets plus pure-ASCII synthetic headers so large or adversarial keys never freeze rendering.
+
+## Archive Object Restoration (`RestoreObject`)
+
+Objects stored in cold archive tiers (`GLACIER`, `DEEP_ARCHIVE`, Intelligent-Tiering archive tiers, OSS Archive/Cold Archive, COS Archive/Deep Archive, OBS Cold) cannot be read directly until restored:
+
+- **Unified `ArchiveState` Detection**: The Details panel, context menu, and Version History clearly distinguish frozen archives, ongoing restores (`RestoreAlreadyInProgress`), and active temporary copies with expiry timestamps.
+- **Provider-Aware Pre-Validation**: Validates retention days and retrieval speed tiers (`Expedited`, `Standard`, `Bulk`) per provider before issuing `RestoreObject`, injecting `Content-MD5` automatically on custom endpoints.
+- **Structured `ArchiveBlocked` Guard**: Attempting to download, preview, edit, copy, or move an unrestored archived object stops immediately with a clear `ArchiveBlocked` prompt rather than wasting automatic retry attempts.
+
+> **Verification note:** Standard S3 and Intelligent-Tiering restore flows are verified via HTTP protocol tests; Alibaba Cloud OSS, Tencent Cloud COS, and Huawei Cloud OBS `RestoreObject` XML dialects are implemented from official provider documentation and verified via scripted HTTP tests, and have not yet been live-tested against real cloud archive buckets.
+
+## Batch Operations (Up to 1,000 Objects)
+
+Select up to **1,000 remote objects** and right-click to run cancellable batch tasks in the Task Center:
+
+### Batch Presigned Download Links
+- Generates presigned `GET` URLs using a single credential snapshot, single bucket-region lookup, and unified signing timestamp.
+- Supports 1-hour, 24-hour, or 7-day expirations (with explicit notices when temporary STS/SSO credentials expire sooner).
+- Copy as **URLs only** or **Key + URL**, export raw `.txt`, or export **formula-neutralized `.csv`** safe for Excel and Google Sheets.
+
+### Batch Tags, Storage Class & Metadata Updates
+- **S3 Object Tags (`Merge` / `Remove` / `Replace`)**: Updates up to 10 key-value tags per object directly via `?tagging` without copying object bytes, enforcing AWS `aws:` prefix and Unicode length rules.
+- **Properties (`Content-Type`, Storage Class, User Metadata)**: Preserves existing headers, ACLs, tags, encryption, and protected provider metadata fail-closed, reporting monotonic progress and expandable per-object failure diagnostics.

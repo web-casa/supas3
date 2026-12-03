@@ -1,0 +1,44 @@
+---
+title: 存储桶安全、Object Lock 合规锁与用量分析
+description: 配置存储桶默认加密、Public Access Block、S3 Object Lock (WORM) 合规保留与法律保留、CORS、生命周期、残留分片清理及存储用量统计。
+---
+
+无论通过账户级连接浏览，还是通过单桶受限令牌或 `BucketDomain` 直连单个存储桶，均可从存储桶工具栏、侧边栏菜单或右侧**详情**面板打开完整的存储桶安全治理与容量分析工具。
+
+## 存储桶默认加密与阻止公共访问
+
+- **默认服务端加密（`?encryption`）**：查看、配置或清除存储桶默认加密规则，支持 **`SSE-S3`（`AES256`）**、**`SSE-KMS`（`aws:kms`）** 与 **`DSSE-KMS`（`aws:kms:dsse`）**、可选 KMS 密钥 ID/ARN 以及 S3 Bucket Key 开关。
+- **阻止公共访问（`?publicAccessBlock`）**：查看或配置全部四项标准 S3 Public Access Block 开关，提供一键**阻止全部公共访问**快捷预设；当放宽已有保护项时会强制弹出二次确认提示。
+
+## S3 Object Lock（WORM 合规锁）与法律保留
+
+supaS3 在支持标准 S3 Object Lock 的服务端（如 Amazon S3 与 MinIO）上提供完整的“一次写入、多次读取（WORM）”合规锁管理：
+
+- **建桶开启与默认保留规则（`?object-lock`）**：新建存储桶时可勾选开启 Object Lock，也可在已开启版本控制的存储桶上启用并配置默认 **`GOVERNANCE`（治理模式）** 或 **`COMPLIANCE`（合规模式）** 保留期限（按天或按年）。
+- **版本级保留期管理（`?retention`）**：精确到固定 `versionId` 查看与更新保留截止时间（完整保留亚秒级 RFC 3339 时间戳）。底层严格分离 `Set`（设置）与 `Clear`（清除）两条路径：`Set` 绝不发出空 `<Retention/>`，而 `Clear` 强制附带 `x-amz-bypass-governance-retention: true` 并拒绝清除 `COMPLIANCE` 锁定版本。
+- **独立法律保留（`?legal-hold`）**：按对象版本独立开启（`ON`）或关闭（`OFF`）诉讼法律保留；在执行原地文本编辑保存或元数据更新时自动附带 `Content-MD5` 并保护活跃锁头。
+
+## 存储桶策略、CORS 跨域与生命周期规则
+
+- **存储桶策略（Bucket Policy）**：在内置 `syntect` 高亮 JSON 编辑器中查看、编辑或删除策略文档（兼容标准 IAM 策略及腾讯云 COS `"version": "2.0"` `qcs::cam::` 语法）。
+- **CORS 与生命周期（`?cors`、`?lifecycle`）**：提供结构化规则摘要预览、一键常用模板与严格无损 JSON 编辑模式（`deny_unknown_fields`）。
+
+### 无损 XML 安全降级与并发冲突恢复
+在允许修改任何 XML 存储桶配置子资源（`?encryption`、`?object-lock`、`?cors`、`?lifecycle`）前，supaS3 都会先核验原始 HTTP 响应 XML 与头部：
+- 若服务端返回未识别的厂商扩展标签（如 `<BlockedEncryptionTypes>`、`<DefaultEventHold>` 或 `<EventHold>`）、重复单例节点或未知枚举值，界面会**自动降级为只读原始 XML 检视模式**（仍可复制），绝不在保存时静默抹除扩展字段。
+- 所有写入经 `KeyedWriteLocks` 串行化，并发变更冲突时提供一键**从服务端重新加载最新配置**恢复能力。
+
+## 未完成分片上传（MPU）清理器
+
+异常中断的第三方分片上传会长期占用存储计费空间。在任意存储桶或目录前缀打开**未完成分片上传管理**即可：
+- 受限分页并解码（`encoding-type=url`）残留上传任务、查看已上传分片明细（`ListParts`）、一键勾选**超过 7 天的残留任务**并批量中止。
+- **零误杀活跃续传保护**：通过原子级 `ActiveUploadRegistry` 引用计数与中止前实时二次复检，确保 supaS3 当前活跃运行中及已暂停待续传的分片上传任务**绝对不会**被误中止。
+
+## 存储用量统计（Storage Usage Analytics）
+
+对任意存储桶或子前缀运行**存储用量分析**，即可实时统计：
+- 对象总数与总字节容量
+- 按存储类别（`STANDARD`、`IA`、`GLACIER` 等）细分的容量与数量占比
+- **前 20 最大对象排行榜**（支持一键在文件面板中定位打开所在目录）
+
+扫描全程保持 **O(1) 恒定内存占用**，即使面对海量对象前缀也可随时毫秒级取消。

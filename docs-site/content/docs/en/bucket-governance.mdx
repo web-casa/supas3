@@ -1,0 +1,44 @@
+---
+title: Bucket Security, Object Lock & Analytics
+description: Configure default encryption, Public Access Block, S3 Object Lock (WORM), CORS, Lifecycle rules, orphaned multipart cleanup, and O(1) storage analytics.
+---
+
+Bucket-level security, compliance, and capacity tools are accessible from the bucket toolbar, sidebar context menu, and the **Details** inspector—including when connected via a single-bucket token or `BucketDomain` endpoint.
+
+## Bucket Default Encryption & Public Access Block
+
+- **Default Encryption (`?encryption`)**: Inspect, configure, or clear server-side encryption rules supporting **`SSE-S3` (`AES256`)**, **`SSE-KMS` (`aws:kms`)**, and **`DSSE-KMS` (`aws:kms:dsse`)**, optional KMS Key ID/ARN, and S3 Bucket Key toggles.
+- **Public Access Block (`?publicAccessBlock`)**: Inspect or toggle all four S3 Public Access Block flags (`BlockPublicAcls`, `IgnorePublicAcls`, `BlockPublicPolicy`, `RestrictPublicBuckets`), with a one-click **Block All Public Access** preset and an explicit confirmation step whenever relaxing an existing protection.
+
+## S3 Object Lock (WORM) & Legal Hold
+
+supaS3 supports immutable Write-Once-Read-Many (WORM) compliance workflows on Amazon S3 and S3-compatible servers such as MinIO:
+
+- **Bucket Creation & Configuration (`?object-lock`)**: Enable Object Lock when creating a new bucket, enable it on existing versioned buckets where supported, and configure default **`GOVERNANCE`** or **`COMPLIANCE`** retention periods (`Days` or `Years`).
+- **Pinned-Version Retention (`?retention`)**: Inspect subsecond RFC 3339 `RetainUntilDate` timestamps and update object retention on specific `versionId`s. `Set` and `Clear` operations are strictly separated in code: `Set` never emits an empty `<Retention/>` payload, while `Clear` explicitly requires `BypassGovernanceRetention` and refuses `COMPLIANCE`-locked versions.
+- **Independent Legal Hold (`?legal-hold`)**: Toggle `ON` / `OFF` legal holds per object version independently of retention dates, while preserving active lock headers and `Content-MD5` checksums across in-place text edits and metadata updates.
+
+## Bucket Policy, CORS & Lifecycle Rules
+
+- **Bucket Policy**: Edit JSON bucket policies in the `syntect`-highlighted editor (compatible with standard IAM policies as well as Tencent Cloud COS `"version": "2.0"` `qcs::cam::` policy documents).
+- **CORS & Lifecycle (`?cors`, `?lifecycle`)**: Inspect human-readable rule summaries, start from curated one-click templates, or edit strict lossless JSON (`deny_unknown_fields`).
+
+### Lossless XML Safety & Conflict Recovery
+Before allowing edits on any XML bucket sub-resource (`?encryption`, `?object-lock`, `?cors`, `?lifecycle`), supaS3 inspects the raw HTTP XML and response headers:
+- If the server returns unrecognized vendor extension tags (for example `<BlockedEncryptionTypes>`, `<DefaultEventHold>`, or `<EventHold>`), duplicate singletons, or unknown enum values, the dialog **automatically downgrades to read-only raw XML inspection** rather than silently dropping unknown fields on save.
+- Concurrent modifications are serialized per resource via `KeyedWriteLocks` with one-click **Reload latest from server** conflict recovery.
+
+## Incomplete Multipart Uploads (MPU) Manager
+
+Interrupted third-party uploads can silently accrue storage charges. Open **Incomplete Multipart Uploads** on any bucket or prefix to:
+- Paginate and decode (`encoding-type=url`) active multipart uploads, inspect uploaded parts (`ListParts`), and select stale uploads (such as **Older than 7 days**) for batch abort.
+- **Zero-collision safety**: An atomic `ActiveUploadRegistry` plus live pre-abort ownership re-checks guarantee that multipart uploads belonging to supaS3's own active or paused resumable transfers are **never** aborted.
+
+## Storage Usage Analytics
+
+Run **Storage Usage Analytics** on any bucket or folder prefix to compute:
+- Total object count and total bytes
+- Per-storage-class byte and object breakdown (`STANDARD`, `IA`, `GLACIER`, etc.)
+- **Top 20 largest objects** with one-click **Reveal in pane** navigation
+
+Scanning runs in **O(1) bounded memory** regardless of object count and can be cancelled instantaneously at any point.

@@ -1,0 +1,22 @@
+{
+  "title": "使用文档",
+  "pages": [
+    "---快速入门---",
+    "index",
+    "installation",
+    "quickstart",
+    "---连接与网络---",
+    "providers",
+    "network-and-config",
+    "---日常工作流---",
+    "workspace",
+    "transfers",
+    "sync-and-jobs",
+    "---治理与进阶---",
+    "objects-and-versions",
+    "bucket-governance",
+    "---参考与排障---",
+    "compatibility",
+    "troubleshooting"
+  ]
+}

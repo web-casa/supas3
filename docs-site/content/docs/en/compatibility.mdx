@@ -1,0 +1,46 @@
+---
+title: Provider Compatibility Matrix
+description: Protocol-level probing and end-to-end test results across Alibaba Cloud OSS, Tencent Cloud COS, Cloudflare R2, IDrive e2, MinIO, Amazon S3, and Huawei Cloud OBS.
+---
+
+Every storage provider claim in supaS3 is backed by `supas3-probe` protocol checks and end-to-end test runs. Capabilities that are implemented from official specifications without live-bucket verification are labeled explicitly.
+
+## Service Verification Summary
+
+| Service | Preset | Verification Level | Key Notes |
+|---|---|---|---|
+| **Alibaba Cloud OSS** | `Alibaba Cloud OSS` | **Live-tested** | Virtual-hosted required; atomic `x-oss-forbid-overwrite`; auto `Content-MD5` on XML writes. Bucket-bound custom domain mode is **experimental** (verified via HTTP & reverse-proxy tests, not yet tested on a live mainland China custom domain). |
+| **Tencent Cloud COS** | `Tencent Cloud COS` | **Live-tested** | Virtual-hosted required; `<bucket>-<APPID>` naming; atomic `x-cos-forbid-overwrite`; live-tested with bucket versioning, policy v2.0, and `1 GiB` multipart transfers. |
+| **Cloudflare R2** | `Cloudflare R2` | **Live-tested** | `<account>.r2.cloudflarestorage.com`, region `auto`; native atomic `If-None-Match: *` on both `PutObject` and `CompleteMultipartUpload`; tags/ACLs/versioning return `501` and are treated gracefully as unsupported. |
+| **IDrive e2** | `IDrive e2` | **Live-tested** | Handles default SSE-KMS non-MD5 ETags, strips internal `e2iid`/`erid` metadata before writes, treats ID-less `FULL_CONTROL` ACL as private, and tracks `supas3-sha256` for O(1) repeat syncs. |
+| **MinIO** | `MinIO` | **Live-tested** (`RELEASE.2025-04-22T22-12-26Z`) | Full E2E suite: `6 GiB` multipart copy, `300 MiB` cut-proxy resume, versioning + text diff, CORS/Lifecycle, MPU protection, bidirectional sync, and S3 Object Lock (`GOVERNANCE` + Legal Hold). |
+| **Amazon S3** | `Amazon S3` | **SDK-implemented** | Uses official `aws-sdk-s3` and `aws-config` (typed keys, env vars, `~/.aws` profiles, AWS SSO / IAM Identity Center); not live-tested against an AWS S3 bucket in this release. |
+| **Huawei Cloud OBS** | `Huawei Cloud OBS` | **Spec-implemented** | Implemented from Huawei Cloud's S3-compatibility documentation; not yet tested against a live OBS bucket. |
+
+## Protocol Behavior Matrix (Live-Probed Endpoints)
+
+Legend: **Pass** = supported as expected · **Ignored** = request succeeds (`200`) but condition is ignored by server · **Rejected** = rejected with error (`400`/`403`/`501`)
+
+| Capability / Condition | Alibaba OSS | Tencent COS | Cloudflare R2 | IDrive e2 | MinIO (`2025-04`) |
+|---|---|---|---|---|---|
+| Virtual-hosted addressing | Pass | Pass | Pass | Pass | Pass (if DNS configured) |
+| Path-style addressing | Rejected (`403`) | Rejected (`403`) | Pass | Pass | Pass (default) |
+| `ListObjectsV2` & `V1` pagination | Pass | Pass | Pass | Pass | Pass |
+| `PutObject` `If-None-Match: *` | Rejected (`400`) | Ignored | **Pass (`412`)** | **Pass (`412`)** | **Pass (`412`)** |
+| Vendor atomic no-overwrite header | **`x-oss-forbid-overwrite`** | **`x-cos-forbid-overwrite`** | — | — | — |
+| `CompleteMultipartUpload` `If-None-Match: *` | **`x-oss-forbid-overwrite`** | **`x-cos-forbid-overwrite`** | **Pass (`412`)** | Ignored (HEAD guard) | **Pass (`412`)** |
+| `CopyObject` `If-None-Match: *` | **`x-oss-forbid-overwrite`** | **`x-cos-forbid-overwrite`** | Ignored (HEAD guard) | Ignored (HEAD guard) | Ignored (HEAD guard) |
+| `DeleteObjects` with `Content-MD5` | Pass (required) | Pass (required) | Pass | Pass | Pass |
+| Range `GET` + `If-Match` (`206` / `412`) | Pass | Pass | Pass | Pass | Pass |
+| Pause & resume `256 MiB` upload/download | Pass | Pass | Pass | Pass | Pass |
+| S3 Object Tags (`?tagging`) | Pass | Pass | Unsupported (`501`) | Pass | Pass |
+| Object ACL (`GetObjectAcl`) | Pass | Pass (`qcloud` URI) | Unsupported (`501`) | ID-less default | ID-less default |
+| Bucket Versioning & restore | Supported | **Live-tested** | Unsupported (`403`/`501`) | Supported | **Live-tested** |
+| S3 Object Lock (`?object-lock`) | Vendor API differs | Vendor API differs | Unsupported | Supported on locked buckets | **Live-tested** |
+
+## Notable Provider Edge Cases Handled Automatically
+
+1. **Non-standard `ListParts` pagination**: Tencent COS returns an extra trailing page with `is_truncated = true` and zero parts, while IDrive e2 returns `next_part_number_marker = 0` on the final page. supaS3 terminates pagination safely whenever a page is empty or the marker stops advancing.
+2. **User metadata characters on OSS & COS**: Underscores in `x-amz-meta-*` keys or raw non-ASCII metadata values cause `SignatureDoesNotMatch` on OSS and COS; the metadata editor enforces portable ASCII hyphenated keys up front.
+3. **OSS ACL headers on sync overwrite**: Replacing an object on OSS while carrying `x-amz-grant-*` headers returns `NotImplemented`; supaS3 automatically retries without ACL grant headers while keeping `If-Match` / overwrite guards intact.
+4. **Archive `RestoreObject` dialects**: AWS S3/Intelligent-Tiering, OSS (`<JobParameters>`), COS (`<CASJobParameters>`), and OBS (`<RestoreJob>`) XML payloads are verified via scripted HTTP tests; OSS, COS, and OBS archive buckets have not yet been live-tested.

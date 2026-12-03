@@ -1,0 +1,38 @@
+---
+title: Transfers, Resume & Cross-Cloud Copy
+description: How supaS3 streams objects across clouds under a 64 MiB memory budget, fetches multi-range downloads, resumes across restarts, and verifies moves.
+---
+
+All file and object transfers flow through `supas3-core`'s bounded transfer manager, observable from the resizable **Transfers** panel at the bottom of the workspace.
+
+## Concurrent Multi-Range Downloads (`>= 32 MiB`)
+
+- Objects of **32 MiB or larger** whose endpoint enforces conditional `Range` GET semantics (`If-Match` on ETag or pinned `version_id`) automatically download across **4 concurrent byte-range streams** (`8 MiB` chunks, scaling to `16 MiB` chunks for objects `>= 512 MiB`).
+- Every chunk verifies HTTP `206 Partial Content`, `Content-Range`, and matching `ETag`. If an endpoint ignores `Range` (`200 OK`) or uses non-deterministic unversioned KMS ETags (such as unversioned IDrive e2 objects), supaS3 seamlessly falls back to a verified single-stream download.
+- On Windows NTFS, chunked `.part` files finalize `ChangeTime` tracking only after closing all write handles so subsequent resume checks never trip false modification mismatches.
+
+## Cross-Connection Streaming Copies (`64 MiB` Budget)
+
+When copying or moving objects between two different storage connections (for example `Alibaba Cloud OSS → Cloudflare R2` or `MinIO → Tencent Cloud COS`):
+
+1. **Small objects (`<= 8 MiB`)**: Streamed directly through memory into a single `PutObject` request—zero local disk writes.
+2. **Large objects (`> 8 MiB` with part size `<= 32 MiB`, up to ~`312 GiB`)**: Streamed across 4 workers inside a **global 64 MiB memory budget** directly into destination multipart upload parts.
+3. **Automatic Staging Fallback**: If an object exceeds part bounds, lacks conditional `Range` guarantees, or a server ignores `Range`, supaS3 explicitly aborts the partial destination multipart upload and stages safely through a capability-verified local temporary directory (`Settings → Transfers → Staging directory`, showing live free disk space).
+
+## Pause, Resume & Crash/Exit Recovery
+
+- **Uploads & Downloads**: Large multipart uploads and downloads can be paused manually, interrupted by network drops, or stopped by quitting the application.
+- **Safe Resume Validation**: Resuming verifies that neither the local source/part file (size, modification identity, `ChangeTime`) nor the remote object (`ETag` / `ListParts` part tags) changed while paused. If the source changed in the meantime, supaS3 refuses to splice stale bytes.
+- **Automatic Network Retry**: Transient network failures retry automatically up to **3 times**; interrupted uploads only retry if the destination key still does not exist, and stalled downloads time out cleanly after ~34 seconds to enter retry without orphaning multipart uploads.
+
+## Verified Moves & Conflict Handling
+
+- **Copy conflicts**: When a destination file or key already exists, choose **Skip**, **Keep both** (auto-suffixed name), or **Replace** (proceeds only if the existing object's ETag matches what was inspected).
+- **Move safety**: Moves offer **Skip** or **Keep both**, and delete each source file/object **only after** its destination write and integrity check succeed. Local source files removed on move or delete go to the OS Trash (`NSFileManager` on macOS, Recycle Bin on Windows, FreeDesktop Trash on Linux).
+
+## Concurrency & Speed Limits
+
+In **Settings → Transfers**, configure:
+- **Concurrent transfers**: `1` to `20` simultaneous tasks.
+- **Per-transfer speed cap**: `64 KiB/s` to `1,048,576 KiB/s` (`1 GiB/s`), or `0` for unlimited.
+- **Custom staging directory**: Optional non-symlink folder for fallback cross-cloud copies, web URL imports, and sync snapshots.

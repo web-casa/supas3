@@ -1,0 +1,637 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+@source "../node_modules/fumadocs-ui/dist/**/*.js";
+@source "../app/**/*.tsx";
+@source "../routes/**/*.tsx";
+@source "../components/**/*.tsx";
+@source "../content/**/*.mdx";
+
+/* Graphite Dark + Vibrant Orange design system — aligned 1:1 with supaS3 v0.11.0 desktop UI. */
+@theme inline {
+  --font-sans:
+    var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC",
+    "Microsoft YaHei", sans-serif;
+  --font-mono:
+    var(--font-geist-mono), ui-monospace, "SF Mono", "JetBrains Mono", Menlo,
+    Consolas, "PingFang SC", "Noto Sans CJK SC", monospace;
+  --font-manrope:
+    var(--font-manrope), "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC",
+    ui-sans-serif, system-ui, sans-serif;
+}
+
+@theme {
+  --color-fd-background: #ffffff;
+  --color-fd-foreground: #111113;
+  --color-fd-muted: #f4f4f6;
+  --color-fd-muted-foreground: #52525b;
+  --color-fd-popover: #ffffff;
+  --color-fd-popover-foreground: #111113;
+  --color-fd-card: #fafafa;
+  --color-fd-card-foreground: #111113;
+  --color-fd-border: #e5e5e7;
+  --color-fd-primary: #c2410c;
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-secondary: #f4f4f6;
+  --color-fd-secondary-foreground: #111113;
+  --color-fd-accent: rgb(17 17 19 / 0.05);
+  --color-fd-accent-foreground: #111113;
+  --color-fd-ring: #ea580c;
+  --color-fd-overlay: rgb(15 15 16 / 0.4);
+}
+
+.dark {
+  --color-fd-background: #09080d;
+  --color-fd-foreground: #f4f4f6;
+  --color-fd-muted: #141219;
+  --color-fd-muted-foreground: #9ca3af;
+  --color-fd-popover: #121017;
+  --color-fd-popover-foreground: #f4f4f6;
+  --color-fd-card: #100e15;
+  --color-fd-card-foreground: #f4f4f6;
+  --color-fd-border: #221f2a;
+  --color-fd-primary: #f97316;
+  --color-fd-primary-foreground: #0f0f10;
+  --color-fd-secondary: #141219;
+  --color-fd-secondary-foreground: #f4f4f6;
+  --color-fd-accent: rgb(255 255 255 / 0.05);
+  --color-fd-accent-foreground: #f4f4f6;
+  --color-fd-ring: #f97316;
+  --color-fd-overlay: rgb(5 5 7 / 0.72);
+}
+
+:root {
+  --s3-accent: #c2410c;
+  --s3-accent-bright: #ea580c;
+  --s3-accent-soft: rgb(234 88 12 / 0.09);
+  --s3-hairline: #e5e5e7;
+  --s3-hairline-strong: #d4d4d8;
+  --s3-surface: #fafafa;
+  --s3-sidebar: #f7f7f8;
+  --s3-shadow: 0 1px 2px rgb(17 17 19 / 0.05), 0 18px 40px -16px rgb(17 17 19 / 0.14);
+}
+
+.dark {
+  --s3-accent: #f97316;
+  --s3-accent-bright: #fb923c;
+  --s3-accent-soft: rgb(249 115 22 / 0.12);
+  --s3-hairline: #1f1c27;
+  --s3-hairline-strong: #322e3c;
+  --s3-surface: #100e15;
+  --s3-sidebar: #0b0a10;
+  --s3-shadow: 0 0 0 1px rgb(255 255 255 / 0.05), 0 24px 56px -18px rgb(0 0 0 / 0.85);
+}
+
+html {
+  scroll-behavior: smooth;
+  scroll-padding-top: 4.5rem;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  background-color: var(--color-fd-background);
+  color: var(--color-fd-foreground);
+  font-feature-settings: "ss01", "cv11";
+}
+
+::selection {
+  background: color-mix(in srgb, var(--s3-accent) 26%, transparent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--s3-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.s3-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.s3-mark {
+  flex: none;
+  color: var(--s3-accent);
+}
+
+.s3-brand-tag {
+  padding: 0.1rem 0.42rem;
+  border: 1px solid var(--s3-hairline-strong);
+  border-radius: 6px;
+  color: var(--color-fd-muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+}
+
+/* ===================================================================== */
+/* Motion tokens                                                         */
+/* ===================================================================== */
+
+:root {
+  --s3-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --s3-ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+/* ===================================================================== */
+/* Display typography — one scale, tuned separately for Latin and CJK    */
+/* ===================================================================== */
+
+.s3-display {
+  font-family: var(--font-manrope);
+  font-weight: 300;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+  font-feature-settings: "ss01", "cv05";
+}
+
+.s3-hero-title {
+  font-size: clamp(2.75rem, 1.5rem + 3.9vw, 4.75rem);
+  line-height: 1.02;
+  letter-spacing: -0.045em;
+}
+
+.s3-h2 {
+  font-size: clamp(2.1rem, 1.4rem + 2.6vw, 3.6rem);
+  line-height: 1.06;
+}
+
+.s3-manifesto {
+  font-size: clamp(1.85rem, 1.1rem + 3vw, 4rem);
+  line-height: 1.16;
+  letter-spacing: -0.03em;
+}
+
+.s3-closing {
+  font-size: clamp(2.8rem, 1.6rem + 5vw, 6rem);
+  line-height: 1.02;
+}
+
+/* CJK glyphs are already dense: lighter weights wash out and negative
+   tracking makes them collide, so Chinese gets its own rhythm. */
+:lang(zh) .s3-display {
+  font-weight: 400;
+  letter-spacing: -0.012em;
+}
+
+:lang(zh) .s3-hero-title {
+  font-size: clamp(2.05rem, 1.15rem + 3.4vw, 4.15rem);
+  line-height: 1.18;
+  letter-spacing: -0.02em;
+}
+
+:lang(zh) .s3-h2 {
+  font-size: clamp(1.9rem, 1.3rem + 2.2vw, 3.1rem);
+  line-height: 1.22;
+}
+
+:lang(zh) .s3-manifesto {
+  font-size: clamp(1.7rem, 1rem + 2.6vw, 3.4rem);
+  line-height: 1.42;
+  letter-spacing: 0;
+}
+
+:lang(zh) .s3-closing {
+  font-size: clamp(2.4rem, 1.4rem + 4.2vw, 5.2rem);
+  line-height: 1.16;
+}
+
+/* ===================================================================== */
+/* Home surfaces & micro-interactions                                    */
+/* ===================================================================== */
+
+.s3-home ::selection {
+  background: rgb(249 115 22 / 0.32);
+  color: #fff;
+}
+
+.s3-home :focus-visible {
+  outline: 2px solid #f97316;
+  outline-offset: 3px;
+  border-radius: 999px;
+}
+
+/* Film grain: an inline SVG turbulence tile, barely visible, kills banding
+   on the large near-black gradients. */
+.s3-grain {
+  opacity: 0.05;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0.9 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
+/* Pointer-following light on cards. --mx/--my are written by <Spotlight>. */
+.s3-spotlight {
+  position: relative;
+  isolation: isolate;
+  transition: border-color 0.5s var(--s3-ease), transform 0.6s var(--s3-ease);
+}
+
+.s3-spotlight::before,
+.s3-spotlight::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.5s var(--s3-ease);
+}
+
+.s3-spotlight::before {
+  z-index: 0;
+  background: radial-gradient(420px circle at var(--mx, 50%) var(--my, 50%), rgb(249 115 22 / 0.09), transparent 60%);
+}
+
+.s3-spotlight::after {
+  z-index: 0;
+  padding: 1px;
+  background: radial-gradient(260px circle at var(--mx, 50%) var(--my, 50%), rgb(251 146 60 / 0.65), transparent 70%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.s3-spotlight:hover::before,
+.s3-spotlight:hover::after {
+  opacity: 1;
+}
+
+.s3-spotlight:hover {
+  border-color: rgb(255 255 255 / 0.1);
+  transform: translateY(-3px);
+}
+
+/* Primary pill: warm gradient with a light sweep on hover. */
+.s3-btn-primary {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(180deg, #fb923c 0%, #f97316 55%, #ea580c 100%);
+  color: #0a0807;
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.12) inset, 0 8px 24px -10px rgb(249 115 22 / 0.7);
+  transition: box-shadow 0.4s var(--s3-ease), transform 0.2s var(--s3-ease);
+}
+
+.s3-btn-primary::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 30%, rgb(255 255 255 / 0.45) 50%, transparent 70%);
+  transform: translateX(-120%);
+  transition: transform 0.9s var(--s3-ease);
+}
+
+.s3-btn-primary:hover::after {
+  transform: translateX(120%);
+}
+
+.s3-btn-primary:hover {
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.18) inset, 0 12px 32px -10px rgb(249 115 22 / 0.9);
+}
+
+.s3-btn-primary:active {
+  transform: scale(0.97);
+}
+
+/* Underline that draws in from the left. */
+.s3-underline {
+  background-image: linear-gradient(currentColor, currentColor);
+  background-size: 0% 1px;
+  background-position: 0 100%;
+  background-repeat: no-repeat;
+  transition: background-size 0.5s var(--s3-ease), color 0.3s ease;
+}
+
+.s3-underline:hover,
+.s3-underline:focus-visible {
+  background-size: 100% 1px;
+}
+
+.s3-navlink {
+  position: relative;
+}
+
+.s3-navlink::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 4px;
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: #f97316;
+  transform: translate(-50%, 4px) scale(0);
+  transition: transform 0.4s var(--s3-ease);
+}
+
+.s3-navlink:hover::after {
+  transform: translate(-50%, 0) scale(1);
+}
+
+.s3-ledger-row {
+  position: relative;
+}
+
+.s3-ledger-row::before {
+  content: "";
+  position: absolute;
+  inset: 0 -1rem;
+  z-index: -1;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgb(249 115 22 / 0.07), transparent 70%);
+  opacity: 0;
+  transition: opacity 0.5s var(--s3-ease);
+}
+
+.s3-ledger-row:hover::before {
+  opacity: 1;
+}
+
+/* The hero diagram scales down on phones; keep its labels legible. */
+@media (max-width: 639px) {
+  .s3-flow-title {
+    font-size: 17px;
+  }
+  .s3-flow-sub {
+    display: none;
+  }
+}
+
+.s3-frame {
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.02),
+    0 40px 120px -40px rgb(249 115 22 / 0.25),
+    0 30px 60px -30px rgb(0 0 0 / 0.9);
+}
+
+/* Infinite provider marquee */
+@keyframes s3-marquee {
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+.s3-marquee {
+  animation: s3-marquee 38s linear infinite;
+}
+
+.s3-marquee-mask:hover .s3-marquee {
+  animation-play-state: paused;
+}
+
+.s3-marquee-mask {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
+}
+
+/* Rotating dashed ring in the hero and pillar icons */
+@keyframes s3-dash {
+  to {
+    stroke-dashoffset: -170;
+  }
+}
+
+.s3-ring-spin {
+  animation: s3-dash 9s linear infinite;
+}
+
+@keyframes s3-cue {
+  0% {
+    transform: translateY(-100%);
+  }
+  100% {
+    transform: translateY(260%);
+  }
+}
+
+.s3-scroll-cue {
+  animation: s3-cue 2.2s var(--s3-ease-in-out) infinite;
+}
+
+/* ===================================================================== */
+/* Docs chrome — same palette, type and hairlines as the home page       */
+/* ===================================================================== */
+
+#nd-sidebar {
+  background: var(--s3-sidebar);
+  border-right-color: var(--s3-hairline);
+}
+
+#nd-sidebar a[data-active="true"] {
+  position: relative;
+  background: var(--s3-accent-soft);
+  color: var(--color-fd-foreground);
+  font-weight: 500;
+}
+
+#nd-sidebar a[data-active="true"]::before {
+  content: "";
+  position: absolute;
+  inset-block: 0.5rem;
+  inset-inline-start: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--s3-accent);
+}
+
+#nd-sidebar a {
+  transition: color 0.2s ease, background-color 0.2s ease;
+}
+
+/* Search trigger in the sidebar / nav */
+button[data-search],
+button[data-search-full] {
+  border-color: var(--s3-hairline) !important;
+  border-radius: 10px !important;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+button[data-search]:hover,
+button[data-search-full]:hover {
+  border-color: var(--s3-hairline-strong) !important;
+}
+
+article#nd-page h1 {
+  font-family: var(--font-manrope);
+  font-weight: 400;
+  font-size: clamp(1.9rem, 1.4rem + 1.4vw, 2.6rem);
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+
+:lang(zh) article#nd-page h1 {
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+}
+
+.s3-page-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  color: var(--color-fd-muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.s3-page-eyebrow b {
+  color: var(--s3-accent);
+  font-weight: 600;
+}
+
+.s3-page-eyebrow::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, var(--s3-hairline-strong), transparent);
+}
+
+.s3-page-lede {
+  max-width: 62ch;
+  margin: 0 0 0.5rem;
+  color: var(--color-fd-muted-foreground);
+  font-size: 1.05rem;
+  font-weight: 300;
+  line-height: 1.7;
+}
+
+.s3-page-updated {
+  margin-top: 3rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--s3-hairline);
+  color: var(--color-fd-muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.s3-sidebar-github {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0.25rem 0.5rem 0.75rem;
+  padding: 0.42rem 0.65rem;
+  border-radius: 8px;
+  color: var(--color-fd-muted-foreground);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.s3-sidebar-github:hover {
+  color: var(--color-fd-foreground);
+  background-color: var(--color-fd-muted);
+}
+
+div.prose {
+  font-size: 0.95rem;
+  line-height: 1.8;
+}
+
+.prose :where(h2) {
+  margin-top: 3rem;
+  padding-top: 1.75rem;
+  border-top: 1px solid var(--s3-hairline);
+  font-family: var(--font-manrope);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.prose :where(h3) {
+  font-family: var(--font-manrope);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+.prose :where(a):not([data-card], .not-prose a) {
+  text-decoration-color: color-mix(in srgb, var(--s3-accent) 50%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition: color 0.2s ease, text-decoration-color 0.2s ease;
+}
+
+.prose :where(a):not([data-card], .not-prose a):hover {
+  color: var(--color-fd-primary);
+  text-decoration-color: currentColor;
+}
+
+.prose :where(:not(pre) > code) {
+  border-radius: 6px;
+  border-color: var(--s3-hairline);
+  background: var(--color-fd-muted);
+  font-size: 0.84em;
+}
+
+.prose :where(ul > li)::marker {
+  color: var(--s3-accent);
+}
+
+.prose figure.shiki {
+  border-color: var(--s3-hairline);
+  border-radius: 14px;
+  background: var(--s3-surface);
+  box-shadow: var(--s3-shadow);
+}
+
+.prose figure.shiki pre {
+  font-size: 0.8125rem;
+  line-height: 1.75;
+}
+
+.prose table {
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.prose :where(th) {
+  color: var(--color-fd-muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.prose :where(tbody tr) {
+  transition: background-color 0.15s ease;
+}
+
+.prose :where(tbody tr:hover) {
+  background: var(--s3-accent-soft);
+}
+
+.prose :where(img) {
+  border: 1px solid var(--s3-hairline);
+  border-radius: 14px;
+}
+
+.prose blockquote {
+  border-inline-start-color: var(--s3-accent);
+}
+
+/* Static bilingual 404 */
+[data-lang="en"] .s3-404 section[lang="zh"],
+[data-lang="zh"] .s3-404 section[lang="en"] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .s3-marquee {
+    animation: none;
+  }
+}

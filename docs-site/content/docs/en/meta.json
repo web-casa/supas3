@@ -1,0 +1,22 @@
+{
+  "title": "Documentation",
+  "pages": [
+    "---Getting Started---",
+    "index",
+    "installation",
+    "quickstart",
+    "---Connections & Network---",
+    "providers",
+    "network-and-config",
+    "---Daily Workflows---",
+    "workspace",
+    "transfers",
+    "sync-and-jobs",
+    "---Governance & Advanced---",
+    "objects-and-versions",
+    "bucket-governance",
+    "---Reference---",
+    "compatibility",
+    "troubleshooting"
+  ]
+}

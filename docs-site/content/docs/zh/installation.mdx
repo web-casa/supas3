@@ -1,0 +1,88 @@
+---
+title: 安装与签名校验
+description: 在 macOS（Apple Silicon 与 Intel）、Windows（x64 与 ARM64）和 Linux（x64 与 ARM64）上安装 supaS3，并校验签名公证与 SHA-256 校验和。
+---
+
+全部六大目标平台的官方发行包均由公开仓库 GitHub Actions 自动构建，统一发布在 [GitHub Releases](https://github.com/web-casa/supas3/releases) 页面，并附带 `SHA256SUMS.txt` 摘要文件。
+
+## 平台安装包对照表
+
+| 操作系统 | 架构 | 推荐安装包 | 其他可选格式 |
+|---|---|---|---|
+| **macOS** | Apple Silicon (`arm64`) | `supas3-<version>-macos-arm64.dmg` | — |
+| **macOS** | Intel (`x86_64`) | `supas3-<version>-macos-x64.dmg` | — |
+| **Windows** | 64 位 (`x64`) | `supas3-<version>-windows-x64-setup.exe` | `supas3-<version>-windows-x64.zip` |
+| **Windows** | ARM64 (`aarch64`) | `supas3-<version>-windows-arm64-setup.exe` | `supas3-<version>-windows-arm64.zip` |
+| **Linux** | 64 位 (`x86_64`) | `supas3_<version>_amd64.deb` / `.rpm` | `.AppImage`、`.tar.gz` |
+| **Linux** | ARM64 (`aarch64`) | `supas3_<version>_arm64.deb` / `.rpm` | `.AppImage`、`.tar.gz` |
+
+## 各系统安装说明
+
+### macOS（macOS 13 Ventura 及以上）
+1. 根据机型芯片下载 `supas3-<version>-macos-arm64.dmg`（M1/M2/M3/M4 系列）或 `supas3-<version>-macos-x64.dmg`（Intel 机型）。
+2. 正式发布的 `.dmg` 镜像与内含的 `supaS3.app` 均已使用 **Apple Developer ID Application** 证书签名、完成 Apple 官方公证（Notarization）并钉合公证票据（Stapled）。
+3. 双击打开磁盘映像，将 **supaS3** 拖入 **Applications（应用程序）** 即可直接启动，无 Gatekeeper 拦截弹窗。
+
+可在终端使用以下命令核验公证签名状态：
+
+```sh
+spctl --assess --type execute --verbose=4 /Applications/supaS3.app
+```
+
+### Windows（Windows 10 / 11）
+- **零前置依赖（Hybrid CRT）**：Windows 构建采用 **Hybrid CRT** 链接方式，在全新安装的纯净 Windows 10 / 11 系统上无需预先安装 `VCRUNTIME140.dll` 或 Visual C++ 运行库即可直接启动。
+- **当前用户免管理员安装**：运行 `supas3-<version>-windows-<arch>-setup.exe` 默认安装至当前用户目录，无需管理员权限提权。
+- **SmartScreen 提示说明**：当前 Windows 安装包暂未附带商业代码签名证书，首次启动若弹出 SmartScreen 提示，核对下方 SHA-256 校验值无误后点击**更多信息 → 仍要运行**即可。
+- **免安装便携版**：解压 `supas3-<version>-windows-<arch>.zip` 到任意目录即可直接运行。
+
+### Linux（Ubuntu 22.04+、Debian 12+、Fedora 40+）
+所有 Linux 发行包均锁定 **`glibc 2.35` 兼容基线**（CI 构建期自动通过 `readelf --version-info` 校验符号版本）。
+
+- **Debian / Ubuntu**：
+  ```sh
+  sudo apt install ./supas3_<version>_amd64.deb
+  ```
+- **Fedora / RHEL / openSUSE**：
+  ```sh
+  sudo dnf install ./supas3-<version>-1.x86_64.rpm
+  ```
+- **AppImage**：
+  ```sh
+  chmod +x supas3-<version>-linux-x64.AppImage
+  ./supas3-<version>-linux-x64.AppImage
+  ```
+
+**Linux 图形与钥匙串说明**：
+- GPUI 使用 **Vulkan** 渲染界面；在无独立显卡的主机或虚拟机环境中，请安装 Mesa Vulkan 驱动（如 Debian/Ubuntu 下执行 `sudo apt install mesa-vulkan-drivers`）。
+- 访问密钥通过 D-Bus **Secret Service**（GNOME Keyring 或 KWallet）保存；若桌面环境未运行 Secret Service 守护进程，手动输入的密钥仅在当次运行期间驻留内存。
+
+## 校验安装包 SHA-256
+
+建议在运行前核对官方发布的 `SHA256SUMS.txt`：
+
+```sh
+# macOS / Linux
+curl -sLO https://github.com/web-casa/supas3/releases/latest/download/SHA256SUMS.txt
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+```
+
+```powershell
+# Windows PowerShell
+Get-FileHash .\supas3-0.11.0-windows-x64-setup.exe -Algorithm SHA256
+```
+
+## 从源码编译
+
+仓库根目录的 `rust-toolchain.toml` 已锁定所需 Rust 工具链版本（安装 `rustup` 后会自动拉取对应版本）：
+
+```sh
+git clone https://github.com/web-casa/supas3.git
+cd supas3
+
+# Debian / Ubuntu 构建依赖
+sudo apt-get install gcc g++ clang pkg-config libfontconfig-dev libwayland-dev \
+  libxkbcommon-x11-dev libx11-xcb-dev libdbus-1-dev libvulkan1
+
+cargo run --release -p supas3-app
+cargo test --workspace --locked
+```
