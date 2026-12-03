@@ -1,7 +1,7 @@
 import type { Lang } from "@/lib/i18n";
 
 export const SITE_NAME = "supaS3";
-export const APP_VERSION = "0.11.0";
+export const APP_VERSION = "0.11.1";
 export const GITHUB_REPO = "web-casa/supas3";
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 export const RELEASES_URL = `${GITHUB_URL}/releases`;

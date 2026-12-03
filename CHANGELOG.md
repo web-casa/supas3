@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.1
+
+- **Unified brand identity & in-app sidebar logo**:
+  - **Twin-Rail Kinetic desktop icon**: refreshed the macOS (`supas3-1024.png` / `.icns`), Windows (`supas3.ico`), and Linux (`supas3-256.png`) application icons with the new anodized Graphite Dark + Vibrant Orange twin-rail transfer mark, unifying visual identity across desktop packages, official website (`supas3.com`), and documentation.
+  - **In-app sidebar brand mark**: added the crisp theme-aware vector brand mark to the top-left sidebar header (paired with `supaS3` when expanded and centered above the sidebar toggle when collapsed in icon mode), adapting automatically between Graphite Dark and Minimal Light themes.
+
 ## 0.11.0
 
 - **Graphite Dark + Orange theme & decluttered workspace UI**:

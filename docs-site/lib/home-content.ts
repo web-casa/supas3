@@ -40,7 +40,7 @@ export const HOME_CONTENT: Record<Lang, HomeContent> = {
       close: "Close",
     },
     hero: {
-      kicker: "v0.11.0 · Native Rust + GPUI · AGPL-3.0",
+      kicker: "v0.11.1 · Native Rust + GPUI · AGPL-3.0",
       lines: ["One workbench", "for local disk", "and every cloud."],
       sub: "A dual-pane desktop app for S3, OSS, COS and R2. Streams between clouds in 64 MiB of memory, syncs without ever deleting what's yours.",
       quick: "Also on",
@@ -104,7 +104,7 @@ export const HOME_CONTENT: Record<Lang, HomeContent> = {
       ],
     },
     metrics: {
-      label: "Engine limits, as shipped in v0.11.0",
+      label: "Engine limits, as shipped in v0.11.1",
       items: [
         { value: 64, suffix: " MiB", label: "Cross-cloud ring", note: "No local staging" },
         { value: 32, prefix: "≥ ", suffix: " MiB", label: "Multi-range threshold", note: "4 × HTTP 206" },
@@ -114,8 +114,8 @@ export const HOME_CONTENT: Record<Lang, HomeContent> = {
     },
     tour: {
       heading: "The real app, not a mockup.",
-      sub: "Every frame below is captured from supaS3 v0.11.0 running against live object storage.",
-      caption: "supaS3 — v0.11.0",
+      sub: "Every frame below is captured from supaS3 v0.11.1 running against live object storage.",
+      caption: "supaS3 — v0.11.1",
     },
     ledger: {
       heading: "Honest about every provider.",
@@ -147,7 +147,7 @@ export const HOME_CONTENT: Record<Lang, HomeContent> = {
       close: "关闭",
     },
     hero: {
-      kicker: "v0.11.0 · 原生 Rust + GPUI · AGPL-3.0",
+      kicker: "v0.11.1 · 原生 Rust + GPUI · AGPL-3.0",
       lines: ["一个原生工作台，", "统管本机与每一朵云。"],
       sub: "面向 S3、OSS、COS 与 R2 的双栏桌面应用。跨云复制只占 64 MiB 内存，双向同步绝不删除你的文件。",
       quick: "其他平台",
@@ -211,7 +211,7 @@ export const HOME_CONTENT: Record<Lang, HomeContent> = {
       ],
     },
     metrics: {
-      label: "v0.11.0 引擎规格",
+      label: "v0.11.1 引擎规格",
       items: [
         { value: 64, suffix: " MiB", label: "跨云内存环", note: "零本地暂存" },
         { value: 32, prefix: "≥ ", suffix: " MiB", label: "并发分块阈值", note: "4 路 HTTP 206" },
@@ -221,8 +221,8 @@ export const HOME_CONTENT: Record<Lang, HomeContent> = {
     },
     tour: {
       heading: "真实应用，不是效果图。",
-      sub: "下方每一帧都截自连接真实对象存储运行的 supaS3 v0.11.0。",
-      caption: "supaS3 — v0.11.0",
+      sub: "下方每一帧都截自连接真实对象存储运行的 supaS3 v0.11.1。",
+      caption: "supaS3 — v0.11.1",
     },
     ledger: {
       heading: "对每一家服务商都诚实。",

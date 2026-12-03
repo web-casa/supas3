@@ -101,7 +101,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
       switchThemeAria: "Toggle color theme",
     },
     hero: {
-      badge: "v0.11.0 · Rust + GPUI · AGPL-3.0",
+      badge: "v0.11.1 · Rust + GPUI · AGPL-3.0",
       headline: "Move objects across clouds at native speed.",
       subtext:
         "Dual-pane Rust & GPUI workbench for S3, OSS, COS, and R2—streaming copies, safe sync, zero Electron bloat.",
@@ -110,7 +110,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
       allPlatforms: "All 6 platforms",
       previewDark: "Graphite Dark",
       previewLight: "Minimal Light",
-      frameCaption: "Live capture · supaS3 v0.11.0 dual-pane workbench",
+      frameCaption: "Live capture · supaS3 v0.11.1 dual-pane workbench",
     },
     providers: {
       heading: "Verified against real multi-cloud endpoints — never guessed",
@@ -174,7 +174,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
     },
     showcase: {
       heading: "Inspect the real desktop workbench",
-      lead: "Captured directly from supaS3 v0.11.0 running against live object storage—no mockups or synthetic DOM frames.",
+      lead: "Captured directly from supaS3 v0.11.1 running against live object storage—no mockups or synthetic DOM frames.",
       tabs: [
         {
           id: "workbench",
@@ -188,7 +188,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
             "Resizable bottom transfer queue with per-task pause, resume, retry, and speed caps",
           ],
           image: "/screenshots/workbench-dark.png",
-          alt: "supaS3 v0.11.0 dual-pane workbench in Graphite Dark mode",
+          alt: "supaS3 v0.11.1 dual-pane workbench in Graphite Dark mode",
         },
         {
           id: "sync",
@@ -277,7 +277,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
       ],
     },
     releases: {
-      eyebrow: "RELEASES · v0.11.0",
+      eyebrow: "RELEASES · v0.11.1",
       heading: "Native packages for all six desktop targets",
       lead: "Every release is built reproducibly on public GitHub Actions runners alongside a published SHA256SUMS.txt manifest and third-party license audit.",
       colPlatform: "OS",
@@ -307,7 +307,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
       switchThemeAria: "切换明暗主题",
     },
     hero: {
-      badge: "v0.11.0 · Rust + GPUI · AGPL-3.0",
+      badge: "v0.11.1 · Rust + GPUI · AGPL-3.0",
       headline: "以原生速度，跨云调度每一份对象存储。",
       subtext:
         "基于 Rust 与 GPUI 构建的双栏桌面工作台，面向 S3、OSS、COS 与 R2，流式直传、安全同步、零 Electron 负担。",
@@ -316,7 +316,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
       allPlatforms: "全部 6 大平台",
       previewDark: "石墨暗色",
       previewLight: "极简亮色",
-      frameCaption: "实机运行截图 · supaS3 v0.11.0 双栏工作台",
+      frameCaption: "实机运行截图 · supaS3 v0.11.1 双栏工作台",
     },
     providers: {
       heading: "基于真实存储桶实测验证，诚实标注每一项能力边界",
@@ -380,7 +380,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
     },
     showcase: {
       heading: "真实桌面工作台实机预览",
-      lead: "以下画面全部由 supaS3 v0.11.0 连接真实对象存储服务直接截取，绝非静态概念拼图。",
+      lead: "以下画面全部由 supaS3 v0.11.1 连接真实对象存储服务直接截取，绝非静态概念拼图。",
       tabs: [
         {
           id: "workbench",
@@ -394,7 +394,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
             "可拖拽调节高度的底部传输面板，支持单任务暂停、继续、重试与并发/带宽限速",
           ],
           image: "/screenshots/zh/workbench-dark.png",
-          alt: "supaS3 v0.11.0 石墨暗色主题双栏工作台实机截图",
+          alt: "supaS3 v0.11.1 石墨暗色主题双栏工作台实机截图",
         },
         {
           id: "sync",
@@ -483,7 +483,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
       ],
     },
     releases: {
-      eyebrow: "版本下载 · v0.11.0",
+      eyebrow: "版本下载 · v0.11.1",
       heading: "全六大桌面平台原生安装包",
       lead: "所有发行产物均由公开仓库 GitHub Actions 自动编译打包，同步附带第三方开源许可清单与 SHA256SUMS.txt 校验文件。",
       colPlatform: "操作系统",

@@ -594,6 +594,62 @@ impl Workspace {
             .accessibility_label(toggle_label)
             .on_click(cx.listener(|workspace, _, window, cx| workspace.toggle_sidebar(window, cx)));
         let theme = cx.theme();
+        let brand_mark = |size: Pixels| {
+            div()
+                .relative()
+                .flex_shrink_0()
+                .size(size)
+                .child(
+                    svg()
+                        .path(crate::BRAND_LEFT_ICON)
+                        .size_full()
+                        .absolute()
+                        .inset_0()
+                        .text_color(theme.sidebar_foreground),
+                )
+                .child(
+                    svg()
+                        .path(crate::BRAND_RIGHT_ICON)
+                        .size_full()
+                        .absolute()
+                        .inset_0()
+                        .text_color(theme.primary),
+                )
+        };
+        let header: AnyElement = if collapsed {
+            v_flex()
+                .px_2()
+                .pb_1()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(brand_mark(px(18.))),
+                )
+                .child(toggle)
+                .into_any_element()
+        } else {
+            h_flex()
+                .px_2()
+                .pb_1()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .child(brand_mark(px(18.)))
+                        .child(div().font_semibold().child("supaS3")),
+                )
+                .child(toggle)
+                .into_any_element()
+        };
         v_flex()
             .id("sidebar")
             .track_focus(&self.sidebar_focus)
@@ -607,17 +663,7 @@ impl Workspace {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .py_2()
-            .child(
-                h_flex()
-                    .px_2()
-                    .pb_1()
-                    .when(collapsed, |this| this.justify_center())
-                    .when(!collapsed, |this| this.justify_between())
-                    .when(!collapsed, |this| {
-                        this.child(div().px_2().py_1().font_semibold().child("supaS3"))
-                    })
-                    .child(toggle),
-            )
+            .child(header)
             .child(list)
             .child(
                 v_flex()

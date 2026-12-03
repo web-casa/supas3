@@ -16,7 +16,7 @@ import {
   type PlatformId,
   assetUrl,
 } from "@/lib/releases";
-import { localePath } from "@/lib/site";
+import { APP_VERSION, localePath } from "@/lib/site";
 
 export function useDetectedPlatform(): [
   PlatformId,
@@ -192,7 +192,7 @@ export function SharedReleaseMatrix({
               <th className="px-4 py-3">{isZh ? "系统" : "OS"}</th>
               <th className="px-4 py-3">{isZh ? "架构" : "Arch"}</th>
               <th className="px-4 py-3">
-                {isZh ? "主安装包 (v0.11.0)" : "Primary Package (v0.11.0)"}
+                {isZh ? `主安装包 (v${APP_VERSION})` : `Primary Package (v${APP_VERSION})`}
               </th>
               <th className="px-4 py-3">
                 {isZh ? "可选格式" : "Alternate Formats"}
