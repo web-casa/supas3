@@ -76,6 +76,7 @@ export function MaskedLines({
             transition={{ duration: 1.1, ease: EASE_OUT, delay: delay + i * stagger }}
           >
             {line}
+            {i < lines.length - 1 ? " " : ""}
           </motion.span>
         </span>
       ))}
@@ -98,10 +99,14 @@ export function Counter({
   const ref = useRef<HTMLSpanElement>(null);
   const inView = useInView(ref, { once: true, margin: "0px 0px -10% 0px" });
   const reduce = useReducedMotion();
-  const [text, setText] = useState(format(reduce ? to : 0));
+  // Render the real value during SSR so non-JS search & AI crawlers read true
+  // specs instead of zeros; animate 0 -> to on the client when entering view.
+  const [text, setText] = useState(() => format(to));
+  const animatedRef = useRef(false);
 
   useEffect(() => {
-    if (!inView) return;
+    if (!inView || animatedRef.current) return;
+    animatedRef.current = true;
     if (reduce) {
       setText(format(to));
       return;

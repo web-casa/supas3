@@ -12,6 +12,8 @@ import {
 import { useRef, useState } from "react";
 import { ArrowUpRight, GithubLogo, List, X } from "@phosphor-icons/react";
 import { HeroFlow } from "@/components/home/hero-flow";
+import { HomeFaq } from "@/components/home/home-faq";
+import { ReleaseBento } from "@/components/home/release-bento";
 import {
   Counter,
   EASE_OUT,
@@ -63,8 +65,8 @@ function SiteNav({ lang }: { lang: Lang }) {
           href={localePath(lang)}
           className="group inline-flex items-center gap-2.5 font-mono text-[13px] uppercase tracking-[0.22em] text-white"
         >
-          <span className="transition-transform duration-500 group-hover:rotate-[-8deg]">
-            <BrandMark size={20} />
+          <span className="transition-transform duration-300 group-hover:scale-105">
+            <BrandMark size={22} />
           </span>
           <span>supaS3</span>
         </Link>
@@ -233,6 +235,9 @@ export function LeewayHome({ lang }: { lang: Lang }) {
     { label: "Linux", file: PLATFORM_ARTIFACTS[4].primaryFile },
   ];
 
+  const shot = (name: string) =>
+    isZh ? `/screenshots/zh/${name}` : `/screenshots/${name}`;
+
   const chapters: ShowcaseChapter[] = [
     {
       id: "workbench",
@@ -240,10 +245,10 @@ export function LeewayHome({ lang }: { lang: Lang }) {
       title: c.showcase.tabs[0].title,
       body: c.showcase.tabs[0].description,
       bullets: c.showcase.tabs[0].bullets,
-      image: "/screenshots/workbench-dark.png",
+      image: shot("workbench-dark.png"),
       alt: c.showcase.tabs[0].alt,
       altImage: {
-        image: "/screenshots/workbench-light.png",
+        image: shot("workbench-light.png"),
         alt: isZh ? "supaS3 极简亮色主题双栏工作台" : "supaS3 workbench in Minimal Light",
         label: isZh ? "亮色" : "Light",
         baseLabel: isZh ? "暗色" : "Dark",
@@ -255,7 +260,7 @@ export function LeewayHome({ lang }: { lang: Lang }) {
       title: c.showcase.tabs[3].title,
       body: c.showcase.tabs[3].description,
       bullets: c.showcase.tabs[3].bullets,
-      image: "/screenshots/command-palette.png",
+      image: shot("command-palette.png"),
       alt: c.showcase.tabs[3].alt,
     },
     {
@@ -264,7 +269,7 @@ export function LeewayHome({ lang }: { lang: Lang }) {
       title: c.showcase.tabs[1].title,
       body: c.showcase.tabs[1].description,
       bullets: c.showcase.tabs[1].bullets,
-      image: "/screenshots/sync-dialog.png",
+      image: shot("sync-dialog.png"),
       alt: c.showcase.tabs[1].alt,
     },
     {
@@ -273,7 +278,7 @@ export function LeewayHome({ lang }: { lang: Lang }) {
       title: c.showcase.tabs[2].title,
       body: c.showcase.tabs[2].description,
       bullets: c.showcase.tabs[2].bullets,
-      image: "/screenshots/details-dark.png",
+      image: shot("details-dark.png"),
       alt: c.showcase.tabs[2].alt,
     },
   ];
@@ -388,6 +393,9 @@ export function LeewayHome({ lang }: { lang: Lang }) {
             </div>
           </section>
 
+          {/* ========================= RELEASE BENTO ========================== */}
+          <ReleaseBento lang={lang} />
+
           {/* =========================== MANIFESTO ============================ */}
           <section className="relative mx-auto max-w-[1320px] px-5 py-32 sm:px-8 sm:py-40 lg:px-10">
             <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
@@ -485,7 +493,12 @@ export function LeewayHome({ lang }: { lang: Lang }) {
                 <p className="text-[15px] font-light leading-relaxed text-[#a1a1aa]">{t.tour.sub}</p>
               </Reveal>
             </div>
-            <StickyShowcase chapters={chapters} caption={t.tour.caption} />
+            <StickyShowcase
+              chapters={chapters}
+              caption={t.tour.caption}
+              zoomLabel={isZh ? "查看大图" : "Expand"}
+              closeLabel={isZh ? "关闭预览" : "Close preview"}
+            />
           </section>
 
           {/* ============================= LEDGER ============================= */}
@@ -541,6 +554,9 @@ export function LeewayHome({ lang }: { lang: Lang }) {
             </Reveal>
           </section>
 
+          {/* ============================== FAQ =============================== */}
+          <HomeFaq lang={lang} />
+
           {/* =========================== DOWNLOADS ============================ */}
           <section id="downloads" className="relative scroll-mt-20 border-t border-white/[0.06] bg-[#08070c] py-28">
             <div className="mx-auto max-w-[1320px] space-y-10 px-5 sm:px-8 lg:px-10">
@@ -571,6 +587,7 @@ export function LeewayHome({ lang }: { lang: Lang }) {
                 {t.closing.heading.map((line, i) => (
                   <Reveal key={line} delay={i * 0.1} as="span" className="block">
                     {line}
+                    {i < t.closing.heading.length - 1 ? " " : ""}
                   </Reveal>
                 ))}
               </h2>
@@ -589,7 +606,7 @@ export function LeewayHome({ lang }: { lang: Lang }) {
           <div className="mx-auto grid max-w-[1320px] grid-cols-2 gap-10 px-5 pt-16 sm:px-8 md:grid-cols-12 lg:px-10">
             <div className="col-span-2 space-y-4 md:col-span-5">
               <div className="inline-flex items-center gap-2.5 font-mono text-[13px] uppercase tracking-[0.22em] text-white">
-                <BrandMark size={18} />
+                <BrandMark size={20} />
                 supaS3
               </div>
               <p className="max-w-xs text-[13px] font-light leading-relaxed text-[#85858f]">{t.footer.tagline}</p>

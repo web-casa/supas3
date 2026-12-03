@@ -16,10 +16,12 @@ export function GET() {
           flexDirection: "column",
           justifyContent: "space-between",
           padding: "68px 76px",
-          backgroundColor: "#0f0f10",
-          color: "#f4f4f6",
+          backgroundColor: "#09080d",
+          backgroundImage:
+            "radial-gradient(circle at 82% 20%, rgba(249,115,22,0.18), transparent 48%)",
+          color: "#f5f5f7",
           fontFamily: "sans-serif",
-          border: "1px solid #26262a",
+          border: "1px solid #22212a",
         }}
       >
         <div
@@ -32,22 +34,28 @@ export function GET() {
           <div style={{ display: "flex", alignItems: "center", gap: "18px" }}>
             <div
               style={{
-                width: "44px",
-                height: "44px",
-                borderRadius: "10px",
-                backgroundColor: "#1c1c1f",
-                border: "2px solid #f97316",
+                width: "52px",
+                height: "52px",
+                borderRadius: "13px",
+                backgroundColor: "#14131a",
+                border: "1.5px solid rgba(255,255,255,0.14)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                color: "#f97316",
-                fontWeight: 700,
-                fontSize: "20px",
               }}
             >
-              S3
+              <svg width="34" height="34" viewBox="0 0 64 64" fill="none">
+                <path
+                  d="M 9 14.5 H 17.5 L 29.2 28.8 Q 30.2 30.0 30.2 32.0 Q 30.2 34.0 29.2 35.2 L 17.5 49.5 H 9 V 43.2 L 18.2 32.0 L 9 20.8 Z"
+                  fill="#F5F5F7"
+                />
+                <path
+                  d="M 55 14.5 H 46.5 L 34.8 28.8 Q 33.8 30.0 33.8 32.0 Q 33.8 34.0 34.8 35.2 L 46.5 49.5 H 55 V 43.2 L 45.8 32.0 L 55 20.8 Z"
+                  fill="#F97316"
+                />
+              </svg>
             </div>
-            <span style={{ fontSize: "30px", fontWeight: 700, letterSpacing: "-0.03em" }}>
+            <span style={{ fontSize: "32px", fontWeight: 700, letterSpacing: "-0.03em" }}>
               supaS3
             </span>
           </div>
@@ -55,10 +63,10 @@ export function GET() {
             style={{
               display: "flex",
               padding: "8px 16px",
-              borderRadius: "8px",
-              backgroundColor: "#171719",
-              border: "1px solid #26262a",
-              color: "#f97316",
+              borderRadius: "999px",
+              backgroundColor: "#14131a",
+              border: "1px solid #272630",
+              color: "#fb923c",
               fontSize: "18px",
               fontWeight: 600,
             }}
@@ -82,7 +90,7 @@ export function GET() {
           <div
             style={{
               fontSize: "26px",
-              color: "#9ca3af",
+              color: "#a1a1aa",
               lineHeight: 1.45,
               maxWidth: "900px",
             }}
@@ -106,9 +114,9 @@ export function GET() {
                 key={item}
                 style={{
                   padding: "8px 16px",
-                  borderRadius: "8px",
-                  backgroundColor: "#171719",
-                  border: "1px solid #26262a",
+                  borderRadius: "10px",
+                  backgroundColor: "#14131a",
+                  border: "1px solid #272630",
                 }}
               >
                 {item}

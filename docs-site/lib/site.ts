@@ -11,7 +11,7 @@ export const RELEASE_DOWNLOAD_BASE = `${GITHUB_URL}/releases/download/${LATEST_R
 export const SITE_URL = (
   process.env.NEXT_PUBLIC_SITE_URL ||
   process.env.SITE_URL ||
-  "https://supas3.pages.dev"
+  "https://supas3.com"
 ).replace(/\/+$/, "");
 
 export const OG_IMAGE = {
@@ -35,8 +35,8 @@ export function absoluteUrl(lang: Lang, path = ""): string {
 }
 
 export function alternates(lang: Lang, path = "") {
-  const enUrl = `${SITE_URL}${localePath("en", path)}`;
-  const zhUrl = `${SITE_URL}${localePath("zh", path)}`;
+  const enUrl = absoluteUrl("en", path);
+  const zhUrl = absoluteUrl("zh", path);
   return {
     canonical: lang === "zh" ? zhUrl : enUrl,
     languages: {

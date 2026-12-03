@@ -15,7 +15,7 @@ export const SITE_META: Record<
     htmlLang: "en",
     title: "supaS3 — Native Multi-Cloud Object Storage Workbench",
     description:
-      "Fast native desktop workbench built with Rust and GPUI for browsing, transferring, syncing, and governing Amazon S3, Alibaba Cloud OSS, Tencent Cloud COS, Cloudflare R2, and S3-compatible object storage.",
+      "Native Rust + GPUI desktop workbench for Amazon S3, Alibaba OSS, Tencent COS, Cloudflare R2, and MinIO—dual-pane transfers, safe sync, and Object Lock.",
     tagline: "Native Rust + GPUI multi-cloud object storage workbench.",
   },
   zh: {

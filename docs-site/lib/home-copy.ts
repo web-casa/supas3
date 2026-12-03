@@ -393,7 +393,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
             "本地删除移入系统回收站（macOS 采用 NSFileManager 原生接口，彻底消除 Finder 授权超时）",
             "可拖拽调节高度的底部传输面板，支持单任务暂停、继续、重试与并发/带宽限速",
           ],
-          image: "/screenshots/workbench-dark.png",
+          image: "/screenshots/zh/workbench-dark.png",
           alt: "supaS3 v0.11.0 石墨暗色主题双栏工作台实机截图",
         },
         {
@@ -407,7 +407,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
             "0600 私有权限 sync-state.json 记录 ETag、version_id、SHA-256 与文件身份，实现 O(1) 增量重扫",
             "无人值守定时下载自动跳过归档态或完整性未知对象，故障闭合不卡死队列",
           ],
-          image: "/screenshots/sync-dialog.png",
+          image: "/screenshots/zh/sync-dialog.png",
           alt: "supaS3 双向目录同步配置对话框实机截图",
         },
         {
@@ -421,7 +421,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
             "支持最多 1,000 个选中对象的批量标签、存储类型与自定义元数据合并/替换任务",
             "支持最多 1,000 个对象的一键批量预签名链接生成与防公式注入 CSV / TXT 导出",
           ],
-          image: "/screenshots/details-dark.png",
+          image: "/screenshots/zh/details-dark.png",
           alt: "supaS3 右侧对象详情与权限治理面板实机截图",
         },
         {
@@ -435,7 +435,7 @@ export const HOME_COPY: Record<Lang, HomeCopy> = {
             "内置 SVG 预览/源码双模切换、受限内存 GIF/BMP/ICO 解码与 Range 音视频/PDF 元数据卡片",
             "内置 syntect 代码与 JSON 编辑器，具备代码折叠、页内搜索与 512 KiB / 4 KiB 行长保护",
           ],
-          image: "/screenshots/command-palette.png",
+          image: "/screenshots/zh/command-palette.png",
           alt: "supaS3 命令面板实机截图",
         },
       ],
